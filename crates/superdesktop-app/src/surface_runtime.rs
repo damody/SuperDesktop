@@ -559,15 +559,7 @@ fn request_superexplorer_foreground() -> Option<PendingSuperExplorerFocus> {
             return None;
         }
     };
-    match focus_superexplorer_window(&resolved.path, None) {
-        Ok(true) => {
-            trace_action("win-e:superexplorer-activated");
-            return None;
-        }
-        Ok(false) => {}
-        Err(error) => report_error("win-e:existing-window", error),
-    }
-    let spec = explorer_bridge::build_default_launch(&resolved);
+    let spec = explorer_bridge::build_win_e_launch(&resolved);
     match explorer_bridge::ProcessLauncher.launch(&spec) {
         explorer_bridge::LaunchOutcome::Launched { process_id } => {
             trace_action("win-e:superexplorer-launched");
@@ -6866,6 +6858,7 @@ mod live_parity_tests {
             "request_superexplorer_foreground()",
             "focus_superexplorer_window(",
             "WindowAction::RestoreAndActivate",
+            "build_win_e_launch(&resolved)",
             "build_default_launch(&resolved)",
             "Some(pending.process_id)",
             "win-e:focus-timeout",

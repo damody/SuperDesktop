@@ -8,6 +8,7 @@ use std::{
 use crate::ResolvedExecutable;
 
 pub const INITIAL_PATH_ENV: &str = "EXPLORER_INITIAL_PATH";
+pub const WIN_E_ENV: &str = "SUPEREXPLORER_WIN_E";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaunchSpec {
@@ -25,6 +26,18 @@ pub fn build_default_launch(executable: &ResolvedExecutable) -> LaunchSpec {
         child_environment: BTreeMap::new(),
         display_name: "SuperExplorer",
         claims_this_pc: false,
+    }
+}
+
+pub fn build_win_e_launch(executable: &ResolvedExecutable) -> LaunchSpec {
+    let mut child_environment = BTreeMap::new();
+    child_environment.insert(OsString::from(WIN_E_ENV), OsString::from("1"));
+    LaunchSpec {
+        application: executable.path.clone(),
+        executable_identity: executable.identity.clone(),
+        child_environment,
+        display_name: "SuperExplorer",
+        claims_this_pc: true,
     }
 }
 
@@ -72,6 +85,20 @@ mod tests {
         assert!(spec.child_environment.is_empty());
         assert_eq!(spec.display_name, "SuperExplorer");
         assert!(!spec.claims_this_pc)
+    }
+    #[test]
+    fn win_e_launch_opens_this_pc_in_a_new_process() {
+        let spec = build_win_e_launch(&executable());
+        assert_eq!(
+            spec.child_environment.get(&OsString::from(WIN_E_ENV)),
+            Some(&OsString::from("1"))
+        );
+        assert!(spec.claims_this_pc);
+        assert!(
+            spec.child_environment
+                .get(&OsString::from(INITIAL_PATH_ENV))
+                .is_none()
+        );
     }
     #[test]
     fn unicode_space_and_special_folder_round_trip_without_parent_mutation() {
