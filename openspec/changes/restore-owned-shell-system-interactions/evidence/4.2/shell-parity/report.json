@@ -1,0 +1,516 @@
+{
+  "schema": "superdesktop-utit-run/v1",
+  "run_id": "shell-parity",
+  "suite": "shell-parity",
+  "partial": false,
+  "started_unix_ms": 1787277836319,
+  "finished_unix_ms": 1787277890963,
+  "workspace": "\\\\?\\D:\\SuperExplorer\\SuperDesktop",
+  "host": {
+    "windows_build": 26200,
+    "architecture": "AMD64",
+    "interactive": true,
+    "monitor_count": 1,
+    "explorer_running": false,
+    "workspace_revision": "ff40fe8d42645234dd76710190bd7e015639a7f3",
+    "tools": [
+      "cargo",
+      "certutil",
+      "git",
+      "openspec",
+      "powershell"
+    ]
+  },
+  "counts": {
+    "selected": 25,
+    "passed": 8,
+    "failed": 1,
+    "blocked": 0,
+    "skipped": 16,
+    "not_applicable": 0
+  },
+  "decision": "failed",
+  "cases": [
+    {
+      "id": "unit-utit",
+      "title": "UTIT unit and fixture tests",
+      "state": "passed",
+      "reason": "passed",
+      "duration_ms": 2316,
+      "exit_code": 0,
+      "timed_out": false,
+      "argv": [
+        "cargo.exe",
+        "test",
+        "-p",
+        "superdesktop-utit",
+        "--locked",
+        "--offline"
+      ],
+      "stdout": {
+        "path": "cases/unit-utit/stdout.log",
+        "bytes": 2233,
+        "sha256": "599a234a4a0bd3fd4d4c6df2f6f176babbda034df3943f64dbc5225cf7ab868b"
+      },
+      "stderr": {
+        "path": "cases/unit-utit/stderr.log",
+        "bytes": 291,
+        "sha256": "3dcd73838b5fe6c2203e4623a7a603620057642a7c8d67c6fac87829450e3bf7"
+      },
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "unit-taskbar-ui",
+      "title": "Taskbar model and GUI contracts",
+      "state": "passed",
+      "reason": "passed",
+      "duration_ms": 7500,
+      "exit_code": 0,
+      "timed_out": false,
+      "argv": [
+        "cargo.exe",
+        "test",
+        "-p",
+        "taskbar-ui",
+        "--locked",
+        "--offline"
+      ],
+      "stdout": {
+        "path": "cases/unit-taskbar-ui/stdout.log",
+        "bytes": 7954,
+        "sha256": "a1dc7b6915695abaf7c089675e765205a9f0f55498358ef863ef135a8adbd956"
+      },
+      "stderr": {
+        "path": "cases/unit-taskbar-ui/stderr.log",
+        "bytes": 349,
+        "sha256": "1877310efa373b45657b20ac61e573f554678bbfb0d7a87c8e03347d7d2003f8"
+      },
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "unit-superdesktop-app",
+      "title": "SuperDesktop production composition contracts",
+      "state": "passed",
+      "reason": "passed",
+      "duration_ms": 6289,
+      "exit_code": 0,
+      "timed_out": false,
+      "argv": [
+        "cargo.exe",
+        "test",
+        "-p",
+        "superdesktop-app",
+        "--locked",
+        "--offline"
+      ],
+      "stdout": {
+        "path": "cases/unit-superdesktop-app/stdout.log",
+        "bytes": 8030,
+        "sha256": "ceea41ab2979719ff37b5064537b1fa30ca7073b4831bdaf3c70a71f5a598d84"
+      },
+      "stderr": {
+        "path": "cases/unit-superdesktop-app/stderr.log",
+        "bytes": 644,
+        "sha256": "27a5db9cdde0e88697ec151109d6ca8600be3f1cf2f2bd7023d21a29964f22fa"
+      },
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "source-explorer-policy",
+      "title": "Normal product paths are independent from Windows Explorer",
+      "state": "passed",
+      "reason": "passed",
+      "duration_ms": 354,
+      "exit_code": 0,
+      "timed_out": false,
+      "argv": [
+        "cargo.exe",
+        "test",
+        "-p",
+        "superdesktop-utit",
+        "--locked",
+        "--offline",
+        "explorer_policy::tests::production_gui_and_provider_paths_are_explorer_free",
+        "--",
+        "--exact"
+      ],
+      "stdout": {
+        "path": "cases/source-explorer-policy/stdout.log",
+        "bytes": 314,
+        "sha256": "6c26a85adfd7d6e95dc902309f1df5e02f0e9ea023f7d0707e88772a47d12fdf"
+      },
+      "stderr": {
+        "path": "cases/source-explorer-policy/stderr.log",
+        "bytes": 260,
+        "sha256": "5e5758d18472bd0bf02315382cb963d130a92edc3d200663654703e8796ceb92"
+      },
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "openspec-strict",
+      "title": "UTIT strict OpenSpec validation",
+      "state": "passed",
+      "reason": "passed",
+      "duration_ms": 1110,
+      "exit_code": 0,
+      "timed_out": false,
+      "argv": [
+        "openspec.cmd",
+        "validate",
+        "add-superdesktop-utit-runner",
+        "--strict",
+        "--json"
+      ],
+      "stdout": {
+        "path": "cases/openspec-strict/stdout.log",
+        "bytes": 391,
+        "sha256": "ffea8b017e3adbd326b9594fb07e854f5c5cef04dd8787bd7e22d9dcdbd90d30"
+      },
+      "stderr": null,
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "workspace-tests",
+      "title": "Locked offline workspace tests",
+      "state": "passed",
+      "reason": "passed",
+      "duration_ms": 19937,
+      "exit_code": 0,
+      "timed_out": false,
+      "argv": [
+        "cargo.exe",
+        "test",
+        "--workspace",
+        "--locked",
+        "--offline"
+      ],
+      "stdout": {
+        "path": "cases/workspace-tests/stdout.log",
+        "bytes": 47223,
+        "sha256": "925176ae61e222cc68346d39d55ad5f9b39fcb385dea74cd64fd2ff6c514c940"
+      },
+      "stderr": {
+        "path": "cases/workspace-tests/stderr.log",
+        "bytes": 4452,
+        "sha256": "a19e6ac7df6cca222fa374423ceaf184be2ecb8cc83d1cdd92252e4af6524275"
+      },
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "workspace-clippy",
+      "title": "Workspace Clippy warnings as errors",
+      "state": "passed",
+      "reason": "passed",
+      "duration_ms": 3727,
+      "exit_code": 0,
+      "timed_out": false,
+      "argv": [
+        "cargo.exe",
+        "clippy",
+        "--workspace",
+        "--all-targets",
+        "--locked",
+        "--offline",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "stdout": null,
+      "stderr": {
+        "path": "cases/workspace-clippy/stderr.log",
+        "bytes": 998,
+        "sha256": "32d81325c91f0d2e37bd7a12079675d25dc5e4a8b8bfbc56b8e3d72c717f1907"
+      },
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "workspace-release",
+      "title": "Product workspace release build (running UTIT excluded)",
+      "state": "passed",
+      "reason": "passed",
+      "duration_ms": 10314,
+      "exit_code": 0,
+      "timed_out": false,
+      "argv": [
+        "cargo.exe",
+        "build",
+        "--workspace",
+        "--release",
+        "--exclude",
+        "superdesktop-utit",
+        "--locked",
+        "--offline"
+      ],
+      "stdout": null,
+      "stderr": {
+        "path": "cases/workspace-release/stderr.log",
+        "bytes": 813,
+        "sha256": "acd5a0677252b3fa4477680fde8ee23fdd592182a049bf629e94bc2faaa1dd36"
+      },
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "gui-taskbar-live",
+      "title": "Live taskbar rows and labels",
+      "state": "failed",
+      "reason": "nonzero-exit;missing-artifact:taskbar/report.json;missing-artifact:taskbar/taskbar.png",
+      "duration_ms": 2720,
+      "exit_code": 1,
+      "timed_out": false,
+      "argv": [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "D:\\SuperExplorer\\SuperDesktop\\scripts\\capture-taskbar-live-production.ps1",
+        "-Workspace",
+        "D:\\SuperExplorer\\SuperDesktop",
+        "-OutputPath",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity\\cases\\gui-taskbar-live/taskbar/report.json",
+        "-ScreenshotPath",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity\\cases\\gui-taskbar-live/taskbar/taskbar.png"
+      ],
+      "stdout": null,
+      "stderr": {
+        "path": "cases/gui-taskbar-live/stderr.log",
+        "bytes": 486,
+        "sha256": "27992da4986533b4fd9b45f9c362fb4de2324f8b1fa217876fb9ee89032b5b00"
+      },
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "gui-taskbar-window-actions",
+      "title": "Taskbar application left/right pointer parity",
+      "state": "skipped",
+      "reason": "fail-fast",
+      "duration_ms": 0,
+      "exit_code": null,
+      "timed_out": false,
+      "argv": [],
+      "stdout": null,
+      "stderr": null,
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "gui-start",
+      "title": "Owned Start home and all apps",
+      "state": "skipped",
+      "reason": "fail-fast",
+      "duration_ms": 0,
+      "exit_code": null,
+      "timed_out": false,
+      "argv": [],
+      "stdout": null,
+      "stderr": null,
+      "artifacts": [],
+      "recovery_verified": false
+    },
+    {
+      "id": "gui-notification-overflow",
+      "title": "Explorer-free visible and hidden notification icon pointer parity",
+      "state": "skipped",
+      "reason": "fail-fast",
+      "duration_ms": 0,
+      "exit_code": null,
+      "timed_out": false,
+      "argv": [],
+      "stdout": null,
+      "stderr": null,
+      "artifacts": [],
+      "recovery_verified": false
+    },
+    {
+      "id": "gui-desktop-marquee",
+      "title": "Desktop marquee selection",
+      "state": "skipped",
+      "reason": "fail-fast",
+      "duration_ms": 0,
+      "exit_code": null,
+      "timed_out": false,
+      "argv": [],
+      "stdout": null,
+      "stderr": null,
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "gui-show-desktop",
+      "title": "Explorer-free Show desktop cycles",
+      "state": "skipped",
+      "reason": "fail-fast",
+      "duration_ms": 0,
+      "exit_code": null,
+      "timed_out": false,
+      "argv": [],
+      "stdout": null,
+      "stderr": null,
+      "artifacts": [],
+      "recovery_verified": false
+    },
+    {
+      "id": "gui-notification-center",
+      "title": "Explorer-free notification center",
+      "state": "skipped",
+      "reason": "fail-fast",
+      "duration_ms": 0,
+      "exit_code": null,
+      "timed_out": false,
+      "argv": [],
+      "stdout": null,
+      "stderr": null,
+      "artifacts": [],
+      "recovery_verified": false
+    },
+    {
+      "id": "gui-system-status",
+      "title": "Explorer-free input and volume left/right pointer parity",
+      "state": "skipped",
+      "reason": "fail-fast",
+      "duration_ms": 0,
+      "exit_code": null,
+      "timed_out": false,
+      "argv": [],
+      "stdout": null,
+      "stderr": null,
+      "artifacts": [],
+      "recovery_verified": false
+    },
+    {
+      "id": "gui-volume-generation-recovery",
+      "title": "Volume pointer and keyboard recovery across status-host generations",
+      "state": "skipped",
+      "reason": "fail-fast",
+      "duration_ms": 0,
+      "exit_code": null,
+      "timed_out": false,
+      "argv": [],
+      "stdout": null,
+      "stderr": null,
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "gui-taskbar-resize",
+      "title": "Explorer-free taskbar resize and lock",
+      "state": "skipped",
+      "reason": "fail-fast",
+      "duration_ms": 0,
+      "exit_code": null,
+      "timed_out": false,
+      "argv": [],
+      "stdout": null,
+      "stderr": null,
+      "artifacts": [],
+      "recovery_verified": false
+    },
+    {
+      "id": "gui-context-popup-topmost-runtime",
+      "title": "Owned taskbar context topmost and AppBar fallback survival",
+      "state": "skipped",
+      "reason": "fail-fast",
+      "duration_ms": 0,
+      "exit_code": null,
+      "timed_out": false,
+      "argv": [],
+      "stdout": null,
+      "stderr": null,
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "gui-system-context-topmost",
+      "title": "Owned input and volume context topmost",
+      "state": "skipped",
+      "reason": "fail-fast",
+      "duration_ms": 0,
+      "exit_code": null,
+      "timed_out": false,
+      "argv": [],
+      "stdout": null,
+      "stderr": null,
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "gui-taskbar-auto-hide",
+      "title": "Explorer-free taskbar auto-hide",
+      "state": "skipped",
+      "reason": "fail-fast",
+      "duration_ms": 0,
+      "exit_code": null,
+      "timed_out": false,
+      "argv": [],
+      "stdout": null,
+      "stderr": null,
+      "artifacts": [],
+      "recovery_verified": false
+    },
+    {
+      "id": "gui-taskbar-hover-preview",
+      "title": "Explorer-free taskbar hover previews",
+      "state": "skipped",
+      "reason": "fail-fast",
+      "duration_ms": 0,
+      "exit_code": null,
+      "timed_out": false,
+      "argv": [],
+      "stdout": null,
+      "stderr": null,
+      "artifacts": [],
+      "recovery_verified": false
+    },
+    {
+      "id": "gui-win-shift-s-snipping",
+      "title": "Owned-shell native Win+Shift+S with bounded inbox Explorer broker",
+      "state": "skipped",
+      "reason": "fail-fast",
+      "duration_ms": 0,
+      "exit_code": null,
+      "timed_out": false,
+      "argv": [],
+      "stdout": null,
+      "stderr": null,
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "gui-win-key-start-toggle",
+      "title": "Standalone Windows key opens and closes owned Start",
+      "state": "skipped",
+      "reason": "fail-fast",
+      "duration_ms": 0,
+      "exit_code": null,
+      "timed_out": false,
+      "argv": [],
+      "stdout": null,
+      "stderr": null,
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "gui-minimized-window-shelf",
+      "title": "Owned-shell minimized windows stay taskbar-only and restore exactly",
+      "state": "skipped",
+      "reason": "fail-fast",
+      "duration_ms": 0,
+      "exit_code": null,
+      "timed_out": false,
+      "argv": [],
+      "stdout": null,
+      "stderr": null,
+      "artifacts": [],
+      "recovery_verified": true
+    }
+  ]
+}

@@ -1,0 +1,54 @@
+{
+  "schema": "owned-show-desktop-corner-headful/v1",
+  "result": "passed",
+  "theme": "light",
+  "rows": 2,
+  "app_sha256": "dabdc8715e4c2c69b40281254bb04b386cfa404502f1fbebf2bc29661c3ffcc5",
+  "explorer_before": [
+    3872
+  ],
+  "explorer_absent_during_capture": true,
+  "uia": {
+    "invoke_pattern": true,
+    "name": "Show desktop",
+    "control_type": "ControlType.Button"
+  },
+  "root_bounds": {
+    "width": 3864,
+    "top": 2020,
+    "left": -12,
+    "height": 152
+  },
+  "monitor_bounds": {
+    "width": 3840,
+    "top": 0,
+    "left": 0,
+    "height": 2160
+  },
+  "corner_bounds": {
+    "width": 14,
+    "top": 2022,
+    "left": 3826,
+    "right_gap": 0.0,
+    "height": 140
+  },
+  "cycle_exercised": true,
+  "uia_cycle": true,
+  "pointer_cycle": true,
+  "physical_win_d_cycle": true,
+  "visible_minimized": 2,
+  "visible_restored": 2,
+  "pre_minimized_preserved": true,
+  "screenshots": [
+    {
+      "sha256": "5304caf400c8ba5e7251386d85f1104979d155dd38e5a0038b0b19c93aef43ff",
+      "name": "light-row2-before.png"
+    },
+    {
+      "sha256": "b4b171242198a90ce54a24fb8a6e664b100e1bc98f370d6cc2c86e23290c9685",
+      "name": "light-row2-focus-hover.png"
+    }
+  ],
+  "forbidden_processes_launched": [],
+  "shell_delegation": false
+}

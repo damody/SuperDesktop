@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="SuperDesktop UTIT shell-parity" tests="25" failures="1" skipped="16">
+  <testcase classname="superdesktop.utit" name="UTIT unit and fixture tests" time="2.316"></testcase>
+  <testcase classname="superdesktop.utit" name="Taskbar model and GUI contracts" time="7.500"></testcase>
+  <testcase classname="superdesktop.utit" name="SuperDesktop production composition contracts" time="6.289"></testcase>
+  <testcase classname="superdesktop.utit" name="Normal product paths are independent from Windows Explorer" time="0.354"></testcase>
+  <testcase classname="superdesktop.utit" name="UTIT strict OpenSpec validation" time="1.110"></testcase>
+  <testcase classname="superdesktop.utit" name="Locked offline workspace tests" time="19.937"></testcase>
+  <testcase classname="superdesktop.utit" name="Workspace Clippy warnings as errors" time="3.727"></testcase>
+  <testcase classname="superdesktop.utit" name="Product workspace release build (running UTIT excluded)" time="10.314"></testcase>
+  <testcase classname="superdesktop.utit" name="Live taskbar rows and labels" time="2.720"><failure message="nonzero-exit;missing-artifact:taskbar/report.json;missing-artifact:taskbar/taskbar.png" /></testcase>
+  <testcase classname="superdesktop.utit" name="Taskbar application left/right pointer parity" time="0.000"><skipped message="fail-fast" /></testcase>
+  <testcase classname="superdesktop.utit" name="Owned Start home and all apps" time="0.000"><skipped message="fail-fast" /></testcase>
+  <testcase classname="superdesktop.utit" name="Explorer-free visible and hidden notification icon pointer parity" time="0.000"><skipped message="fail-fast" /></testcase>
+  <testcase classname="superdesktop.utit" name="Desktop marquee selection" time="0.000"><skipped message="fail-fast" /></testcase>
+  <testcase classname="superdesktop.utit" name="Explorer-free Show desktop cycles" time="0.000"><skipped message="fail-fast" /></testcase>
+  <testcase classname="superdesktop.utit" name="Explorer-free notification center" time="0.000"><skipped message="fail-fast" /></testcase>
+  <testcase classname="superdesktop.utit" name="Explorer-free input and volume left/right pointer parity" time="0.000"><skipped message="fail-fast" /></testcase>
+  <testcase classname="superdesktop.utit" name="Volume pointer and keyboard recovery across status-host generations" time="0.000"><skipped message="fail-fast" /></testcase>
+  <testcase classname="superdesktop.utit" name="Explorer-free taskbar resize and lock" time="0.000"><skipped message="fail-fast" /></testcase>
+  <testcase classname="superdesktop.utit" name="Owned taskbar context topmost and AppBar fallback survival" time="0.000"><skipped message="fail-fast" /></testcase>
+  <testcase classname="superdesktop.utit" name="Owned input and volume context topmost" time="0.000"><skipped message="fail-fast" /></testcase>
+  <testcase classname="superdesktop.utit" name="Explorer-free taskbar auto-hide" time="0.000"><skipped message="fail-fast" /></testcase>
+  <testcase classname="superdesktop.utit" name="Explorer-free taskbar hover previews" time="0.000"><skipped message="fail-fast" /></testcase>
+  <testcase classname="superdesktop.utit" name="Owned-shell native Win+Shift+S with bounded inbox Explorer broker" time="0.000"><skipped message="fail-fast" /></testcase>
+  <testcase classname="superdesktop.utit" name="Standalone Windows key opens and closes owned Start" time="0.000"><skipped message="fail-fast" /></testcase>
+  <testcase classname="superdesktop.utit" name="Owned-shell minimized windows stay taskbar-only and restore exactly" time="0.000"><skipped message="fail-fast" /></testcase>
+</testsuite>

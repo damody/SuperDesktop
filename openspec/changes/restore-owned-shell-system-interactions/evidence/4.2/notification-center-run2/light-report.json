@@ -1,0 +1,39 @@
+{
+    "schema":  "owned-notification-center-headful/v1",
+    "result":  "passed",
+    "theme":  "light",
+    "dpi":  168,
+    "dpi_percent":  175,
+    "explorer_absent_during_capture":  true,
+    "forbidden_processes_started":  [
+
+                                    ],
+    "os_managed_shell_processes_observed":  [
+
+                                            ],
+    "initial_notification_count":  9,
+    "after_dismiss_count":  8,
+    "empty_visible_after_clear":  true,
+    "uia_dismiss":  true,
+    "uia_clear_all":  true,
+    "escape_sent":  true,
+    "app_sha256":  "ec63210ee3ca544a5b1aaaa9005697ca230c3174da941fb6648dcce069a29557",
+    "fixture_sha256":  "46dcf4879a2adb5f080889ab8f8d1d4a7c7bb5afa2ae5dd89ea5bd0e6688511c",
+    "screenshots":  [
+                        {
+                            "sha256":  "b191318ba24c1de55f54002c0b4922a4fd1894026c1ced28cff097b19bafe5b2",
+                            "name":  "light-dismissed.png",
+                            "bytes":  208544
+                        },
+                        {
+                            "sha256":  "567bbf4f5edd6dc14ff86db0fea8a25b0f2ca49835bce905b3cc6662036561c8",
+                            "name":  "light-empty.png",
+                            "bytes":  169348
+                        },
+                        {
+                            "sha256":  "cfc28aa10e8a86efa87bf1e113978f77b0335354ae88cad16b803e9dd525eaaf",
+                            "name":  "light-populated.png",
+                            "bytes":  208264
+                        }
+                    ]
+}

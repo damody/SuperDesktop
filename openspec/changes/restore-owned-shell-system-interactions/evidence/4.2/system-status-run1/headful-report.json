@@ -1,0 +1,200 @@
+{
+    "schema":  "system-status-headful/v3",
+    "result":  "passed",
+    "app_sha256":  "ec63210ee3ca544a5b1aaaa9005697ca230c3174da941fb6648dcce069a29557",
+    "original_input_profile":  "zh-TW",
+    "switched_input_profile":  "繁體中文 (台灣). 微軟注音",
+    "original_profile_restored":  true,
+    "language_preferences_invoked":  false,
+    "language_preferences_visibility_claimed":  false,
+    "clock_weekday_visible":  true,
+    "clock_second_advanced":  true,
+    "start_survived_switch":  true,
+    "start_focus_restored_trace":  true,
+    "owned_flyouts":  [
+                          "network-power",
+                          "input",
+                          "volume",
+                          "calendar"
+                      ],
+    "pointer_interactions":  {
+                                 "input_left_flyout":  true,
+                                 "input_right_context":  true,
+                                 "volume_left_flyout":  true,
+                                 "volume_right_context":  true,
+                                 "background_context_absent":  true,
+                                 "physical_pointer":  true,
+                                 "volume_continuous_drag":  true,
+                                 "volume_drag_steps":  24
+                             },
+    "context_topmost":  {
+                            "input":  {
+                                          "popup_hwnd":  3802590,
+                                          "ws_ex_topmost":  true,
+                                          "dismissed_after_focus_loss":  true
+                                      },
+                            "volume":  {
+                                           "popup_hwnd":  4195806,
+                                           "ws_ex_topmost":  true,
+                                           "dismissed_after_focus_loss":  true
+                                       }
+                        },
+    "geometry_thresholds":  {
+                                "width_tolerance_dip":  16,
+                                "taskbar_gap_min_dip":  2,
+                                "taskbar_gap_max_dip":  16
+                            },
+    "geometry_records":  [
+                             {
+                                 "kind":  "network-power",
+                                 "hwnd":  19793066,
+                                 "owned_popup_count":  1,
+                                 "dpi":  168,
+                                 "scale":  1.75,
+                                 "expected_width_dip":  360,
+                                 "width_dip":  373.71428571428572,
+                                 "height_dip":  646.85714285714289,
+                                 "taskbar_gap_dip":  4.5714285714285712,
+                                 "taskbar_gap_max_dip":  142.85714285714286,
+                                 "contained":  true,
+                                 "popup_bounds":  {
+                                                      "left":  3184,
+                                                      "top":  810,
+                                                      "right":  3838,
+                                                      "bottom":  1942
+                                                  },
+                                 "taskbar_bounds":  {
+                                                        "left":  -12,
+                                                        "top":  1950,
+                                                        "right":  3852,
+                                                        "bottom":  2172
+                                                    },
+                                 "monitor_bounds":  {
+                                                        "left":  0,
+                                                        "top":  0,
+                                                        "right":  3840,
+                                                        "bottom":  2160
+                                                    }
+                             },
+                             {
+                                 "kind":  "input",
+                                 "hwnd":  3147230,
+                                 "owned_popup_count":  1,
+                                 "dpi":  168,
+                                 "scale":  1.75,
+                                 "expected_width_dip":  360,
+                                 "width_dip":  373.71428571428572,
+                                 "height_dip":  286.85714285714283,
+                                 "taskbar_gap_dip":  4.5714285714285712,
+                                 "taskbar_gap_max_dip":  142.85714285714286,
+                                 "contained":  true,
+                                 "popup_bounds":  {
+                                                      "left":  3184,
+                                                      "top":  1440,
+                                                      "right":  3838,
+                                                      "bottom":  1942
+                                                  },
+                                 "taskbar_bounds":  {
+                                                        "left":  -12,
+                                                        "top":  1950,
+                                                        "right":  3852,
+                                                        "bottom":  2172
+                                                    },
+                                 "monitor_bounds":  {
+                                                        "left":  0,
+                                                        "top":  0,
+                                                        "right":  3840,
+                                                        "bottom":  2160
+                                                    }
+                             },
+                             {
+                                 "kind":  "volume",
+                                 "hwnd":  3343838,
+                                 "owned_popup_count":  1,
+                                 "dpi":  168,
+                                 "scale":  1.75,
+                                 "expected_width_dip":  360,
+                                 "width_dip":  373.71428571428572,
+                                 "height_dip":  190.85714285714286,
+                                 "taskbar_gap_dip":  4.5714285714285712,
+                                 "taskbar_gap_max_dip":  142.85714285714286,
+                                 "contained":  true,
+                                 "popup_bounds":  {
+                                                      "left":  3184,
+                                                      "top":  1608,
+                                                      "right":  3838,
+                                                      "bottom":  1942
+                                                  },
+                                 "taskbar_bounds":  {
+                                                        "left":  -12,
+                                                        "top":  1950,
+                                                        "right":  3852,
+                                                        "bottom":  2172
+                                                    },
+                                 "monitor_bounds":  {
+                                                        "left":  0,
+                                                        "top":  0,
+                                                        "right":  3840,
+                                                        "bottom":  2160
+                                                    }
+                             },
+                             {
+                                 "kind":  "calendar",
+                                 "hwnd":  4785630,
+                                 "owned_popup_count":  1,
+                                 "dpi":  168,
+                                 "scale":  1.75,
+                                 "expected_width_dip":  380,
+                                 "width_dip":  393.71428571428572,
+                                 "height_dip":  526.85714285714289,
+                                 "taskbar_gap_dip":  4.5714285714285712,
+                                 "taskbar_gap_max_dip":  142.85714285714286,
+                                 "contained":  true,
+                                 "popup_bounds":  {
+                                                      "left":  3149,
+                                                      "top":  1020,
+                                                      "right":  3838,
+                                                      "bottom":  1942
+                                                  },
+                                 "taskbar_bounds":  {
+                                                        "left":  -12,
+                                                        "top":  1950,
+                                                        "right":  3852,
+                                                        "bottom":  2172
+                                                    },
+                                 "monitor_bounds":  {
+                                                        "left":  0,
+                                                        "top":  0,
+                                                        "right":  3840,
+                                                        "bottom":  2160
+                                                    }
+                             }
+                         ],
+    "explorer_suppressed":  true,
+    "explorer_before":  [
+                            10664
+                        ],
+    "explorer_absent_during_capture":  true,
+    "screenshots":  [
+                        {
+                            "name":  "calendar-flyout.png",
+                            "sha256":  "c8f8c6d2b571827aa579a2ddb0b4de01828f68fe18f86a734b89bd83ef5d232b",
+                            "bytes":  163118
+                        },
+                        {
+                            "name":  "input-flyout.png",
+                            "sha256":  "62045baf8c108c86d2fd42eab74203b5db492decafac9cfa86a4a37cc17b0e15",
+                            "bytes":  136570
+                        },
+                        {
+                            "name":  "network-power-flyout.png",
+                            "sha256":  "b7d3f79465685073c2336e390e0f78adcbbc5382955b09dd808ae6596e4b5ee1",
+                            "bytes":  193589
+                        },
+                        {
+                            "name":  "volume-flyout.png",
+                            "sha256":  "71560c91a7afdd3dedcebc49ec846821ecab864df8eced4b64d2e27eb7f4eeab",
+                            "bytes":  123105
+                        }
+                    ]
+}

@@ -1,0 +1,27 @@
+{
+    "schema":  "owned-minimized-window-shelf-headful/v1",
+    "result":  "failed",
+    "app_path":  "D:\\SuperExplorer\\SuperDesktop\\target\\release\\superdesktop-app.exe",
+    "app_sha256":  "A43FF1DCF8A5CD0914129131AB1B1062D1D9B323C451B2377551DC1C425F0C6C",
+    "fixture_path":  "D:\\SuperExplorer\\SuperDesktop\\target\\release\\taskbar-progress-fixture.exe",
+    "fixture_sha256":  "0FE7993089A7038C45DB738D77BE447B1A1B54DD27D8608CA1C4052BBC6E945A",
+    "observed":  {
+
+                 },
+    "screenshot":  null,
+    "screenshot_sha256":  null,
+    "trace":  null,
+    "trace_sha256":  null,
+    "shell_before":  {
+                         "present":  true,
+                         "value":  "\"\\\\?\\D:\\SuperExplorer\\SuperDesktop\\target\\release\\superdesktop-app.exe\" --shell --explicit-opt-in"
+                     },
+    "shell_after":  {
+                        "present":  true,
+                        "value":  "\"\\\\?\\D:\\SuperExplorer\\SuperDesktop\\target\\release\\superdesktop-app.exe\" --shell --explicit-opt-in"
+                    },
+    "shell_restored":  true,
+    "explorer_present_before":  true,
+    "explorer_restored":  true,
+    "failure":  "Owned shell did not become active"
+}

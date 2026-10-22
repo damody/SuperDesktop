@@ -1,0 +1,865 @@
+{
+  "schema": "superdesktop-utit-run/v1",
+  "run_id": "shell-parity-2",
+  "suite": "shell-parity",
+  "partial": false,
+  "started_unix_ms": 1787277938075,
+  "finished_unix_ms": 1787278092693,
+  "workspace": "\\\\?\\D:\\SuperExplorer\\SuperDesktop",
+  "host": {
+    "windows_build": 26200,
+    "architecture": "AMD64",
+    "interactive": true,
+    "monitor_count": 1,
+    "explorer_running": false,
+    "workspace_revision": "ff40fe8d42645234dd76710190bd7e015639a7f3",
+    "tools": [
+      "cargo",
+      "certutil",
+      "git",
+      "openspec",
+      "powershell"
+    ]
+  },
+  "counts": {
+    "selected": 25,
+    "passed": 11,
+    "failed": 14,
+    "blocked": 0,
+    "skipped": 0,
+    "not_applicable": 0
+  },
+  "decision": "failed",
+  "cases": [
+    {
+      "id": "unit-utit",
+      "title": "UTIT unit and fixture tests",
+      "state": "passed",
+      "reason": "passed",
+      "duration_ms": 2167,
+      "exit_code": 0,
+      "timed_out": false,
+      "argv": [
+        "cargo.exe",
+        "test",
+        "-p",
+        "superdesktop-utit",
+        "--locked",
+        "--offline"
+      ],
+      "stdout": {
+        "path": "cases/unit-utit/stdout.log",
+        "bytes": 2233,
+        "sha256": "a9b671bb9258cd26a61040ba3eaaf86fdc05b8ac428419245369416562c6237c"
+      },
+      "stderr": {
+        "path": "cases/unit-utit/stderr.log",
+        "bytes": 291,
+        "sha256": "80f42be20373b8d8b81172d534ffddb940ded312abc42bdbf8951f68e31dd63e"
+      },
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "unit-taskbar-ui",
+      "title": "Taskbar model and GUI contracts",
+      "state": "passed",
+      "reason": "passed",
+      "duration_ms": 4026,
+      "exit_code": 0,
+      "timed_out": false,
+      "argv": [
+        "cargo.exe",
+        "test",
+        "-p",
+        "taskbar-ui",
+        "--locked",
+        "--offline"
+      ],
+      "stdout": {
+        "path": "cases/unit-taskbar-ui/stdout.log",
+        "bytes": 7954,
+        "sha256": "f82e1c09c89b73f90d7ff57d5cb1688759f892a5ca271f7991da6953af2c974c"
+      },
+      "stderr": {
+        "path": "cases/unit-taskbar-ui/stderr.log",
+        "bytes": 264,
+        "sha256": "e42842e98293336515b09d65ed48ae9d75f7eb644e5af6a0772fd17a7b0e2fba"
+      },
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "unit-superdesktop-app",
+      "title": "SuperDesktop production composition contracts",
+      "state": "passed",
+      "reason": "passed",
+      "duration_ms": 1114,
+      "exit_code": 0,
+      "timed_out": false,
+      "argv": [
+        "cargo.exe",
+        "test",
+        "-p",
+        "superdesktop-app",
+        "--locked",
+        "--offline"
+      ],
+      "stdout": {
+        "path": "cases/unit-superdesktop-app/stdout.log",
+        "bytes": 8030,
+        "sha256": "8c5d1a45599142d946fa5fba508699bee3eb9363c59836a6a72052ccec247a71"
+      },
+      "stderr": {
+        "path": "cases/unit-superdesktop-app/stderr.log",
+        "bytes": 381,
+        "sha256": "237f28ea25731138a8cd9bcf88f471b81fa592e27ec823a96c3df4b0d01b1688"
+      },
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "source-explorer-policy",
+      "title": "Normal product paths are independent from Windows Explorer",
+      "state": "passed",
+      "reason": "passed",
+      "duration_ms": 355,
+      "exit_code": 0,
+      "timed_out": false,
+      "argv": [
+        "cargo.exe",
+        "test",
+        "-p",
+        "superdesktop-utit",
+        "--locked",
+        "--offline",
+        "explorer_policy::tests::production_gui_and_provider_paths_are_explorer_free",
+        "--",
+        "--exact"
+      ],
+      "stdout": {
+        "path": "cases/source-explorer-policy/stdout.log",
+        "bytes": 314,
+        "sha256": "6c26a85adfd7d6e95dc902309f1df5e02f0e9ea023f7d0707e88772a47d12fdf"
+      },
+      "stderr": {
+        "path": "cases/source-explorer-policy/stderr.log",
+        "bytes": 260,
+        "sha256": "5e5758d18472bd0bf02315382cb963d130a92edc3d200663654703e8796ceb92"
+      },
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "openspec-strict",
+      "title": "UTIT strict OpenSpec validation",
+      "state": "passed",
+      "reason": "passed",
+      "duration_ms": 1717,
+      "exit_code": 0,
+      "timed_out": false,
+      "argv": [
+        "openspec.cmd",
+        "validate",
+        "add-superdesktop-utit-runner",
+        "--strict",
+        "--json"
+      ],
+      "stdout": {
+        "path": "cases/openspec-strict/stdout.log",
+        "bytes": 391,
+        "sha256": "ffea8b017e3adbd326b9594fb07e854f5c5cef04dd8787bd7e22d9dcdbd90d30"
+      },
+      "stderr": null,
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "workspace-tests",
+      "title": "Locked offline workspace tests",
+      "state": "passed",
+      "reason": "passed",
+      "duration_ms": 9213,
+      "exit_code": 0,
+      "timed_out": false,
+      "argv": [
+        "cargo.exe",
+        "test",
+        "--workspace",
+        "--locked",
+        "--offline"
+      ],
+      "stdout": {
+        "path": "cases/workspace-tests/stdout.log",
+        "bytes": 47222,
+        "sha256": "5621b6803761b289201b2107821ee2e37be0f7fa8e62bf28c529e57559cc51bb"
+      },
+      "stderr": {
+        "path": "cases/workspace-tests/stderr.log",
+        "bytes": 3699,
+        "sha256": "ee31738f8b6fec8c60b9fcb0871a81afe86c254e3db8090c6e5ced3ee3303f0b"
+      },
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "workspace-clippy",
+      "title": "Workspace Clippy warnings as errors",
+      "state": "passed",
+      "reason": "passed",
+      "duration_ms": 606,
+      "exit_code": 0,
+      "timed_out": false,
+      "argv": [
+        "cargo.exe",
+        "clippy",
+        "--workspace",
+        "--all-targets",
+        "--locked",
+        "--offline",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "stdout": null,
+      "stderr": {
+        "path": "cases/workspace-clippy/stderr.log",
+        "bytes": 72,
+        "sha256": "dd621e9ff7c9eac161c730aa8a79332dd68698435a7a84d044d9ad39dfa1f5d2"
+      },
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "workspace-release",
+      "title": "Product workspace release build (running UTIT excluded)",
+      "state": "passed",
+      "reason": "passed",
+      "duration_ms": 556,
+      "exit_code": 0,
+      "timed_out": false,
+      "argv": [
+        "cargo.exe",
+        "build",
+        "--workspace",
+        "--release",
+        "--exclude",
+        "superdesktop-utit",
+        "--locked",
+        "--offline"
+      ],
+      "stdout": null,
+      "stderr": {
+        "path": "cases/workspace-release/stderr.log",
+        "bytes": 62,
+        "sha256": "a40c1884a95654da1e9ce0b9042cc3b906a7c879f74bfc6527def185ef03cdb2"
+      },
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "gui-taskbar-live",
+      "title": "Live taskbar rows and labels",
+      "state": "passed",
+      "reason": "passed",
+      "duration_ms": 10116,
+      "exit_code": 0,
+      "timed_out": false,
+      "argv": [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "D:\\SuperExplorer\\SuperDesktop\\scripts\\capture-taskbar-live-production.ps1",
+        "-Workspace",
+        "D:\\SuperExplorer\\SuperDesktop",
+        "-OutputPath",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-taskbar-live/taskbar/report.json",
+        "-ScreenshotPath",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-taskbar-live/taskbar/taskbar.png"
+      ],
+      "stdout": {
+        "path": "cases/gui-taskbar-live/stdout.log",
+        "bytes": 1830,
+        "sha256": "af829056efceb3e297d943d217c650be05d8591756520e3d0766e6185ca08747"
+      },
+      "stderr": null,
+      "artifacts": [
+        {
+          "path": "cases/gui-taskbar-live/taskbar/report.json",
+          "bytes": 1829,
+          "sha256": "df3c46ed2ddb5e80c88b64ac11a752d8bfa3f9921626289acb4bfaf7f2e24fe7"
+        },
+        {
+          "path": "cases/gui-taskbar-live/taskbar/taskbar.png",
+          "bytes": 12015,
+          "sha256": "d495f1ad489ae87b4aac3fd2ed15c94afcfd2f8dd38304086c1c7f89718fe956"
+        }
+      ],
+      "recovery_verified": true
+    },
+    {
+      "id": "gui-taskbar-window-actions",
+      "title": "Taskbar application left/right pointer parity",
+      "state": "passed",
+      "reason": "passed",
+      "duration_ms": 9158,
+      "exit_code": 0,
+      "timed_out": false,
+      "argv": [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "D:\\SuperExplorer\\SuperDesktop\\scripts\\capture-taskbar-window-actions.ps1",
+        "-Workspace",
+        "D:\\SuperExplorer\\SuperDesktop",
+        "-EvidenceDirectory",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-taskbar-window-actions/window-actions"
+      ],
+      "stdout": {
+        "path": "cases/gui-taskbar-window-actions/stdout.log",
+        "bytes": 1724,
+        "sha256": "10e48ad0980c7b8f9dfdfc3f4d8ba8a235d41786ac6083a4bc1efa725e3c4604"
+      },
+      "stderr": null,
+      "artifacts": [
+        {
+          "path": "cases/gui-taskbar-window-actions/window-actions/report.json",
+          "bytes": 1723,
+          "sha256": "4f572842a4815d56618e4b8bea39092b806f67465d741e7b67d7d689d8a481ac"
+        }
+      ],
+      "recovery_verified": true
+    },
+    {
+      "id": "gui-start",
+      "title": "Owned Start home and all apps",
+      "state": "passed",
+      "reason": "passed",
+      "duration_ms": 15410,
+      "exit_code": 0,
+      "timed_out": false,
+      "argv": [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "D:\\SuperExplorer\\SuperDesktop\\scripts\\capture-start-production.ps1",
+        "-Workspace",
+        "D:\\SuperExplorer\\SuperDesktop",
+        "-OutputPath",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-start/start/report.json",
+        "-HomeScreenshotPath",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-start/start/home.png",
+        "-CenteredScreenshotPath",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-start/start/centered.png",
+        "-AllAppsScreenshotPath",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-start/start/all-apps.png",
+        "-PowerScreenshotPath",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-start/start/power.png",
+        "-Locale",
+        "zh-TW",
+        "-SuppressExplorer"
+      ],
+      "stdout": {
+        "path": "cases/gui-start/stdout.log",
+        "bytes": 4478,
+        "sha256": "76ef62712b3f402c358f62b33789716de0de6c19657914f90ed6ccf0abcb07c0"
+      },
+      "stderr": null,
+      "artifacts": [
+        {
+          "path": "cases/gui-start/start/report.json",
+          "bytes": 4477,
+          "sha256": "b540a392c4b4eaa13b8910a345d12542d3df85591ef197ac315a20c503c8dd92"
+        },
+        {
+          "path": "cases/gui-start/start/home.png",
+          "bytes": 121377,
+          "sha256": "0c2d90b1970183c2ba71927da38c03bc3344eb2d7d528a2bc7c5ed18d1887bb0"
+        },
+        {
+          "path": "cases/gui-start/start/centered.png",
+          "bytes": 121526,
+          "sha256": "b2ffe5d9f90e193b24f5ffbd55d0d7d006cfbb91b2ebaf139310ff516871ecc3"
+        },
+        {
+          "path": "cases/gui-start/start/all-apps.png",
+          "bytes": 126347,
+          "sha256": "56df6f978c2bd76148bc6f6568c44db7e4b3fad62a4830e4de1353941b5deba9"
+        }
+      ],
+      "recovery_verified": true
+    },
+    {
+      "id": "gui-notification-overflow",
+      "title": "Explorer-free visible and hidden notification icon pointer parity",
+      "state": "failed",
+      "reason": "nonzero-exit;missing-artifact:notifyicon/report.json;recovery-report-read:系統找不到指定的檔案。 (os error 2)",
+      "duration_ms": 28281,
+      "exit_code": 1,
+      "timed_out": false,
+      "argv": [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "D:\\SuperExplorer\\SuperDesktop\\scripts\\capture-notifyicon-compatibility.ps1",
+        "-Workspace",
+        "D:\\SuperExplorer\\SuperDesktop",
+        "-OutputPath",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-notification-overflow/notifyicon/report.json",
+        "-ScreenshotPath",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-notification-overflow/notifyicon/overflow.png"
+      ],
+      "stdout": null,
+      "stderr": {
+        "path": "cases/gui-notification-overflow/stderr.log",
+        "bytes": 539,
+        "sha256": "b758d0e9e7366d5f4f6d0a925a7e5ad18f914e3e862df96a6c5db95c437b2ed3"
+      },
+      "artifacts": [
+        {
+          "path": "cases/gui-notification-overflow/notifyicon/overflow.png",
+          "bytes": 59494,
+          "sha256": "9cda6a28735e8a236e5495f7c238b0b189de4df7b8319662e7ebf02fdd7e52ae"
+        }
+      ],
+      "recovery_verified": false
+    },
+    {
+      "id": "gui-desktop-marquee",
+      "title": "Desktop marquee selection",
+      "state": "failed",
+      "reason": "nonzero-exit;missing-artifact:desktop/report.json",
+      "duration_ms": 8503,
+      "exit_code": 1,
+      "timed_out": false,
+      "argv": [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "D:\\SuperExplorer\\SuperDesktop\\scripts\\capture-desktop-marquee-production.ps1",
+        "-Workspace",
+        "D:\\SuperExplorer\\SuperDesktop",
+        "-OutputPath",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-desktop-marquee/desktop/report.json",
+        "-ScreenshotPath",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-desktop-marquee/desktop/marquee.png"
+      ],
+      "stdout": null,
+      "stderr": {
+        "path": "cases/gui-desktop-marquee/stderr.log",
+        "bytes": 541,
+        "sha256": "373c4b8666691a46fb765f426816c0f9ed0a93c65b377b6912ace30d623f6123"
+      },
+      "artifacts": [
+        {
+          "path": "cases/gui-desktop-marquee/desktop/marquee.png",
+          "bytes": 22964828,
+          "sha256": "dc19bca54b396d81333ae02a3f4cd5bc305cad53999aad1466853902e887cad8"
+        }
+      ],
+      "recovery_verified": true
+    },
+    {
+      "id": "gui-show-desktop",
+      "title": "Explorer-free Show desktop cycles",
+      "state": "failed",
+      "reason": "nonzero-exit;missing-artifact:show-desktop/light-row1-report.json;recovery-report-read:系統找不到指定的檔案。 (os error 2)",
+      "duration_ms": 6797,
+      "exit_code": 1,
+      "timed_out": false,
+      "argv": [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "D:\\SuperExplorer\\SuperDesktop\\scripts\\capture-show-desktop-corner.ps1",
+        "-Workspace",
+        "D:\\SuperExplorer\\SuperDesktop",
+        "-EvidenceDirectory",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-show-desktop/show-desktop",
+        "-Theme",
+        "light",
+        "-Rows",
+        "1",
+        "-SuppressExplorer",
+        "-ExerciseCycle"
+      ],
+      "stdout": null,
+      "stderr": {
+        "path": "cases/gui-show-desktop/stderr.log",
+        "bytes": 520,
+        "sha256": "70d1579587a84c4e97958613d71ab3544c5138ae231ec6abbcc50d7af230ce6a"
+      },
+      "artifacts": [],
+      "recovery_verified": false
+    },
+    {
+      "id": "gui-notification-center",
+      "title": "Explorer-free notification center",
+      "state": "failed",
+      "reason": "nonzero-exit;missing-artifact:notifications/light-report.json;recovery-report-read:系統找不到指定的檔案。 (os error 2)",
+      "duration_ms": 2018,
+      "exit_code": 1,
+      "timed_out": false,
+      "argv": [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "D:\\SuperExplorer\\SuperDesktop\\scripts\\capture-notification-center.ps1",
+        "-Workspace",
+        "D:\\SuperExplorer\\SuperDesktop",
+        "-EvidenceDirectory",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-notification-center/notifications",
+        "-Theme",
+        "light",
+        "-ExerciseActions"
+      ],
+      "stdout": null,
+      "stderr": {
+        "path": "cases/gui-notification-center/stderr.log",
+        "bytes": 439,
+        "sha256": "4fa60c4c6c253a33cae80338cfb07d1ce14f35c048a1ea585d55cbeef19e5665"
+      },
+      "artifacts": [],
+      "recovery_verified": false
+    },
+    {
+      "id": "gui-system-status",
+      "title": "Explorer-free input and volume left/right pointer parity",
+      "state": "failed",
+      "reason": "nonzero-exit;missing-artifact:system-status/headful-report.json;recovery-report-read:系統找不到指定的檔案。 (os error 2)",
+      "duration_ms": 1668,
+      "exit_code": 1,
+      "timed_out": false,
+      "argv": [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "D:\\SuperExplorer\\SuperDesktop\\scripts\\capture-system-status-production.ps1",
+        "-Workspace",
+        "D:\\SuperExplorer\\SuperDesktop",
+        "-EvidenceDirectory",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-system-status/system-status",
+        "-SuppressExplorer",
+        "-SkipProfileSwitch"
+      ],
+      "stdout": null,
+      "stderr": {
+        "path": "cases/gui-system-status/stderr.log",
+        "bytes": 437,
+        "sha256": "16aea3f8db498b31d7f23c63ecdb2dc9439e133374bbf5bac9fac0429daf75ee"
+      },
+      "artifacts": [],
+      "recovery_verified": false
+    },
+    {
+      "id": "gui-volume-generation-recovery",
+      "title": "Volume pointer and keyboard recovery across status-host generations",
+      "state": "failed",
+      "reason": "nonzero-exit;missing-artifact:volume-recovery/headful-report.json;missing-artifact:volume-recovery/pointer-recovered.png;missing-artifact:volume-recovery/keyboard-recovered.png",
+      "duration_ms": 5743,
+      "exit_code": 1,
+      "timed_out": false,
+      "argv": [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "D:\\SuperExplorer\\SuperDesktop\\scripts\\capture-volume-generation-recovery.ps1",
+        "-Workspace",
+        "D:\\SuperExplorer\\SuperDesktop",
+        "-EvidenceDirectory",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-volume-generation-recovery/volume-recovery"
+      ],
+      "stdout": null,
+      "stderr": {
+        "path": "cases/gui-volume-generation-recovery/stderr.log",
+        "bytes": 427,
+        "sha256": "88663035eee0d364571c4178e0c99d39b0731a12053356edd65c4e8b74d48a64"
+      },
+      "artifacts": [
+        {
+          "path": "cases/gui-volume-generation-recovery/volume-recovery/volume-recovery.log",
+          "bytes": 1303,
+          "sha256": "ad1b749a7ea3f4f70c0d2fa803d0e44c5e0d41d436aa989f49aecd5f11d0a0a6"
+        }
+      ],
+      "recovery_verified": true
+    },
+    {
+      "id": "gui-taskbar-resize",
+      "title": "Explorer-free taskbar resize and lock",
+      "state": "failed",
+      "reason": "nonzero-exit;missing-artifact:resize/headful-report.json;recovery-report-read:系統找不到指定的檔案。 (os error 2)",
+      "duration_ms": 2168,
+      "exit_code": 1,
+      "timed_out": false,
+      "argv": [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "D:\\SuperExplorer\\SuperDesktop\\scripts\\capture-taskbar-resize-lock.ps1",
+        "-Workspace",
+        "D:\\SuperExplorer\\SuperDesktop",
+        "-EvidenceDirectory",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-taskbar-resize/resize",
+        "-SuppressExplorer"
+      ],
+      "stdout": null,
+      "stderr": {
+        "path": "cases/gui-taskbar-resize/stderr.log",
+        "bytes": 470,
+        "sha256": "e7d6371fcb4d6001e08be1992ebe2e91aba239d7c2d8772e53fc24215c3f47f1"
+      },
+      "artifacts": [],
+      "recovery_verified": false
+    },
+    {
+      "id": "gui-context-popup-topmost-runtime",
+      "title": "Owned taskbar context topmost and AppBar fallback survival",
+      "state": "failed",
+      "reason": "nonzero-exit;missing-artifact:topmost-runtime/headful-report.json",
+      "duration_ms": 6545,
+      "exit_code": 1,
+      "timed_out": false,
+      "argv": [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "D:\\SuperExplorer\\SuperDesktop\\scripts\\capture-taskbar-resize-lock.ps1",
+        "-Workspace",
+        "D:\\SuperExplorer\\SuperDesktop",
+        "-EvidenceDirectory",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-context-popup-topmost-runtime/topmost-runtime",
+        "-ForceAppBarUnavailable"
+      ],
+      "stdout": null,
+      "stderr": {
+        "path": "cases/gui-context-popup-topmost-runtime/stderr.log",
+        "bytes": 355,
+        "sha256": "1ee562fbeca37ce54938af5a970110aef6c784f12e2ef4ec44b22a290f27ca19"
+      },
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "gui-system-context-topmost",
+      "title": "Owned input and volume context topmost",
+      "state": "failed",
+      "reason": "nonzero-exit;missing-artifact:system-context-topmost/headful-report.json",
+      "duration_ms": 6900,
+      "exit_code": 1,
+      "timed_out": false,
+      "argv": [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "D:\\SuperExplorer\\SuperDesktop\\scripts\\capture-system-status-production.ps1",
+        "-Workspace",
+        "D:\\SuperExplorer\\SuperDesktop",
+        "-EvidenceDirectory",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-system-context-topmost/system-context-topmost",
+        "-SkipProfileSwitch",
+        "-SkipStartFocusVerification"
+      ],
+      "stdout": null,
+      "stderr": {
+        "path": "cases/gui-system-context-topmost/stderr.log",
+        "bytes": 484,
+        "sha256": "36b7485511246d7a864b380222298f1eb6518929e2e417ec9d3af3dfaa6993da"
+      },
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "gui-taskbar-auto-hide",
+      "title": "Explorer-free taskbar auto-hide",
+      "state": "failed",
+      "reason": "nonzero-exit;missing-artifact:auto-hide/headful-report.json;recovery-report-read:系統找不到指定的檔案。 (os error 2)",
+      "duration_ms": 7349,
+      "exit_code": 1,
+      "timed_out": false,
+      "argv": [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "D:\\SuperExplorer\\SuperDesktop\\scripts\\capture-taskbar-auto-hide.ps1",
+        "-Workspace",
+        "D:\\SuperExplorer\\SuperDesktop",
+        "-EvidenceDirectory",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-taskbar-auto-hide/auto-hide",
+        "-Rows",
+        "2",
+        "-SuppressExplorer"
+      ],
+      "stdout": null,
+      "stderr": {
+        "path": "cases/gui-taskbar-auto-hide/stderr.log",
+        "bytes": 502,
+        "sha256": "48ebf6ab2b80a75c26ee7645a3db865c1da21c761098149c507e45f02d8cdd92"
+      },
+      "artifacts": [],
+      "recovery_verified": false
+    },
+    {
+      "id": "gui-taskbar-hover-preview",
+      "title": "Explorer-free taskbar hover previews",
+      "state": "failed",
+      "reason": "nonzero-exit;missing-artifact:hover-preview/headful-report.json;missing-artifact:hover-preview/hover-preview.png;recovery-report-read:系統找不到指定的檔案。 (os error 2)",
+      "duration_ms": 3930,
+      "exit_code": 1,
+      "timed_out": false,
+      "argv": [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "D:\\SuperExplorer\\SuperDesktop\\scripts\\capture-taskbar-hover-preview.ps1",
+        "-Workspace",
+        "D:\\SuperExplorer\\SuperDesktop",
+        "-EvidenceDirectory",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-taskbar-hover-preview/hover-preview"
+      ],
+      "stdout": null,
+      "stderr": {
+        "path": "cases/gui-taskbar-hover-preview/stderr.log",
+        "bytes": 426,
+        "sha256": "eccc68fb6d27a52a1e1790eca840fed4f7ceb5acf806ee8fe400fe25108a12dd"
+      },
+      "artifacts": [],
+      "recovery_verified": false
+    },
+    {
+      "id": "gui-win-shift-s-snipping",
+      "title": "Owned-shell native Win+Shift+S with bounded inbox Explorer broker",
+      "state": "failed",
+      "reason": "nonzero-exit;missing-artifact:screen-snip/headful-report.json;missing-artifact:screen-snip/screen-snip.log",
+      "duration_ms": 6646,
+      "exit_code": 1,
+      "timed_out": false,
+      "argv": [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "D:\\SuperExplorer\\SuperDesktop\\scripts\\capture-win-shift-s-snipping.ps1",
+        "-Workspace",
+        "D:\\SuperExplorer\\SuperDesktop",
+        "-EvidenceDirectory",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-win-shift-s-snipping/screen-snip"
+      ],
+      "stdout": null,
+      "stderr": {
+        "path": "cases/gui-win-shift-s-snipping/stderr.log",
+        "bytes": 369,
+        "sha256": "4c1f285e142b84cd2a47da9d5a8258b6bc5b69f9dd186480015a306fcaad7de3"
+      },
+      "artifacts": [],
+      "recovery_verified": true
+    },
+    {
+      "id": "gui-win-key-start-toggle",
+      "title": "Standalone Windows key opens and closes owned Start",
+      "state": "failed",
+      "reason": "nonzero-exit;missing-artifact:win-key-start/start-open.png;missing-artifact:win-key-start/win-key-start.log",
+      "duration_ms": 6343,
+      "exit_code": 1,
+      "timed_out": false,
+      "argv": [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "D:\\SuperExplorer\\SuperDesktop\\scripts\\capture-win-key-start-toggle.ps1",
+        "-Workspace",
+        "D:\\SuperExplorer\\SuperDesktop",
+        "-EvidenceDirectory",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-win-key-start-toggle/win-key-start"
+      ],
+      "stdout": {
+        "path": "cases/gui-win-key-start-toggle/stdout.log",
+        "bytes": 1151,
+        "sha256": "e225490f4d91487f504f401c6220c1a5ea6c8ea3f5fcb869536a75fb0752a59c"
+      },
+      "stderr": {
+        "path": "cases/gui-win-key-start-toggle/stderr.log",
+        "bytes": 369,
+        "sha256": "d5e1bccdf84e9fdb02300dc0b9c99a3038253ee998a94d306ac6759fa65e8d30"
+      },
+      "artifacts": [
+        {
+          "path": "cases/gui-win-key-start-toggle/win-key-start/headful-report.json",
+          "bytes": 1151,
+          "sha256": "e225490f4d91487f504f401c6220c1a5ea6c8ea3f5fcb869536a75fb0752a59c"
+        }
+      ],
+      "recovery_verified": true
+    },
+    {
+      "id": "gui-minimized-window-shelf",
+      "title": "Owned-shell minimized windows stay taskbar-only and restore exactly",
+      "state": "failed",
+      "reason": "nonzero-exit;missing-artifact:minimized-window-shelf/minimized-desktop.png;missing-artifact:minimized-window-shelf/minimized-window-shelf.log",
+      "duration_ms": 5842,
+      "exit_code": 1,
+      "timed_out": false,
+      "argv": [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "D:\\SuperExplorer\\SuperDesktop\\scripts\\capture-minimized-window-shelf.ps1",
+        "-Workspace",
+        "D:\\SuperExplorer\\SuperDesktop",
+        "-EvidenceDirectory",
+        "D:\\SuperExplorer\\SuperDesktop\\openspec\\changes\\restore-owned-shell-system-interactions\\evidence\\4.2\\shell-parity-2\\cases\\gui-minimized-window-shelf/minimized-window-shelf"
+      ],
+      "stdout": {
+        "path": "cases/gui-minimized-window-shelf/stdout.log",
+        "bytes": 1247,
+        "sha256": "1c1e225f781d2a39df3123549ed4a01af8a8a2a071770aa2eedf3e519cde93c8"
+      },
+      "stderr": {
+        "path": "cases/gui-minimized-window-shelf/stderr.log",
+        "bytes": 347,
+        "sha256": "7b027180cfae2238d96391c25550098651c9244491bc0a54dfbd78f4027b4ecf"
+      },
+      "artifacts": [
+        {
+          "path": "cases/gui-minimized-window-shelf/minimized-window-shelf/headful-report.json",
+          "bytes": 1247,
+          "sha256": "1c1e225f781d2a39df3123549ed4a01af8a8a2a071770aa2eedf3e519cde93c8"
+        }
+      ],
+      "recovery_verified": true
+    }
+  ]
+}

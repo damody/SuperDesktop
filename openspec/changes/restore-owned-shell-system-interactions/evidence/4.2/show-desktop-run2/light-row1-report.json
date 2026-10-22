@@ -1,0 +1,56 @@
+{
+    "schema":  "owned-show-desktop-corner-headful/v1",
+    "result":  "passed",
+    "theme":  "light",
+    "rows":  1,
+    "app_sha256":  "ec63210ee3ca544a5b1aaaa9005697ca230c3174da941fb6648dcce069a29557",
+    "explorer_before":  [
+                            4712
+                        ],
+    "explorer_absent_during_capture":  true,
+    "uia":  {
+                "control_type":  "ControlType.Button",
+                "name":  "Show desktop",
+                "invoke_pattern":  true
+            },
+    "root_bounds":  {
+                        "left":  -12,
+                        "width":  3864,
+                        "top":  2090,
+                        "height":  82
+                    },
+    "monitor_bounds":  {
+                           "left":  0,
+                           "width":  3840,
+                           "top":  0,
+                           "height":  2160
+                       },
+    "corner_bounds":  {
+                          "left":  3826,
+                          "width":  14,
+                          "top":  2092,
+                          "right_gap":  0,
+                          "height":  70
+                      },
+    "cycle_exercised":  true,
+    "uia_cycle":  true,
+    "pointer_cycle":  true,
+    "physical_win_d_cycle":  true,
+    "visible_minimized":  2,
+    "visible_restored":  2,
+    "pre_minimized_preserved":  true,
+    "screenshots":  [
+                        {
+                            "sha256":  "d1c92b0b7f60ecf615978ec8715615cc5cbf9e46baf6b6bd9224fc333e224a25",
+                            "name":  "light-row1-before.png"
+                        },
+                        {
+                            "sha256":  "f9a62322cc8bd7a4f68b764dd3a44aea4239374494a25b124d41fedf4adf4744",
+                            "name":  "light-row1-focus-hover.png"
+                        }
+                    ],
+    "forbidden_processes_launched":  [
+
+                                     ],
+    "shell_delegation":  false
+}

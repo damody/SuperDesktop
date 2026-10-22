@@ -1,0 +1,201 @@
+{
+  "schema": "system-status-headful/v3",
+  "result": "passed",
+  "app_sha256": "dabdc8715e4c2c69b40281254bb04b386cfa404502f1fbebf2bc29661c3ffcc5",
+  "original_input_profile": "zh-TW",
+  "switched_input_profile": "繁體中文 (台灣). 嘸蝦米",
+  "original_profile_restored": true,
+  "language_preferences_invoked": false,
+  "language_preferences_visibility_claimed": false,
+  "clock_weekday_visible": true,
+  "clock_second_advanced": true,
+  "start_survived_switch": true,
+  "start_focus_restored_trace": true,
+  "owned_flyouts": [
+    "network-power",
+    "input",
+    "volume",
+    "calendar"
+  ],
+  "pointer_interactions": {
+    "input_left_flyout": true,
+    "input_right_context": true,
+    "volume_left_flyout": true,
+    "volume_right_context": true,
+    "background_context_absent": true,
+    "physical_pointer": true,
+    "volume_continuous_drag": true,
+    "volume_drag_steps": 24
+  },
+  "context_topmost": {
+    "input": {
+      "popup_hwnd": 22809202,
+      "ws_ex_topmost": true,
+      "dismissed_after_focus_loss": true
+    },
+    "volume": {
+      "popup_hwnd": 23136882,
+      "ws_ex_topmost": true,
+      "dismissed_after_focus_loss": true
+    }
+  },
+  "geometry_thresholds": {
+    "width_tolerance_dip": 16.0,
+    "taskbar_gap_min_dip": 2.0,
+    "taskbar_gap_max_dip": 16.0
+  },
+  "geometry_records": [
+    {
+      "kind": "network-power",
+      "hwnd": 57213994,
+      "owned_popup_count": 1,
+      "dpi": 168,
+      "scale": 1.75,
+      "expected_width_dip": 360.0,
+      "width_dip": 373.7142857142857,
+      "height_dip": 646.8571428571429,
+      "taskbar_gap_dip": 4.571428571428571,
+      "taskbar_gap_max_dip": 142.85714285714286,
+      "contained": true,
+      "popup_bounds": {
+        "left": 3184.0,
+        "top": 810.0,
+        "right": 3838.0,
+        "bottom": 1942.0
+      },
+      "taskbar_bounds": {
+        "left": -12.0,
+        "top": 1950.0,
+        "right": 3852.0,
+        "bottom": 2172.0
+      },
+      "monitor_bounds": {
+        "left": 0,
+        "top": 0,
+        "right": 3840,
+        "bottom": 2160
+      }
+    },
+    {
+      "kind": "input",
+      "hwnd": 57279530,
+      "owned_popup_count": 1,
+      "dpi": 168,
+      "scale": 1.75,
+      "expected_width_dip": 360.0,
+      "width_dip": 373.7142857142857,
+      "height_dip": 286.85714285714283,
+      "taskbar_gap_dip": 4.571428571428571,
+      "taskbar_gap_max_dip": 142.85714285714286,
+      "contained": true,
+      "popup_bounds": {
+        "left": 3184.0,
+        "top": 1440.0,
+        "right": 3838.0,
+        "bottom": 1942.0
+      },
+      "taskbar_bounds": {
+        "left": -12.0,
+        "top": 1950.0,
+        "right": 3852.0,
+        "bottom": 2172.0
+      },
+      "monitor_bounds": {
+        "left": 0,
+        "top": 0,
+        "right": 3840,
+        "bottom": 2160
+      }
+    },
+    {
+      "kind": "volume",
+      "hwnd": 57476138,
+      "owned_popup_count": 1,
+      "dpi": 168,
+      "scale": 1.75,
+      "expected_width_dip": 360.0,
+      "width_dip": 373.7142857142857,
+      "height_dip": 190.85714285714286,
+      "taskbar_gap_dip": 4.571428571428571,
+      "taskbar_gap_max_dip": 142.85714285714286,
+      "contained": true,
+      "popup_bounds": {
+        "left": 3184.0,
+        "top": 1608.0,
+        "right": 3838.0,
+        "bottom": 1942.0
+      },
+      "taskbar_bounds": {
+        "left": -12.0,
+        "top": 1950.0,
+        "right": 3852.0,
+        "bottom": 2172.0
+      },
+      "monitor_bounds": {
+        "left": 0,
+        "top": 0,
+        "right": 3840,
+        "bottom": 2160
+      }
+    },
+    {
+      "kind": "calendar",
+      "hwnd": 32243958,
+      "owned_popup_count": 1,
+      "dpi": 168,
+      "scale": 1.75,
+      "expected_width_dip": 380.0,
+      "width_dip": 393.7142857142857,
+      "height_dip": 526.8571428571429,
+      "taskbar_gap_dip": 4.571428571428571,
+      "taskbar_gap_max_dip": 142.85714285714286,
+      "contained": true,
+      "popup_bounds": {
+        "left": 3149.0,
+        "top": 1020.0,
+        "right": 3838.0,
+        "bottom": 1942.0
+      },
+      "taskbar_bounds": {
+        "left": -12.0,
+        "top": 1950.0,
+        "right": 3852.0,
+        "bottom": 2172.0
+      },
+      "monitor_bounds": {
+        "left": 0,
+        "top": 0,
+        "right": 3840,
+        "bottom": 2160
+      }
+    }
+  ],
+  "explorer_suppressed": true,
+  "explorer_before": [
+    3472,
+    44368
+  ],
+  "explorer_absent_during_capture": true,
+  "screenshots": [
+    {
+      "name": "calendar-flyout.png",
+      "sha256": "a8220dc079cabda90e7b07c4c8b3dffe39bf03f44f343d58dfcda6894d5cdcd1",
+      "bytes": 433393
+    },
+    {
+      "name": "input-flyout.png",
+      "sha256": "ad1f8891214816472e42b57ca2833abc0dabe9db64f0b204df4ac659576ad6da",
+      "bytes": 411007
+    },
+    {
+      "name": "network-power-flyout.png",
+      "sha256": "a9d434ac169ac401db525ccbad4bca62dfcce4ea213009de7249da5ca268b353",
+      "bytes": 455726
+    },
+    {
+      "name": "volume-flyout.png",
+      "sha256": "5dbb254dec87282c20b7e78cfbbe895adf44f653579fa0f20cb1bb284d9273dd",
+      "bytes": 394988
+    }
+  ]
+}

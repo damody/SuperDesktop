@@ -1,0 +1,27 @@
+{
+    "schema":  "owned-win-key-start-toggle-headful/v1",
+    "result":  "failed",
+    "app_path":  "D:\\SuperExplorer\\SuperDesktop\\target\\release\\superdesktop-app.exe",
+    "app_sha256":  "A43FF1DCF8A5CD0914129131AB1B1062D1D9B323C451B2377551DC1C425F0C6C",
+    "physical_gesture":  "Left Windows key down/up twice",
+    "injected_input":  true,
+    "observed":  {
+
+                 },
+    "screenshot":  null,
+    "screenshot_sha256":  null,
+    "trace":  null,
+    "trace_sha256":  null,
+    "shell_before":  {
+                         "present":  true,
+                         "value":  "\"\\\\?\\D:\\SuperExplorer\\SuperDesktop\\target\\release\\superdesktop-app.exe\" --shell --explicit-opt-in"
+                     },
+    "shell_after":  {
+                        "present":  true,
+                        "value":  "\"\\\\?\\D:\\SuperExplorer\\SuperDesktop\\target\\release\\superdesktop-app.exe\" --shell --explicit-opt-in"
+                    },
+    "shell_restored":  true,
+    "explorer_present_before":  true,
+    "explorer_restored":  true,
+    "failure":  "Owned-shell hotkey hook did not become active"
+}

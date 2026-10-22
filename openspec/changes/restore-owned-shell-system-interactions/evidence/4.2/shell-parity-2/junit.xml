@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="SuperDesktop UTIT shell-parity" tests="25" failures="14" skipped="0">
+  <testcase classname="superdesktop.utit" name="UTIT unit and fixture tests" time="2.167"></testcase>
+  <testcase classname="superdesktop.utit" name="Taskbar model and GUI contracts" time="4.026"></testcase>
+  <testcase classname="superdesktop.utit" name="SuperDesktop production composition contracts" time="1.114"></testcase>
+  <testcase classname="superdesktop.utit" name="Normal product paths are independent from Windows Explorer" time="0.355"></testcase>
+  <testcase classname="superdesktop.utit" name="UTIT strict OpenSpec validation" time="1.717"></testcase>
+  <testcase classname="superdesktop.utit" name="Locked offline workspace tests" time="9.213"></testcase>
+  <testcase classname="superdesktop.utit" name="Workspace Clippy warnings as errors" time="0.606"></testcase>
+  <testcase classname="superdesktop.utit" name="Product workspace release build (running UTIT excluded)" time="0.556"></testcase>
+  <testcase classname="superdesktop.utit" name="Live taskbar rows and labels" time="10.116"></testcase>
+  <testcase classname="superdesktop.utit" name="Taskbar application left/right pointer parity" time="9.158"></testcase>
+  <testcase classname="superdesktop.utit" name="Owned Start home and all apps" time="15.410"></testcase>
+  <testcase classname="superdesktop.utit" name="Explorer-free visible and hidden notification icon pointer parity" time="28.281"><failure message="nonzero-exit;missing-artifact:notifyicon/report.json;recovery-report-read:系統找不到指定的檔案。 (os error 2)" /></testcase>
+  <testcase classname="superdesktop.utit" name="Desktop marquee selection" time="8.503"><failure message="nonzero-exit;missing-artifact:desktop/report.json" /></testcase>
+  <testcase classname="superdesktop.utit" name="Explorer-free Show desktop cycles" time="6.797"><failure message="nonzero-exit;missing-artifact:show-desktop/light-row1-report.json;recovery-report-read:系統找不到指定的檔案。 (os error 2)" /></testcase>
+  <testcase classname="superdesktop.utit" name="Explorer-free notification center" time="2.018"><failure message="nonzero-exit;missing-artifact:notifications/light-report.json;recovery-report-read:系統找不到指定的檔案。 (os error 2)" /></testcase>
+  <testcase classname="superdesktop.utit" name="Explorer-free input and volume left/right pointer parity" time="1.668"><failure message="nonzero-exit;missing-artifact:system-status/headful-report.json;recovery-report-read:系統找不到指定的檔案。 (os error 2)" /></testcase>
+  <testcase classname="superdesktop.utit" name="Volume pointer and keyboard recovery across status-host generations" time="5.743"><failure message="nonzero-exit;missing-artifact:volume-recovery/headful-report.json;missing-artifact:volume-recovery/pointer-recovered.png;missing-artifact:volume-recovery/keyboard-recovered.png" /></testcase>
+  <testcase classname="superdesktop.utit" name="Explorer-free taskbar resize and lock" time="2.168"><failure message="nonzero-exit;missing-artifact:resize/headful-report.json;recovery-report-read:系統找不到指定的檔案。 (os error 2)" /></testcase>
+  <testcase classname="superdesktop.utit" name="Owned taskbar context topmost and AppBar fallback survival" time="6.545"><failure message="nonzero-exit;missing-artifact:topmost-runtime/headful-report.json" /></testcase>
+  <testcase classname="superdesktop.utit" name="Owned input and volume context topmost" time="6.900"><failure message="nonzero-exit;missing-artifact:system-context-topmost/headful-report.json" /></testcase>
+  <testcase classname="superdesktop.utit" name="Explorer-free taskbar auto-hide" time="7.349"><failure message="nonzero-exit;missing-artifact:auto-hide/headful-report.json;recovery-report-read:系統找不到指定的檔案。 (os error 2)" /></testcase>
+  <testcase classname="superdesktop.utit" name="Explorer-free taskbar hover previews" time="3.930"><failure message="nonzero-exit;missing-artifact:hover-preview/headful-report.json;missing-artifact:hover-preview/hover-preview.png;recovery-report-read:系統找不到指定的檔案。 (os error 2)" /></testcase>
+  <testcase classname="superdesktop.utit" name="Owned-shell native Win+Shift+S with bounded inbox Explorer broker" time="6.646"><failure message="nonzero-exit;missing-artifact:screen-snip/headful-report.json;missing-artifact:screen-snip/screen-snip.log" /></testcase>
+  <testcase classname="superdesktop.utit" name="Standalone Windows key opens and closes owned Start" time="6.343"><failure message="nonzero-exit;missing-artifact:win-key-start/start-open.png;missing-artifact:win-key-start/win-key-start.log" /></testcase>
+  <testcase classname="superdesktop.utit" name="Owned-shell minimized windows stay taskbar-only and restore exactly" time="5.842"><failure message="nonzero-exit;missing-artifact:minimized-window-shelf/minimized-desktop.png;missing-artifact:minimized-window-shelf/minimized-window-shelf.log" /></testcase>
+</testsuite>

@@ -1,0 +1,75 @@
+{
+  "schema": "explorer-free-notifyicon/v3",
+  "result": "passed",
+  "explorer_absent_during_measurement": true,
+  "explorer_absent_during_capture": true,
+  "explorer_recovered": true,
+  "explorer_pids_before": [
+    53592
+  ],
+  "explorer_pids_after": [],
+  "shell_pid": 5840,
+  "fixture_pid": 42948,
+  "host_pids_before": [
+    15324
+  ],
+  "host_pids_after": [
+    15324
+  ],
+  "host_restart_verified": false,
+  "app_sha256": "DABDC8715E4C2C69B40281254BB04B386CFA404502F1FBEBF2BC29661C3FFCC5",
+  "fixture_sha256": "9FE94C2F1BCE5239F1D97B7365D3E9150F771E3EBEB96FB60F35DF3292B1EA48",
+  "icon_name": "SuperDesktop compatibility fixture",
+  "callback_trace": "fixture-ready pid=42948 hwnd=30609356 icon_id=7001\ncallback wparam=66324407 lparam=458817659\ncallback wparam=66324407 lparam=458818560\nfixture-complete",
+  "screenshot": "tray.png",
+  "pointer_interactions": {
+    "left_route": "uia-invoke-equivalent",
+    "context_route": "native-window-message",
+    "physical_right_route_unit_verified": true,
+    "icon_id": 7001,
+    "surface": "owned-overflow",
+    "callbacks": [
+      {
+        "event": 123,
+        "icon_id": 7001
+      },
+      {
+        "event": 1024,
+        "icon_id": 7001
+      }
+    ],
+    "background_context_absent": true
+  },
+  "screenshot_sha256": "50DE17A8142FC588FC8263021538D8CD29B21E0201C91C8930BE14E8D4D83130",
+  "overflow": {
+    "hwnd": 62197894,
+    "owner_pid": 5840,
+    "hidden_button_count": 36,
+    "dpi": 168,
+    "scale": 1.75,
+    "width_dip": 357.7142857142857,
+    "height_dip": 318.85714285714283,
+    "taskbar_gap_dip": 4.571428571428571,
+    "taskbar_gap_max_dip": 102.85714285714286,
+    "geometry_mode": "preview-compatibility",
+    "contained": true,
+    "bounds": {
+      "left": 3212.0,
+      "top": 1454.0,
+      "right": 3838.0,
+      "bottom": 2012.0
+    },
+    "taskbar_bounds": {
+      "left": -12.0,
+      "top": 2020.0,
+      "right": 3852.0,
+      "bottom": 2172.0
+    },
+    "monitor_bounds": {
+      "left": 0,
+      "top": 0,
+      "right": 3840,
+      "bottom": 2160
+    }
+  }
+}

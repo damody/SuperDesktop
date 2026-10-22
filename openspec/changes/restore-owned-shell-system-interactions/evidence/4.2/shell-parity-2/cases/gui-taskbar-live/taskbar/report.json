@@ -1,0 +1,44 @@
+{
+    "schema":  "taskbar-live-production/v1",
+    "result":  "passed",
+    "app_sha256":  "A43FF1DCF8A5CD0914129131AB1B1062D1D9B323C451B2377551DC1C425F0C6C",
+    "task_count":  2,
+    "distinct_task_rows":  1,
+    "single_character_labels":  0,
+    "fixed_superexplorer":  false,
+    "fixed_entry_absent":  true,
+    "visible_tasks":  [
+                          {
+                              "order":  0,
+                              "name":  "D:\\SuperExplorer\\SuperDesktop\\target\\release\\superdesktop-app.exe",
+                              "state":  "available",
+                              "left":  154,
+                              "top":  2092,
+                              "width":  280,
+                              "height":  70,
+                              "logical_width_dip":  160
+                          },
+                          {
+                              "order":  1,
+                              "name":  "工作管理員",
+                              "state":  "minimized",
+                              "left":  434,
+                              "top":  2092,
+                              "width":  280,
+                              "height":  70,
+                              "logical_width_dip":  160
+                          }
+                      ],
+    "maximum_task_right":  714,
+    "reserved_right_controls_left":  3417,
+    "right_control_overlap":  false,
+    "logical_task_widths":  [
+                                160,
+                                160
+                            ],
+    "adaptive_shrink_observed":  false,
+    "screenshot":  "taskbar.png",
+    "screenshot_sha256":  "D495F1AD489AE87B4AAC3FD2ED15C94AFCFD2F8DD38304086C1C7F89718FE956",
+    "raw_titles_persisted":  false,
+    "frame_visible":  true
+}

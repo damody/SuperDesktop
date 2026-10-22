@@ -1,0 +1,77 @@
+{
+    "schema":  "explorer-free-notifyicon/v3",
+    "result":  "passed",
+    "explorer_absent_during_measurement":  true,
+    "explorer_absent_during_capture":  true,
+    "explorer_recovered":  true,
+    "explorer_pids_before":  [
+                                 50048
+                             ],
+    "explorer_pids_after":  [
+
+                            ],
+    "shell_pid":  23304,
+    "fixture_pid":  37480,
+    "host_pids_before":  [
+                             14636
+                         ],
+    "host_pids_after":  [
+                            14636
+                        ],
+    "host_restart_verified":  false,
+    "app_sha256":  "C4A0A5E29796010DD9C02CB4EFFC3FE0B645CA9632BED913B3569A8F13800AD0",
+    "fixture_sha256":  "46DCF4879A2ADB5F080889AB8F8D1D4A7C7BB5AFA2AE5DD89EA5BD0E6688511C",
+    "icon_name":  "SuperDesktop compatibility fixture",
+    "callback_trace":  "fixture-ready pid=37480 hwnd=1180480 icon_id=7001\ncallback wparam=66324359 lparam=458817659\ncallback wparam=66324359 lparam=458818560\nfixture-complete",
+    "screenshot":  "tray.png",
+    "pointer_interactions":  {
+                                 "left_route":  "uia-invoke-equivalent",
+                                 "context_route":  "native-window-message",
+                                 "physical_right_route_unit_verified":  true,
+                                 "icon_id":  7001,
+                                 "surface":  "owned-overflow",
+                                 "callbacks":  [
+                                                   {
+                                                       "event":  123,
+                                                       "icon_id":  7001
+                                                   },
+                                                   {
+                                                       "event":  1024,
+                                                       "icon_id":  7001
+                                                   }
+                                               ],
+                                 "background_context_absent":  true
+                             },
+    "screenshot_sha256":  "6724D305E7599A1A4BCB1D74A73142BD23C76EEC2306432C0A293E18DDCE5AEC",
+    "overflow":  {
+                     "hwnd":  1050602,
+                     "owner_pid":  23304,
+                     "hidden_button_count":  36,
+                     "dpi":  168,
+                     "scale":  1.75,
+                     "width_dip":  357.71428571428572,
+                     "height_dip":  318.85714285714283,
+                     "taskbar_gap_dip":  4.5714285714285712,
+                     "taskbar_gap_max_dip":  102.85714285714286,
+                     "geometry_mode":  "preview-compatibility",
+                     "contained":  true,
+                     "bounds":  {
+                                    "left":  3212,
+                                    "top":  1454,
+                                    "right":  3838,
+                                    "bottom":  2012
+                                },
+                     "taskbar_bounds":  {
+                                            "left":  -12,
+                                            "top":  2020,
+                                            "right":  3852,
+                                            "bottom":  2172
+                                        },
+                     "monitor_bounds":  {
+                                            "left":  0,
+                                            "top":  0,
+                                            "right":  3840,
+                                            "bottom":  2160
+                                        }
+                 }
+}
