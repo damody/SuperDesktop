@@ -1,0 +1,36 @@
+{
+  "schema": "guardian-shell-lifecycle/v1",
+  "result": "passed",
+  "app_sha256": "D686F14F77EE2A993F4448407C4385A6EDD1BD00EC3A27B10F2165D103C6D5EA",
+  "guardian_sha256": "4768232159535228BC01FD215737C52894E0AD45B703F10B082A865DCDC52298",
+  "registry_unchanged": true,
+  "explorer_before": 52128,
+  "explorer_after": 52128,
+  "runs": [
+    {
+      "run": 1,
+      "elapsed_ms": 404,
+      "recovery_disposition": "shown-existing",
+      "explorer_pid": 52128,
+      "unique_success_terminal_count": 1,
+      "explicit_allowlist_exact": true,
+      "acceptance_nonce_bound": true,
+      "stdout_sha256": "37E9E0075D5FE06CAB62F66EFF6573AA964E5A87D29D2F1DC8B5D98E3FC5519C",
+      "stderr_sha256": "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855",
+      "terminal_sha256": "CDBD4221D78200D251A99E03986B216CFCD55E51176F6BEE0BB5CF476D469130"
+    },
+    {
+      "run": 2,
+      "elapsed_ms": 350,
+      "recovery_disposition": "shown-existing",
+      "explorer_pid": 52128,
+      "unique_success_terminal_count": 1,
+      "explicit_allowlist_exact": true,
+      "acceptance_nonce_bound": true,
+      "stdout_sha256": "3B9E6BB726BABEFDAFCEBE722D026ECD5C83FEAC3051C40B2C681D5869EBD6CC",
+      "stderr_sha256": "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855",
+      "terminal_sha256": "CDBD4221D78200D251A99E03986B216CFCD55E51176F6BEE0BB5CF476D469130"
+    }
+  ],
+  "forbidden_signatures": []
+}

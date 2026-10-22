@@ -1,0 +1,89 @@
+{
+  "schema": "taskbar-resize-lock-headful/v1",
+  "result": "passed",
+  "shell": true,
+  "locked": false,
+  "app_sha256": "d686f14f77ee2a993f4448407c4385a6edd1bd00ec3a27b10f2165d103c6d5ea",
+  "explorer_before": [
+    6196
+  ],
+  "explorer_absent_during_capture": true,
+  "appbar_disposition": "forced-unavailable-verification",
+  "initial_rect": {
+    "left": -12,
+    "top": 2020,
+    "right": 3852,
+    "bottom": 2172,
+    "width": 3864,
+    "height": 152
+  },
+  "initial_client": {
+    "left": 0,
+    "top": 2020,
+    "width": 3840,
+    "height": 140,
+    "right": 3840,
+    "bottom": 2160
+  },
+  "three_rows_rect": {
+    "left": -12,
+    "top": 1950,
+    "right": 3852,
+    "bottom": 2172,
+    "width": 3864,
+    "height": 222
+  },
+  "three_rows_client": {
+    "left": 0,
+    "top": 1950,
+    "width": 3840,
+    "height": 210,
+    "right": 3840,
+    "bottom": 2160
+  },
+  "one_row_rect": {
+    "left": -12,
+    "top": 2090,
+    "right": 3852,
+    "bottom": 2172,
+    "width": 3864,
+    "height": 82
+  },
+  "one_row_client": {
+    "left": 0,
+    "top": 2090,
+    "width": 3840,
+    "height": 70,
+    "right": 3840,
+    "bottom": 2160
+  },
+  "locked_drag_rect": null,
+  "initial_style": 348389376,
+  "context_menu": {
+    "popup_hwnd": 40242620,
+    "ws_ex_topmost": true,
+    "dismissed_after_focus_loss": true,
+    "input_authority": "physical-pointer-or-shift-f10-fallback"
+  },
+  "force_appbar_unavailable": true,
+  "appbar_unavailable_observed": true,
+  "process_survived_bounded_run": true,
+  "refcell_borrow_panic_absent": true,
+  "final_settings": {
+    "lock_action_persisted": false,
+    "locked": false,
+    "rows": 1
+  },
+  "screenshots": [
+    {
+      "name": "taskbar-one-row.png",
+      "bytes": 104902,
+      "sha256": "65cd1c5082a4a1a2979db735984cc7342dc81e656b743b0ba625d0bc22b8fd6e"
+    },
+    {
+      "name": "taskbar-three-rows.png",
+      "bytes": 105724,
+      "sha256": "a15d296a2034df7af247c49aad4faac4b4cd2968857db3195bf6fc4b96dc27fd"
+    }
+  ]
+}
