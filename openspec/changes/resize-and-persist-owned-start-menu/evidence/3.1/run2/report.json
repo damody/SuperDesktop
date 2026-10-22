@@ -1,0 +1,54 @@
+{
+  "schema": "owned-start-resize-persistence/v1",
+  "result": "passed",
+  "app_sha256": "EBE269187DD6F129553BE75C7AEBF5288C012AFFB67E46C51CC0E3CB42E1350D",
+  "target": {
+    "width_dip": 760,
+    "height_dip": 560
+  },
+  "before": {
+    "left": 9,
+    "top": 803,
+    "right": 1153,
+    "bottom": 2075,
+    "width_dip": 653.7142857142857,
+    "height_dip": 726.8571428571429,
+    "dpi": 168
+  },
+  "resized": {
+    "left": 9,
+    "top": 1093,
+    "right": 1341,
+    "bottom": 2075,
+    "width_dip": 761.1428571428571,
+    "height_dip": 561.1428571428571,
+    "dpi": 168
+  },
+  "saved": {
+    "width_dip": 747,
+    "height_dip": 554,
+    "revision": 1
+  },
+  "reopened": {
+    "left": 9,
+    "top": 1094,
+    "right": 1340,
+    "bottom": 2076,
+    "width_dip": 760.5714285714286,
+    "height_dip": 561.1428571428571,
+    "dpi": 168
+  },
+  "restarted": {
+    "left": 9,
+    "top": 1094,
+    "right": 1340,
+    "bottom": 2076,
+    "width_dip": 760.5714285714286,
+    "height_dip": 561.1428571428571,
+    "dpi": 168
+  },
+  "native_thickframe": true,
+  "persist_count": 1,
+  "contained": true,
+  "sensitive_artifacts": []
+}
