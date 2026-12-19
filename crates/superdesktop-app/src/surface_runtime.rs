@@ -4282,6 +4282,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
         .or_else(|| current_wallpaper_path().ok());
     let auto_hide_verification = verification_surface.as_deref() == Some("taskbar-auto-hide");
     let idle_desktop_verification = verification_surface.as_deref() == Some("desktop-idle");
+    let idle_taskbar_verification = verification_surface.as_deref() == Some("taskbar-idle");
     let start_placement_verification =
         verification_surface.as_deref() == Some("start-placement");
     let start_latency_verification = start_placement_verification
@@ -4297,6 +4298,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     let interactive = verification_surface.is_some()
         && !auto_hide_verification
         && !idle_desktop_verification
+        && !idle_taskbar_verification
         && !hidden_start_verification;
     let desktop_namespace = Rc::new(RefCell::new(DesktopNamespaceRuntime::default()));
     let desktop_operations = Rc::new(RefCell::new(DesktopOperationController::default()));
@@ -4461,7 +4463,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             for monitor in snapshot.monitors.clone() {
                 if !matches!(
                     verification_surface.as_deref(),
-                    Some("taskbar" | "taskbar-auto-hide")
+                    Some("taskbar" | "taskbar-auto-hide" | "taskbar-idle")
                 ) && !hidden_start_verification {
                     let desktop_monitor = monitor.clone();
                     let desktop_wallpaper = wallpaper.clone();
@@ -6353,6 +6355,12 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         break;
                     }
                 }
+            }
+            if idle_taskbar_verification
+                && live_taskbars.borrow().is_empty()
+                && init_error.borrow().is_none()
+            {
+                *init_error.borrow_mut() = Some("taskbar-idle-no-taskbars");
             }
             if let Some(error) = init_error.borrow_mut().take() {
                 trace_action(&format!("taskbar:init-error:{error}"));

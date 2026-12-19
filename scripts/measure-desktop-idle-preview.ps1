@@ -1,11 +1,15 @@
 #Requires -Version 7.0
+[CmdletBinding(DefaultParameterSetName = 'Desktop')]
 param(
     [Parameter(Mandatory)]
     [string]$Executable,
     [Parameter(Mandatory)]
     [string]$Scenario,
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ("superdesktop-idle-" + [Guid]::NewGuid().ToString('N'))),
-    [switch]$WithTaskbar
+    [Parameter(ParameterSetName = 'Full')]
+    [switch]$WithTaskbar,
+    [Parameter(ParameterSetName = 'Taskbar')]
+    [switch]$TaskbarOnly
 )
 
 Set-StrictMode -Version Latest
@@ -18,7 +22,7 @@ if (-not ('SuperDesktopPrivatePreview' -as [type])) {
 }
 $environment = [Collections.Generic.Dictionary[string,string]]::new()
 $environment.Add('LOCALAPPDATA', $runDirectory)
-$surface = if (!$WithTaskbar) { 'desktop-idle' }
+$surface = if ($TaskbarOnly) { 'taskbar-idle' } elseif (!$WithTaskbar) { 'desktop-idle' }
 $environment.Add('SUPERDESKTOP_VERIFICATION_SURFACE', $surface)
 $environment.Add('SUPERDESKTOP_VERIFICATION_STATE_MATRIX', $null)
 $environment.Add('SUPERDESKTOP_VERIFICATION_NOTIFYICON_COMPAT', $null)
@@ -34,7 +38,8 @@ try {
         ConvertFrom-Json -AsHashtable
     $record['preview'] = @{
         desktop = 'private, non-interactive Windows desktop'
-        withTaskbar = [bool]$WithTaskbar
+        withTaskbar = [bool]($WithTaskbar -or $TaskbarOnly)
+        withDesktop = !$TaskbarOnly
         warmupMs = 5000
         captureMs = 30000
         executableSha256 = $executableHash
