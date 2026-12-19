@@ -52,12 +52,12 @@ impl Default for NativeCompatibilityRegistry {
 
 impl NativeCompatibilityRegistry {
     /// Production constructor. `Default` deliberately remains isolated for deterministic tests.
-    pub fn with_windows_notification_events() -> Self {
+    pub fn with_windows_notification_events(request_access: bool) -> Self {
         let mut result = Self {
             windows_events_enabled: true,
             ..Self::default()
         };
-        match WindowsNotificationEventSource::new() {
+        match WindowsNotificationEventSource::new_with_access_request(request_access) {
             Ok(source) => {
                 result.registry.windows_events = source.access_status();
                 result.windows_events = Some(source);

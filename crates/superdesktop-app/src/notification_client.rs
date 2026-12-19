@@ -2,8 +2,8 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver},
-    time::Duration,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    time::{Duration, Instant},
 };
 
 use shell_provider_protocol::{
@@ -11,6 +11,8 @@ use shell_provider_protocol::{
 };
 
 const MAX_CONSECUTIVE_RESTARTS: u8 = 3;
+const RESTART_COOLDOWN: Duration = Duration::from_secs(10);
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct NotificationClient {
     executable: PathBuf,
@@ -19,6 +21,8 @@ pub struct NotificationClient {
     responses: Option<Receiver<NotificationHostResponse>>,
     compatibility_enabled: bool,
     consecutive_failures: u8,
+    retry_at: Option<Instant>,
+    snapshot_deadline: Option<Instant>,
 }
 
 impl NotificationClient {
@@ -35,6 +39,8 @@ impl NotificationClient {
             responses: None,
             compatibility_enabled,
             consecutive_failures: 0,
+            retry_at: None,
+            snapshot_deadline: None,
         })
     }
 
@@ -43,39 +49,126 @@ impl NotificationClient {
         request: &NotificationMutation,
         timeout: Duration,
     ) -> Result<NotificationHostResponse, &'static str> {
-        if self.child.is_none() {
-            if self.consecutive_failures >= MAX_CONSECUTIVE_RESTARTS {
-                return Err("notification-restart-capacity");
+        let deadline = Instant::now() + timeout;
+        if let Some(pending_until) = self.snapshot_deadline {
+            // Responses are ordered on the single pipe. A user action can
+            // consume an outstanding snapshot only within its own budget.
+            let waiting = pending_until
+                .min(deadline)
+                .saturating_duration_since(Instant::now());
+            let previous = self.receive(waiting);
+            if matches!(previous, Err("notification-response-timeout"))
+                && Instant::now() < pending_until
+            {
+                return Err("notification-snapshot-pending");
             }
-            if let Err(error) = self.start() {
-                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                return Err(error);
+            self.finish(previous)?;
+            if Instant::now() >= deadline {
+                return Err("notification-response-timeout");
             }
         }
-        let result = (|| {
-            let input = self
-                .input
-                .as_mut()
-                .ok_or("notification-input-unavailable")?;
-            serde_json::to_writer(&mut *input, request)
-                .map_err(|_| "notification-request-serialize")?;
-            input
-                .write_all(b"\n")
-                .and_then(|()| input.flush())
-                .map_err(|_| "notification-request-write")?;
-            self.responses
-                .as_ref()
-                .ok_or("notification-response-unavailable")?
-                .recv_timeout(timeout)
-                .map_err(|_| "notification-response-timeout")
-        })();
+        self.ensure_started()?;
+        let result = self
+            .send(request)
+            .and_then(|()| self.receive(deadline.saturating_duration_since(Instant::now())));
+        self.finish(result)
+    }
+
+    /// Progresses an outstanding periodic refresh without waiting on the UI thread.
+    /// At most one snapshot can be on the wire at a time.
+    pub fn poll_snapshot(
+        &mut self,
+        refresh_due: bool,
+    ) -> Option<Result<NotificationHostResponse, &'static str>> {
+        if let Some(deadline) = self.snapshot_deadline {
+            let result = match self.responses.as_ref().map(Receiver::try_recv) {
+                Some(Ok(response)) => Ok(response),
+                Some(Err(TryRecvError::Empty)) if Instant::now() < deadline => return None,
+                Some(Err(TryRecvError::Empty)) => Err("notification-response-timeout"),
+                Some(Err(TryRecvError::Disconnected)) | None => {
+                    Err("notification-response-unavailable")
+                }
+            };
+            return Some(self.finish(result));
+        }
+        if !refresh_due || !self.restart_allowed(Instant::now()) {
+            return None;
+        }
+        if let Err(reason) = self.ensure_started() {
+            return Some(Err(reason));
+        }
+        if let Err(reason) = self.send(&NotificationMutation::Snapshot) {
+            return Some(self.finish(Err(reason)));
+        }
+        self.snapshot_deadline = Some(Instant::now() + SNAPSHOT_TIMEOUT);
+        None
+    }
+
+    fn restart_allowed(&mut self, now: Instant) -> bool {
+        if let Some(retry_at) = self.retry_at {
+            if now < retry_at {
+                return false;
+            }
+            self.retry_at = None;
+            self.consecutive_failures = 0;
+        }
+        true
+    }
+
+    fn ensure_started(&mut self) -> Result<(), &'static str> {
+        if self.child.is_some() {
+            return Ok(());
+        }
+        if !self.restart_allowed(Instant::now()) {
+            return Err("notification-restart-capacity");
+        }
+        self.start()
+            .inspect_err(|_| self.record_failure(Instant::now()))
+    }
+
+    fn send(&mut self, request: &NotificationMutation) -> Result<(), &'static str> {
+        let input = self
+            .input
+            .as_mut()
+            .ok_or("notification-input-unavailable")?;
+        serde_json::to_writer(&mut *input, request)
+            .map_err(|_| "notification-request-serialize")?;
+        input
+            .write_all(b"\n")
+            .and_then(|()| input.flush())
+            .map_err(|_| "notification-request-write")
+    }
+
+    fn receive(&self, timeout: Duration) -> Result<NotificationHostResponse, &'static str> {
+        self.responses
+            .as_ref()
+            .ok_or("notification-response-unavailable")?
+            .recv_timeout(timeout)
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => "notification-response-timeout",
+                mpsc::RecvTimeoutError::Disconnected => "notification-response-unavailable",
+            })
+    }
+
+    fn finish(
+        &mut self,
+        result: Result<NotificationHostResponse, &'static str>,
+    ) -> Result<NotificationHostResponse, &'static str> {
+        self.snapshot_deadline = None;
         if result.is_err() {
-            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            self.record_failure(Instant::now());
             self.reset();
         } else {
             self.consecutive_failures = 0;
         }
         result
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= MAX_CONSECUTIVE_RESTARTS {
+            self.retry_at = Some(now + RESTART_COOLDOWN);
+        }
     }
 
     pub fn dismiss_notification(
@@ -184,6 +277,51 @@ impl Drop for NotificationClient {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshots_remain_pending_without_blocking_the_ui_or_overlapping() {
+        let mut client = NotificationClient::adjacent(false).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        client.responses = Some(receiver);
+        client.snapshot_deadline = Some(Instant::now() + SNAPSHOT_TIMEOUT);
+        assert!(client.poll_snapshot(true).is_none());
+        assert_eq!(
+            client.request(&NotificationMutation::Health, Duration::ZERO),
+            Err("notification-snapshot-pending")
+        );
+        assert!(client.snapshot_deadline.is_some());
+        sender
+            .send(NotificationHostResponse::Rejected("test-response".into()))
+            .unwrap();
+        assert_eq!(
+            client.poll_snapshot(false),
+            Some(Ok(NotificationHostResponse::Rejected(
+                "test-response".into()
+            )))
+        );
+        assert!(client.snapshot_deadline.is_none());
+        client.snapshot_deadline = Some(Instant::now());
+        assert_eq!(
+            client.poll_snapshot(false),
+            Some(Err("notification-response-timeout"))
+        );
+        assert!(client.responses.is_none());
+    }
+
+    #[test]
+    fn a_full_restart_budget_cools_down_and_then_reopens() {
+        let mut client = NotificationClient::adjacent(false).unwrap();
+        let now = Instant::now();
+        for _ in 0..MAX_CONSECUTIVE_RESTARTS {
+            client.record_failure(now);
+        }
+        assert!(!client.restart_allowed(now));
+        assert!(client.poll_snapshot(true).is_none());
+        assert!(client.restart_allowed(now + RESTART_COOLDOWN));
+        assert_eq!(client.consecutive_failures, 0);
+    }
+
     #[test]
     fn compatibility_switch_is_explicit_and_never_enabled_by_preview_default() {
         let client = include_str!("notification_client.rs");

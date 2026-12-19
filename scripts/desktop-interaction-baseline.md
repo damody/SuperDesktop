@@ -30,3 +30,13 @@ Windows run and remained usable after the file provider timed out. That timing
 starts at background dispatch and excludes the 50 ms input debounce, icon
 loading and rendering. Run the test with
 `cargo test -p taskbar-ui --lib settings_arrive_while_files_wait -- --nocapture`.
+
+## Preview notification refresh
+
+The Windows preview trace recorded three notification-host timeouts and then
+repeated restart-capacity errors. Its foreground refresh waited 100 ms per
+request. In a separate run, the preview-mode notification host returned 22
+snapshots at 350 ms intervals, with a maximum round trip of 609.3 ms. Periodic
+refresh now reads one outstanding snapshot without waiting on the UI thread.
+After three failures it waits ten seconds to retry. Preview startup checks
+existing notification access without requesting it.

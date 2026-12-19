@@ -5844,16 +5844,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             } else {
                                 vec![None; refresh_handles.len()]
                             };
-                            let direct_notification_result =
-                                notification_tick.is_multiple_of(10).then(|| {
-                                    refresh_notification_client
-                                        .borrow_mut()
-                                        .request(
-                                            &NotificationMutation::Snapshot,
-                                            Duration::from_millis(100),
-                                        )
-                                        .map_err(ToOwned::to_owned)
-                                });
+                            let notification_result = refresh_notification_client
+                                .borrow_mut()
+                                .poll_snapshot(notification_tick.is_multiple_of(10))
+                                .map(|result| result.map_err(ToOwned::to_owned));
                             let now = Instant::now();
                             {
                                 let mut attention = refresh_attention.borrow_mut();
@@ -5904,7 +5898,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         )
                                     },
                                 );
-                            let notification_result = direct_notification_result;
                             let notification_update = notification_result.map(|result| match result {
                                 Ok(NotificationHostResponse::Snapshot(snapshot)) => Some(snapshot),
                                 Ok(_) => None,
