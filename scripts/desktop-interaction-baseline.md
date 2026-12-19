@@ -1,0 +1,19 @@
+# Desktop interaction baseline
+
+Measured with the release hosts before changing provider refresh or Start search.
+Run `python scripts/measure-desktop-interaction.py target/release` on Windows
+from the SuperDesktop checkout.
+
+| Measurement | Result |
+| --- | --- |
+| Taskbar snapshots while idle | 50 requests in 5.04 seconds (9.92/s), one distinct reply |
+| Applications, settings and files | 141.29 ms median, 147.56 ms maximum |
+| Applications and settings | 0.29 ms median, 0.44 ms maximum |
+
+The probe reproduces the worker's polling schedule and talks to the real hosts.
+Each search configuration runs seven times against a private fixture containing
+9,001 files and a Start Menu shortcut. Search timings measure the provider round
+trip that the Start view previously spent waiting on the UI thread. They exclude
+the view's 50 ms debounce and rendering time. Taskbar counts cover the state
+provider, while the view's separate Windows window enumeration is outside the
+probe.
