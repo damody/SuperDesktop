@@ -10,6 +10,7 @@ use crate::ResolvedExecutable;
 
 pub const INITIAL_PATH_ENV: &str = "EXPLORER_INITIAL_PATH";
 pub const WIN_E_ENV: &str = "SUPEREXPLORER_WIN_E";
+pub(crate) const REUSE_INITIAL_FOLDER_ENV: &str = "SUPEREXPLORER_REUSE_INITIAL_FOLDER";
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -62,6 +63,10 @@ pub fn build_folder_launch(
         .map_err(|_| "invalid-initial-directory")?;
     let mut child_environment = BTreeMap::new();
     child_environment.insert(OsString::from(INITIAL_PATH_ENV), canonical.into_os_string());
+    child_environment.insert(
+        OsString::from(REUSE_INITIAL_FOLDER_ENV),
+        OsString::from("1"),
+    );
     Ok(LaunchSpec {
         application: executable.path.clone(),
         executable_identity: executable.identity.clone(),
@@ -131,6 +136,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let before = std::env::var_os(INITIAL_PATH_ENV);
+        let before_reuse = std::env::var_os(REUSE_INITIAL_FOLDER_ENV);
         let spec = build_folder_launch(&executable(), &root).unwrap();
         assert_eq!(
             spec.child_environment
@@ -138,6 +144,12 @@ mod tests {
             Some(&root.canonicalize().unwrap().into_os_string())
         );
         assert_eq!(std::env::var_os(INITIAL_PATH_ENV), before);
+        assert_eq!(
+            spec.child_environment
+                .get(&OsString::from(REUSE_INITIAL_FOLDER_ENV)),
+            Some(&OsString::from("1"))
+        );
+        assert_eq!(std::env::var_os(REUSE_INITIAL_FOLDER_ENV), before_reuse);
         fs::remove_dir_all(root).unwrap()
     }
     #[test]

@@ -5,6 +5,7 @@ use platform_win::common::ffi_boundary::{CallbackFence, CallbackResult};
 use crate::{
     LaunchSpec,
     admission::AdmissionTerminal,
+    command::{INITIAL_PATH_ENV, REUSE_INITIAL_FOLDER_ENV, WIN_E_ENV},
     resolver::{executable_identity, redact},
 };
 
@@ -26,6 +27,9 @@ impl ProcessLauncher {
         let mut command = Command::new(&spec.application);
         command
             .args(&spec.arguments)
+            .env_remove(INITIAL_PATH_ENV)
+            .env_remove(REUSE_INITIAL_FOLDER_ENV)
+            .env_remove(WIN_E_ENV)
             .envs(spec.child_environment.iter())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
