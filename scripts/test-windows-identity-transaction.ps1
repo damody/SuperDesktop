@@ -67,6 +67,9 @@ function New-Payload($Directory, $Version, $Label) {
 
 $cases = @(
     @{ id='fresh'; prior=$false; incoming='0.2.0.0'; unhealthy=0; fail=0; adds='0.2.0.0'; remove=0; ok=$true; final='0.2.0.0'; backup=$false; external=$false }
+    @{ id='standalone-fresh'; prior=$false; incoming='0.2.0.0'; unhealthy=0; fail=0; adds='0.2.0.0'; remove=0; ok=$true; final='0.2.0.0'; backup=$false; external=$false; indexed=$true }
+    @{ id='standalone-first-helper-rollback'; prior=$true; incoming='0.2.0.0'; unhealthy=1; fail=0; adds='0.2.0.0,0.1.0.0'; remove=0; ok=$false; final='0.1.0.0'; backup=$false; external=$false; indexed=$true }
+    @{ id='standalone-helper-upgrade-rollback'; prior=$true; incoming='0.2.0.0'; unhealthy=1; fail=0; adds='0.2.0.0,0.1.0.0'; remove=0; ok=$false; final='0.1.0.0'; backup=$false; external=$false; indexed=$true; priorIndexed=$true }
     @{ id='same-version'; prior=$true; incoming='0.1.0.0'; unhealthy=0; fail=0; adds=''; remove=0; ok=$true; final='0.1.0.0'; backup=$false; external=$false }
     @{ id='upgrade'; prior=$true; incoming='0.2.0.0'; unhealthy=0; fail=0; adds='0.2.0.0'; remove=0; ok=$true; final='0.2.0.0'; backup=$false; external=$false }
     @{ id='failed-update'; prior=$true; incoming='0.2.0.0'; unhealthy=0; fail=1; adds='0.2.0.0'; remove=0; ok=$false; final='0.1.0.0'; backup=$false; external=$false }
@@ -95,6 +98,9 @@ $report = @(foreach ($case in $cases) {
         New-Item -ItemType Directory -Path $target | Out-Null
     }
     New-Payload $payload $case.incoming 'newer'
+    $indexedHelper = 'superdesktop-indexed-search.exe'
+    if ($case.ContainsKey('priorIndexed')) { [IO.File]::WriteAllText((Join-Path $target $indexedHelper), 'older') }
+    if ($case.ContainsKey('indexed')) { [IO.File]::WriteAllText((Join-Path $payload $indexedHelper), 'newer') }
 
     $params = @{
         PackagePath = Join-Path $payload 'SuperDesktop.WindowsShell.msix'
@@ -118,9 +124,12 @@ $report = @(foreach ($case in $cases) {
     $expectedLabel = if ($case.ok) { 'newer' } elseif ($case.prior) { 'older' } else { $null }
     $files = @(Get-ChildItem -LiteralPath $target -File)
     $expectedFiles = if ($expectedLabel) { 10 } else { 0 }
+    $expectHelper = ($case.ok -and $case.ContainsKey('indexed')) -or $case.ContainsKey('priorIndexed')
+    if ($expectHelper) { $expectedFiles++ }
     if ([string]::IsNullOrEmpty($failure) -ne $case.ok -or ($fixture.Adds -join ',') -ne $case.adds -or
         $fixture.Removals -ne $case.remove -or $final -ne $case.final -or
         ($backup.Count -eq 1) -ne $case.backup -or $files.Count -ne $expectedFiles -or
+        (Test-Path -LiteralPath (Join-Path $target $indexedHelper) -PathType Leaf) -ne $expectHelper -or
         ($case.backup -and $failure -notmatch 'Rollback incomplete')) {
         throw "Unexpected deployment result for $($case.id). $failure"
     }

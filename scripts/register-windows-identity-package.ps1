@@ -103,6 +103,10 @@ if ($PayloadDirectory) {
         $certificate -ne (Join-Path $payload 'SuperDesktop.WindowsShell.cer')) {
         throw 'The installation and staging directories must be distinct and the package must come from staging.'
     }
+    $indexedHelper = 'superdesktop-indexed-search.exe'
+    if (Test-Path -LiteralPath (Join-Path $payload $indexedHelper)) {
+        $ownedFiles += $indexedHelper
+    }
     foreach ($name in $ownedFiles) {
         Assert-RegularFile (Join-Path $payload $name)
         $target = Join-Path $install $name

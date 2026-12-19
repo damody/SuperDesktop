@@ -26,7 +26,8 @@ $names = @(
     'shell-provider-host.exe',
     'notification-area-host.exe',
     'system-status-host.exe',
-    'taskbar-state-host.exe'
+    'taskbar-state-host.exe',
+    'superdesktop-indexed-search.exe'
 )
 $expected = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach ($name in $names) { [void]$expected.Add([IO.Path]::GetFullPath((Join-Path $root $name))) }
