@@ -1301,7 +1301,7 @@ impl StartView {
                                 .into_iter()
                                 .map(|(id, path)| {
                                     let icon = path
-                                        .is_file()
+                                        .exists()
                                         .then(|| {
                                             platform_win::common::icon::shell_icon_for_path(
                                                 &path, 32,
@@ -2024,7 +2024,10 @@ impl StartView {
 }
 
 fn result_path(result: &SearchResult) -> Option<&Path> {
-    let path = result.activation.id.0.strip_prefix("open:")?;
+    let activation = &result.activation.id.0;
+    let path = activation
+        .strip_prefix("open:")
+        .or_else(|| activation.strip_prefix("folder:"))?;
     let path = Path::new(path);
     path.is_absolute().then_some(path)
 }

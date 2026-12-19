@@ -41,6 +41,15 @@ starts at background dispatch and excludes the 50 ms input debounce, icon
 loading and rendering. Run the test with
 `cargo test -p taskbar-ui --lib settings_arrive_while_files_wait -- --nocapture`.
 
+On Windows 11 build 26300, the same 9,001-file fixture was used to compare
+release hosts before and after using each directory entry's type during
+launcher searches. The application, settings, and file provider round-trip
+median went from 221.94 to 18.55 ms, and the maximum went from 235.71 to
+27.32 ms. The application and settings median went from 0.65 to 0.57 ms.
+Each configuration used seven requests per build. The separate Start UI
+debounce and rendering are outside this timing. The JSON pair is under
+`target/folder-search-compare-7768d015cbeb4617af979a071e4119ff`.
+
 ### Taskbar display and resume events
 
 An owned taskbar window coalesces display, DPI, work-area, and resume messages

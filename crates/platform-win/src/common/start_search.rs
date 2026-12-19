@@ -41,7 +41,7 @@ fn search_applications_while(
     continue_search: impl FnMut() -> bool,
 ) -> Vec<SearchResult> {
     let extensions = ["lnk", "url", "appref-ms", "exe"];
-    bounded_paths(
+    bounded_results(
         query,
         roots,
         SearchLimits {
@@ -49,15 +49,15 @@ fn search_applications_while(
             ..SearchLimits::default()
         },
         continue_search,
+        |path, directory| {
+            let supported = path
+                .extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| extensions.contains(&value.to_ascii_lowercase().as_str()));
+            (!directory && supported)
+                .then(|| result_for_path(path, SearchCategory::Application, false))
+        },
     )
-    .into_iter()
-    .filter(|path| {
-        path.extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|value| extensions.contains(&value.to_ascii_lowercase().as_str()))
-    })
-    .map(|path| result_for_path(path, SearchCategory::Application))
-    .collect()
 }
 
 pub fn search_files(
@@ -66,10 +66,9 @@ pub fn search_files(
     limits: SearchLimits,
     continue_search: impl FnMut() -> bool,
 ) -> Vec<SearchResult> {
-    bounded_paths(query, roots, limits, continue_search)
-        .into_iter()
-        .map(|path| result_for_path(path, SearchCategory::File))
-        .collect()
+    bounded_results(query, roots, limits, continue_search, |path, directory| {
+        Some(result_for_path(path, SearchCategory::File, directory))
+    })
 }
 
 /// Resolves a path explicitly entered in the desktop launcher.
@@ -140,7 +139,7 @@ pub fn search_provider(
     if !continue_search() {
         return Vec::new();
     }
-    if !query.text.trim().is_empty() {
+    if provider == SearchProvider::Settings && !query.text.trim().is_empty() {
         let needle = query.text.to_lowercase();
         results.retain(|result| result.title.to_lowercase().contains(&needle));
     }
@@ -218,27 +217,32 @@ pub fn default_file_roots() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Rehydrates saved launch results from the admitted file roots or from an
-/// explicitly entered local folder path.
+/// Rehydrates saved files from the admitted roots and saved local folders.
 pub fn restore_persisted_result(id: &str) -> Option<SearchResult> {
     if let Some(path) = id.strip_prefix("folder:") {
-        return resolve_launcher_path(path).filter(|result| result.id == id);
+        let resolved = resolve_launcher_path(path).filter(|result| result.id == id)?;
+        let path = Path::new(resolved.activation.id.0.strip_prefix("folder:")?);
+        if path.file_name().is_some() {
+            return Some(result_for_path(path, SearchCategory::File, true));
+        }
+        return Some(resolved);
     }
     let path = PathBuf::from(id.strip_prefix("path:")?);
     let canonical = path.canonicalize().ok()?;
     if !canonical.is_file() || !is_path_within(&canonical, &default_file_roots()) {
         return None;
     }
-    Some(result_for_path(canonical, SearchCategory::File))
+    Some(result_for_path(&canonical, SearchCategory::File, false))
 }
 
-fn bounded_paths(
+fn bounded_results(
     query: &str,
     roots: &[PathBuf],
     limits: SearchLimits,
     mut continue_search: impl FnMut() -> bool,
-) -> Vec<PathBuf> {
-    let query = query.to_lowercase();
+    make_result: impl Fn(&Path, bool) -> Option<SearchResult>,
+) -> Vec<SearchResult> {
+    let query = query.trim().to_lowercase();
     let mut queue = VecDeque::new();
     for root in roots {
         if !continue_search() {
@@ -259,51 +263,59 @@ fn bounded_paths(
             continue;
         };
         for entry in entries.flatten() {
-            visited = visited.saturating_add(1);
+            if visited >= limits.max_visited || !continue_search() {
+                break;
+            }
+            visited += 1;
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let directory = kind.is_dir();
+            if kind.is_symlink() || (!directory && !kind.is_file()) {
+                continue;
+            }
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_lowercase();
-            if (query.is_empty() || name.contains(&query)) && path.is_file() {
-                output.push(path.clone());
+            if name.contains(&query)
+                && let Some(result) = make_result(&path, directory)
+            {
+                output.push(result);
                 if output.len() >= limits.max_results {
                     break;
                 }
             }
-            if depth < limits.max_depth && path.is_dir() {
+            if depth < limits.max_depth && directory {
                 queue.push_back((path, depth + 1));
-            }
-            if visited >= limits.max_visited || !continue_search() {
-                break;
             }
         }
     }
     if !continue_search() {
         return Vec::new();
     }
-    output.sort_by(|left, right| {
-        left.to_string_lossy()
-            .to_lowercase()
-            .cmp(&right.to_string_lossy().to_lowercase())
-    });
+    output.sort_by(|left, right| left.id.cmp(&right.id));
     output
 }
 
-fn result_for_path(path: PathBuf, category: SearchCategory) -> SearchResult {
-    let title = path
-        .file_stem()
-        .or_else(|| path.file_name())
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    let stable = path.to_string_lossy().to_lowercase();
+fn result_for_path(path: &Path, category: SearchCategory, directory: bool) -> SearchResult {
+    let title = match category {
+        SearchCategory::Application => path.file_stem().or_else(|| path.file_name()),
+        _ => path.file_name(),
+    }
+    .unwrap_or_default()
+    .to_string_lossy()
+    .into_owned();
+    let path_text = path.to_string_lossy();
+    let identity = if directory { "folder" } else { "path" };
+    let command = if directory { "folder" } else { "open" };
     SearchResult {
-        id: format!("path:{stable}"),
+        id: format!("{identity}:{}", path_text.to_lowercase()),
         title,
         subtitle: path
             .parent()
             .map(|value| value.to_string_lossy().into_owned()),
         category,
         score_milli: 0,
-        activation: activation(format!("open:{stable}")),
+        activation: activation(format!("{command}:{path_text}")),
     }
 }
 
@@ -371,6 +383,7 @@ mod tests {
         fs::create_dir_all(root.join("nested")).unwrap();
         fs::write(root.join("Alpha.lnk"), b"fixture").unwrap();
         fs::write(root.join("nested").join("Alpha.txt"), b"fixture").unwrap();
+        fs::write(root.join("Alpha.readme"), b"not an application").unwrap();
         assert_eq!(
             discover_applications(std::slice::from_ref(&root), 10).len(),
             1
@@ -386,6 +399,8 @@ mod tests {
             || true,
         );
         assert_eq!(found.len(), 1);
+        let applications = search_applications("alpha", std::slice::from_ref(&root), 1);
+        assert_eq!(applications[0].title, "Alpha");
         assert!(
             search_files(
                 "alpha",
@@ -411,18 +426,57 @@ mod tests {
     }
 
     #[test]
+    fn file_search_returns_folders_and_preserves_names_for_launch() {
+        let root = std::env::temp_dir().join(format!(
+            "superdesktop-search-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let folder = root.join("報告 Q1.2026");
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("報告 Summary.PDF");
+        fs::write(&file, b"fixture").unwrap();
+        let results = search_files(
+            " 報告 ",
+            std::slice::from_ref(&root),
+            SearchLimits::default(),
+            || true,
+        );
+        assert_eq!(results.len(), 2);
+        let directory = &results[0];
+        assert_eq!(directory.title, "報告 Q1.2026");
+        assert_eq!(
+            directory.activation.id.0,
+            format!("folder:{}", folder.canonicalize().unwrap().display())
+        );
+        let restored = restore_persisted_result(&directory.id).unwrap();
+        assert_eq!(restored.id, directory.id);
+        assert_eq!(restored.title, directory.title);
+        let document = &results[1];
+        assert_eq!(document.title, "報告 Summary.PDF");
+        assert_eq!(
+            document.activation.id.0,
+            format!("open:{}", file.canonicalize().unwrap().display())
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn installed_ditto_and_snow_shot_shortcuts_are_found_when_present() {
         let roots = default_application_roots();
         for title in ["Ditto", "Snow Shot"] {
             let installed = roots.iter().any(|root| {
-                bounded_paths(
+                !bounded_results(
                     &title.to_lowercase(),
                     std::slice::from_ref(root),
                     SearchLimits::default(),
                     || true,
+                    |path, directory| {
+                        (!directory && path.extension().is_some_and(|ext| ext == "lnk"))
+                            .then(|| result_for_path(path, SearchCategory::Application, false))
+                    },
                 )
-                .iter()
-                .any(|path| path.extension().is_some_and(|extension| extension == "lnk"))
+                .is_empty()
             });
             if installed {
                 let results = search_applications(title, &roots, 10);
