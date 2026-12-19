@@ -128,20 +128,20 @@ impl TaskbarSettingsLayout {
     }
 }
 
-const SETTINGS_SCROLLBAR_TRACK_TOP: f32 = 8.0;
+pub(crate) const SETTINGS_SCROLLBAR_TRACK_TOP: f32 = 8.0;
 const SETTINGS_SCROLLBAR_TRACK_BOTTOM: f32 = 8.0;
 const SETTINGS_SCROLLBAR_MIN_THUMB: f32 = 48.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct TaskbarSettingsScrollbarGeometry {
-    track_height: f32,
-    thumb_height: f32,
-    thumb_top: f32,
+pub(crate) struct TaskbarSettingsScrollbarGeometry {
+    pub(crate) track_height: f32,
+    pub(crate) thumb_height: f32,
+    pub(crate) thumb_top: f32,
     progress: f32,
     max_offset: f32,
 }
 
-fn taskbar_settings_scrollbar_geometry(
+pub(crate) fn taskbar_settings_scrollbar_geometry(
     viewport_height: f32,
     max_offset: f32,
     offset_y: f32,
@@ -166,7 +166,7 @@ fn taskbar_settings_scrollbar_geometry(
     })
 }
 
-fn taskbar_settings_offset_for_thumb(
+pub(crate) fn taskbar_settings_offset_for_thumb(
     geometry: TaskbarSettingsScrollbarGeometry,
     thumb_top: f32,
 ) -> f32 {

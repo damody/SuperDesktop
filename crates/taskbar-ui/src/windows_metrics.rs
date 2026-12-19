@@ -11,8 +11,8 @@ impl WindowsGuiMetrics {
     pub const POPUP_GAP: f32 = 8.0;
     pub const POPUP_EDGE_MARGIN: f32 = 8.0;
 
-    pub const START_WIDTH: f32 = 640.0;
-    pub const START_MAX_HEIGHT: f32 = 720.0;
+    pub const START_DEFAULT_WIDTH: f32 = 820.0;
+    pub const START_DEFAULT_HEIGHT: f32 = 820.0;
     pub const START_HORIZONTAL_MARGIN: f32 = 12.0;
     pub const START_TASKBAR_GAP: f32 = 12.0;
 

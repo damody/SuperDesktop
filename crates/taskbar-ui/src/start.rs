@@ -3,6 +3,7 @@ use shell_provider_protocol::{
     CommandDescriptor, SearchBatch, SearchProvider, SearchProviderState, SearchQuery, SearchResult,
     rank_search_results,
 };
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::Path;
@@ -15,10 +16,11 @@ use std::time::{Duration, Instant};
 
 use futures::future::join_all;
 use gpui::{
-    AppContext, Bounds, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
-    InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels, Render, RenderImage,
+    AppContext, Bounds, Context, DispatchPhase, ElementInputHandler, EntityInputHandler,
+    FocusHandle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, ParentElement, Pixels, Render, RenderImage, ScrollHandle,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, UTF16Selection, Window,
-    canvas, div, img, prelude::FluentBuilder as _, px, rgb,
+    canvas, div, fill, img, point, prelude::FluentBuilder as _, px, rgb, size,
 };
 use shell_provider_protocol::SearchCategory;
 
@@ -28,7 +30,10 @@ use crate::view::icon_render_image;
 use crate::{
     launcher_calculation::{COPY_CALCULATION_COMMAND, calculation_result},
     start_search::{SEARCH_DEBOUNCE, SEARCH_TIMEOUT, StartSearch},
-    taskbar_settings::live_desktop_catalog,
+    taskbar_settings::{
+        SETTINGS_SCROLLBAR_TRACK_TOP, live_desktop_catalog, taskbar_settings_offset_for_thumb,
+        taskbar_settings_scrollbar_geometry,
+    },
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -685,6 +690,108 @@ impl StartVisualTokens {
     }
 }
 
+fn start_scroll_area(
+    content: gpui::Stateful<gpui::Div>,
+    scroll: &ScrollHandle,
+    drag: &Rc<Cell<Option<Pixels>>>,
+    tokens: StartVisualTokens,
+) -> gpui::Div {
+    let scrollbar_width = px(16.0);
+    let viewport = content
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .scrollbar_width(scrollbar_width)
+        .track_scroll(scroll);
+    let scroll = scroll.clone();
+    let drag = drag.clone();
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .child(viewport)
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    // The viewport preceding this overlay has already measured and clamped its scroll.
+                    let Some(geometry) = taskbar_settings_scrollbar_geometry(
+                        bounds.size.height.as_f32(),
+                        scroll.max_offset().y.as_f32(),
+                        scroll.offset().y.as_f32(),
+                    ) else {
+                        drag.set(None);
+                        return;
+                    };
+                    let track = Bounds {
+                        origin: bounds.origin + point(px(2.0), px(SETTINGS_SCROLLBAR_TRACK_TOP)),
+                        size: size(px(12.0), px(geometry.track_height)),
+                    };
+                    let thumb = Bounds {
+                        origin: track.origin + point(px(2.0), px(geometry.thumb_top)),
+                        size: size(px(8.0), px(geometry.thumb_height)),
+                    };
+                    window.paint_quad(fill(track, rgb(tokens.hover)).corner_radii(px(6.0)));
+                    window.paint_quad(
+                        fill(thumb, rgb(tokens.secondary_text)).corner_radii(px(4.0)),
+                    );
+
+                    let view = window.current_view();
+                    let set_position = move |y: Pixels, grab: Pixels| {
+                        let thumb_top = y - track.origin.y - grab;
+                        let offset = taskbar_settings_offset_for_thumb(geometry, thumb_top.as_f32());
+                        scroll.set_offset(point(px(0.0), px(offset)));
+                    };
+                    let press_position = set_position.clone();
+                    let press_drag = drag.clone();
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                            return;
+                        }
+                        if !track.contains(&event.position) {
+                            press_drag.set(None);
+                            return;
+                        }
+                        let on_thumb = thumb.contains(&event.position);
+                        let grab = if on_thumb {
+                            event.position.y - thumb.origin.y
+                        } else {
+                            thumb.size.height / 2.0
+                        };
+                        press_drag.set(Some(grab));
+                        if !on_thumb {
+                            press_position(event.position.y, grab);
+                            cx.notify(view);
+                        }
+                        cx.stop_propagation();
+                    });
+                    let move_drag = drag.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Capture
+                            && event.dragging()
+                            && let Some(grab) = move_drag.get()
+                        {
+                            set_position(event.position.y, grab);
+                            cx.notify(view);
+                        }
+                    });
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, _| {
+                        if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                            drag.set(None);
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .right_0()
+            .top_0()
+            .bottom_0()
+            .w(scrollbar_width),
+        )
+}
+
 pub struct StartActions {
     pub search: StartSearch,
     pub activate: ActivationAction,
@@ -760,6 +867,9 @@ pub struct StartView {
     resize: Rc<dyn Fn(u16, u16) -> bool>,
     resize_limits: StartResizeLimits,
     focus: FocusHandle,
+    home_scroll: ScrollHandle,
+    results_scroll: ScrollHandle,
+    scrollbar_drag: Rc<Cell<Option<Pixels>>>,
     icon_cache: BTreeMap<String, Option<Arc<RenderImage>>>,
     icon_load_active: bool,
     show_categories: bool,
@@ -801,6 +911,9 @@ impl StartView {
             resize: actions.resize,
             resize_limits: actions.resize_limits,
             focus: cx.focus_handle(),
+            home_scroll: ScrollHandle::new(),
+            results_scroll: ScrollHandle::new(),
+            scrollbar_drag: Rc::default(),
             icon_cache: BTreeMap::new(),
             icon_load_active: false,
             show_categories: true,
@@ -1316,9 +1429,6 @@ impl StartView {
                 root.child(
                     div()
                         .id("start-home")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
                         .flex()
                         .flex_col()
                         .gap_3()
@@ -1507,6 +1617,9 @@ impl StartView {
                                                 })))
                                         }))
                                 )
+                        })
+                        .map(|content| {
+                            start_scroll_area(content, &self.home_scroll, &self.scrollbar_drag, tokens)
                         }),
                 )
             })
@@ -1579,9 +1692,6 @@ impl StartView {
                                 } else {
                                     strings.all_apps.clone()
                                 })
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
                                 .children(list_results.into_iter().map(|result| {
                                     let icon = list_icons.get(&result.id).cloned().flatten();
                                     let focused = focused_id.as_deref() == Some(result.id.as_str());
@@ -1631,7 +1741,15 @@ impl StartView {
                                                 },
                                             ),
                                         )
-                                })),
+                                }))
+                                .map(|content| {
+                                    start_scroll_area(
+                                        content,
+                                        &self.results_scroll,
+                                        &self.scrollbar_drag,
+                                        tokens,
+                                    )
+                                }),
                         ),
                 )
             })

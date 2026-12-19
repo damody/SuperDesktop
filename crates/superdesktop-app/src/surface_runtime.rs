@@ -2704,9 +2704,11 @@ fn normalized_start_window_size(
 ) -> StartWindowSize {
     let limits = start_window_size_limits(monitor, shell, taskbar_rows);
     StartWindowSize {
-        width: f32::from(requested_width.unwrap_or(WindowsGuiMetrics::START_WIDTH as u16))
+        width: requested_width
+            .map_or(WindowsGuiMetrics::START_DEFAULT_WIDTH, f32::from)
             .clamp(limits.minimum.width, limits.maximum.width),
-        height: f32::from(requested_height.unwrap_or(WindowsGuiMetrics::START_MAX_HEIGHT as u16))
+        height: requested_height
+            .map_or(WindowsGuiMetrics::START_DEFAULT_HEIGHT, f32::from)
             .clamp(limits.minimum.height, limits.maximum.height),
     }
 }
@@ -7521,9 +7523,9 @@ mod live_parity_tests {
         let center_geometry = start_window_geometry(&monitor, false, 1, TaskbarAlignment::Center);
         let logical_width = 1920.0 / 1.75;
         let logical_bottom = 1000.0 / 1.75 - 40.0;
-        assert_eq!(left_geometry.width, 640.0);
+        assert_eq!(left_geometry.width, 820.0);
         assert!((left_geometry.left - 12.0).abs() < 0.01);
-        assert!((center_geometry.left - (logical_width - 640.0) / 2.0).abs() < 0.01);
+        assert!((center_geometry.left - (logical_width - 820.0) / 2.0).abs() < 0.01);
         assert!((logical_bottom - left_geometry.top - left_geometry.height - 12.0).abs() < 0.01);
         assert_eq!(left_geometry.top, center_geometry.top);
         assert_eq!(left_geometry.height, center_geometry.height);
@@ -7598,8 +7600,8 @@ mod live_parity_tests {
                         let geometry = start_window_geometry(&monitor, shell, rows, alignment);
                         let taskbar_bottom = if shell { 2160.0 } else { 2040.0 } / scale;
                         let start_bottom = taskbar_bottom - 40.0 * rows as f32 - 12.0;
-                        assert_eq!(geometry.width, 640.0_f32.min(work_width - 24.0));
-                        assert_eq!(geometry.height, 720.0_f32.min(start_bottom - work_top));
+                        assert_eq!(geometry.width, 820.0_f32.min(work_width - 24.0));
+                        assert_eq!(geometry.height, 820.0_f32.min(start_bottom - work_top));
                         let expected_left = match alignment {
                             TaskbarAlignment::Left => work_left + 12.0,
                             TaskbarAlignment::Center => {
