@@ -1242,52 +1242,24 @@ impl StartView {
                 let search = &search;
                 let background = &background;
                 let this = this.clone();
-                let mut cx = cx.clone();
+                let cx = cx.clone();
                 async move {
-                    if provider == SearchProvider::Files
-                        && let Some(shortcut) = search
-                            .run_known_folder(&query, &cancelled, deadline, background)
-                            .await
-                    {
-                        this.update(&mut cx, |this, cx| {
-                            if this.model.accept_batch(shortcut) {
-                                cx.notify();
-                            }
-                        })
-                        .ok();
-                    }
-                    let mut batch = search
-                        .run(
-                            Arc::clone(&query),
-                            provider,
-                            Arc::clone(&cancelled),
-                            deadline,
-                            background,
-                        )
-                        .await;
-                    let query_index = provider == SearchProvider::Files
-                        && batch.state == SearchProviderState::Complete
-                        && search.can_query_index(&query);
-                    if query_index {
-                        batch.state = SearchProviderState::Streaming;
-                    }
-                    this.update(&mut cx, |this, cx| {
-                        if this.model.accept_batch(batch) {
-                            cx.notify();
-                        }
-                    })
-                    .ok();
-                    if query_index {
-                        let batch = search
-                            .run_indexed_files(query, cancelled, deadline, background)
-                            .await;
-                        this.update(&mut cx, |this, cx| {
+                    let publish = |batch| {
+                        this.update(&mut cx.clone(), |this, cx| {
                             if this.model.accept_batch(batch) {
                                 cx.notify();
                             }
                         })
                         .ok();
-                    }
+                    };
+                    let batch = if provider == SearchProvider::Files {
+                        search
+                            .run_files(query, cancelled, deadline, background, &publish)
+                            .await
+                    } else {
+                        search.run(query, provider, cancelled, deadline, background).await
+                    };
+                    publish(batch);
                 }
             }))
             .await;

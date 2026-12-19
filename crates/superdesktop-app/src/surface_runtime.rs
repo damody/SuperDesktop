@@ -126,6 +126,7 @@ fn run_start_search_verification(
             let started = Instant::now();
             let deadline = started + Duration::from_secs(3);
             let mut local_seen = false;
+            let mut index_seen = false;
             while Instant::now() < deadline {
                 let result = application.try_update(|app| {
                     start.update(app, |view, _, _| {
@@ -151,20 +152,16 @@ fn run_start_search_verification(
                     report_error(diagnostic, "could not read results");
                     return;
                 };
-                if indexed {
-                    if expect_index && local_seen && local {
-                        trace_action(&format!(
-                            "start:indexed-result-ms:{}",
-                            started.elapsed().as_millis()
-                        ));
-                        trace_action("start:indexed-search-verification-complete");
-                    } else {
-                        report_error(
-                            diagnostic,
-                            "unexpected indexed result or delivery order",
-                        );
-                    }
+                if indexed && !expect_index {
+                    report_error(diagnostic, "unexpected indexed result");
                     return;
+                }
+                if indexed && !index_seen {
+                    index_seen = true;
+                    trace_action(&format!(
+                        "start:indexed-result-ms:{}",
+                        started.elapsed().as_millis()
+                    ));
                 }
                 if local && !local_seen {
                     if expected_folder.is_some() {
@@ -179,6 +176,10 @@ fn run_start_search_verification(
                         "start:local-result-ms:{}",
                         started.elapsed().as_millis()
                     ));
+                }
+                if local_seen && index_seen {
+                    trace_action("start:indexed-search-verification-complete");
+                    return;
                 }
                 background.timer(Duration::from_millis(15)).await;
             }
@@ -4326,9 +4327,19 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     let desktop_operations = Rc::new(RefCell::new(DesktopOperationController::default()));
     let desktop_transfers = ProductionTransferRuntime::default();
     let provider_client = Rc::new(RefCell::new(ProviderClient::adjacent()?));
-    let start_search = taskbar_ui::StartSearch::with_indexed_paths(|query, deadline, cancelled| {
+    let start_search = taskbar_ui::StartSearch::with_indexed_paths(move |query, deadline, cancelled| {
+        let started = Instant::now();
         let explorer = resolve_superexplorer().ok();
-        explorer_bridge::query_launcher_indexed_paths(explorer.as_ref(), query, deadline, cancelled)
+        let paths = explorer_bridge::query_launcher_indexed_paths(explorer.as_ref(), query, deadline, cancelled);
+        if indexed_search_verification {
+            trace_action(&format!(
+                "start:index-helper:resolved-{}:paths-{}:ms-{}",
+                explorer.is_some(),
+                paths.len(),
+                started.elapsed().as_millis()
+            ));
+        }
+        paths
     }).with_settings_locale(active_catalog);
     let verification_notifyicon_compatibility = verification_surface.as_deref() == Some("taskbar")
         && std::env::var("SUPERDESKTOP_VERIFICATION_NOTIFYICON_COMPAT")

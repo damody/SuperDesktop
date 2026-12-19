@@ -24,6 +24,7 @@ use shell_provider_protocol::{
 pub(crate) const SEARCH_DEBOUNCE: Duration = Duration::from_millis(50);
 pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(2);
 const KNOWN_FOLDER_TIMEOUT: Duration = Duration::from_millis(150);
+const INDEX_QUERY_TIMEOUT: Duration = Duration::from_millis(1400);
 
 type IndexedPaths = dyn Fn(&str, Instant, &AtomicBool) -> Vec<std::path::PathBuf> + Send + Sync;
 
@@ -60,7 +61,7 @@ impl StartSearch {
         localized_settings("", self.settings_locale.unwrap_or(Catalog::new(AppLocale::En)))
     }
 
-    pub(crate) fn can_query_index(&self, query: &SearchQuery) -> bool {
+    fn can_query_index(&self, query: &SearchQuery) -> bool {
         let text = query.text.trim();
         self.indexed_paths.is_some()
             && text.len() <= 512
@@ -69,7 +70,72 @@ impl StartSearch {
             && !text.chars().any(char::is_control)
     }
 
-    pub(crate) async fn run_known_folder(
+    pub(crate) async fn run_files(
+        &self,
+        query: Arc<SearchQuery>,
+        cancelled: Arc<AtomicBool>,
+        deadline: Instant,
+        background: &BackgroundExecutor,
+        publish: impl Fn(SearchBatch),
+    ) -> SearchBatch {
+        let known_folder = async {
+            let Some(batch) = self
+                .run_known_folder(&query, &cancelled, deadline, background)
+                .await
+            else {
+                return false;
+            };
+            publish(batch);
+            true
+        };
+        let local = async {
+            let mut batch = self
+                .run(
+                    Arc::clone(&query),
+                    SearchProvider::Files,
+                    Arc::clone(&cancelled),
+                    deadline,
+                    background,
+                )
+                .await;
+            let state = batch.state;
+            if !batch.results.is_empty() {
+                batch.state = SearchProviderState::Streaming;
+                publish(batch);
+            }
+            state
+        };
+        let indexed = async {
+            if !self.can_query_index(&query) || query.validate().is_err() {
+                return false;
+            }
+            let mut batch = self
+                .run_indexed_files(Arc::clone(&query), Arc::clone(&cancelled), deadline, background)
+                .await;
+            if batch.results.is_empty() {
+                return false;
+            }
+            batch.state = SearchProviderState::Streaming;
+            publish(batch);
+            true
+        };
+        let (known_found, local_state, indexed_found) = futures::join!(known_folder, local, indexed);
+        let state = if cancelled.load(Ordering::Relaxed) {
+            SearchProviderState::Cancelled
+        } else if known_found || indexed_found {
+            SearchProviderState::Complete
+        } else {
+            local_state
+        };
+        SearchBatch {
+            generation: query.generation,
+            provider: SearchProvider::Files,
+            state,
+            results: Vec::new(),
+        }
+    }
+
+    async fn run_known_folder(
         &self,
         query: &SearchQuery,
         cancelled: &AtomicBool,
@@ -107,7 +173,7 @@ impl StartSearch {
         })
     }
 
-    pub(crate) async fn run_indexed_files(
+    async fn run_indexed_files(
         &self,
         query: Arc<SearchQuery>,
         cancelled: Arc<AtomicBool>,
@@ -116,30 +182,44 @@ impl StartSearch {
     ) -> SearchBatch {
         let indexed_paths = self.indexed_paths.clone();
         let gate = Arc::clone(&self.index_gate);
-        background
-            .spawn(async move {
-                let _active = gate.lock().await;
-                let deadline = deadline.min(Instant::now() + Duration::from_millis(950));
-                let results = indexed_paths
-                    .filter(|_| !cancelled.load(Ordering::Relaxed) && Instant::now() < deadline)
-                    .map(|paths| {
-                        paths(query.text.trim(), deadline, &cancelled)
-                            .iter()
-                            .take_while(|_| {
-                                !cancelled.load(Ordering::Relaxed) && Instant::now() < deadline
-                            })
-                            .filter_map(|path| indexed_launcher_result(path))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                SearchBatch {
-                    generation: query.generation,
-                    provider: SearchProvider::Files,
-                    state: SearchProviderState::Complete,
-                    results,
-                }
-            })
-            .await
+        let generation = query.generation;
+        let work = background.spawn(async move {
+            let _active = gate.lock().await;
+            let deadline = deadline.min(Instant::now() + INDEX_QUERY_TIMEOUT);
+            let results = indexed_paths
+                .filter(|_| !cancelled.load(Ordering::Relaxed) && Instant::now() < deadline)
+                .map(|paths| {
+                    paths(query.text.trim(), deadline, &cancelled)
+                        .iter()
+                        .take_while(|_| {
+                            !cancelled.load(Ordering::Relaxed) && Instant::now() < deadline
+                        })
+                        .filter_map(|path| indexed_launcher_result(path))
+                        .take(query.max_results)
+                        .collect()
+                })
+                .unwrap_or_default();
+            SearchBatch {
+                generation,
+                provider: SearchProvider::Files,
+                state: SearchProviderState::Complete,
+                results,
+            }
+        });
+        match select(
+            work,
+            background.timer(deadline.saturating_duration_since(Instant::now())),
+        )
+        .await
+        {
+            Either::Left((batch, _)) => batch,
+            Either::Right(((), _)) => SearchBatch {
+                generation,
+                provider: SearchProvider::Files,
+                state: SearchProviderState::TimedOut,
+                results: Vec::new(),
+            },
+        }
     }
 
     pub(crate) async fn application_catalog(&self) -> Vec<SearchResult> {
@@ -304,6 +384,47 @@ mod tests {
         assert_eq!(known_folder_title("文件", zh), Some(("Documents", "文件".into())));
         assert_eq!(known_folder_title("桌面", zh), Some(("Desktop", "桌面".into())));
         assert!(known_folder_title("下載報告", zh).is_none());
+    }
+
+    #[test]
+    fn indexed_files_arrive_while_local_scan_is_blocked() {
+        let platform = gpui_windows::WindowsPlatform::new(true).unwrap();
+        let background = platform.background_executor();
+        let directory = std::env::current_dir().unwrap();
+        let search = StartSearch::with_indexed_paths(move |_, _, _| vec![directory.clone()]);
+        let blocked_files = search.files.try_lock().unwrap();
+        let (published, indexed_result) = futures::channel::oneshot::channel();
+        let published = std::cell::Cell::new(Some(published));
+        let query = Arc::new(SearchQuery {
+            generation: 7,
+            text: "superdesktop-index-fixture".into(),
+            max_results: 100,
+            providers: vec![SearchProvider::Files],
+        });
+        block_on(async {
+            let all = search.run_files(
+                query,
+                Arc::new(AtomicBool::new(false)),
+                Instant::now() + SEARCH_TIMEOUT,
+                &background,
+                |batch| {
+                    if let Some(published) = published.take() {
+                        published.send(batch).unwrap();
+                    }
+                },
+            );
+            pin_mut!(all);
+            let Either::Right((Ok(indexed), all)) = select(all, indexed_result).await else {
+                panic!("index failed to publish while the local scan waited");
+            };
+            assert_eq!(indexed.state, SearchProviderState::Streaming);
+            assert_eq!(indexed.generation, 7);
+            assert!(indexed.results[0].activation.id.0.starts_with("folder:"));
+
+            let complete = all.await;
+            assert_eq!(complete.state, SearchProviderState::Complete);
+            drop(blocked_files);
+        });
     }
 
     #[test]
