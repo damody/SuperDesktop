@@ -824,14 +824,14 @@ impl Render for TaskbarView {
                             icon.is_some(),
                             catalog,
                         );
-                        let labeled_button = show_labels || icon.is_none();
-                        let task_width = if labeled_button {
+                        // Keep pointer targets in place while native icons load.
+                        let task_width = if show_labels {
                             adaptive_task_width
                         } else {
                             WindowsGuiMetrics::PRIMARY_TARGET_WIDTH
                         };
                         let indicator_width =
-                            visual.indicator_width_for(labeled_button, task_width);
+                            visual.indicator_width_for(show_labels, task_width);
                         div()
                             .id(task.stable_id.clone())
                             .role(gpui::Role::Button)

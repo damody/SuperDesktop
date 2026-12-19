@@ -81,6 +81,9 @@ try {
         }
         if (!$launched) { throw "The dormant pin did not launch (click $expected). See $trace." }
     }
+    if (!(Wait-For { Select-String -LiteralPath $trace -Quiet -Pattern ' taskbar:icons-ready$' } 3000)) {
+        throw "The taskbar did not receive the background icon. See $trace."
+    }
     if (!$preview.WaitForExit(15000) -or $preview.ExitCode -ne 0) {
         throw "The private preview did not exit normally. See $trace."
     }
@@ -91,6 +94,7 @@ $report = [ordered]@{
     executable = $testApp
     trace = $trace
     launches = @(Get-Content -LiteralPath $marker).Count
+    backgroundIcon = $true
 } | ConvertTo-Json
 $report | Set-Content -LiteralPath (Join-Path $root 'results.json')
 $report

@@ -2366,12 +2366,103 @@ impl TaskbarWindowRouting {
     }
 }
 
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+struct TaskIconSource {
+    window: Option<(isize, u32)>,
+    application: String,
+    edge: u32,
+}
+
+impl TaskIconSource {
+    fn load(&self) -> Option<IconData> {
+        use platform_win::common::icon::{shell_icon_for_path, window_icon};
+
+        let path = Path::new(&self.application);
+        match self.window {
+            Some((hwnd, _)) => window_icon(hwnd, path.is_file().then_some(path), self.edge),
+            None => shell_icon_for_path(path, self.edge),
+        }
+    }
+}
+
+type TaskIconBatch = Vec<(TaskIconSource, Option<IconData>)>;
+
+#[derive(Default)]
+struct TaskIconCache {
+    requested: BTreeSet<TaskIconSource>,
+    loaded: BTreeMap<TaskIconSource, Option<IconData>>,
+    in_flight: Option<mpsc::Receiver<TaskIconBatch>>,
+}
+
+impl TaskIconCache {
+    fn icon(&mut self, source: TaskIconSource) -> Option<IconData> {
+        let icon = self.loaded.get(&source).cloned().flatten();
+        self.requested.insert(source);
+        icon
+    }
+
+    fn collect(&mut self) -> bool {
+        let Some(receiver) = self.in_flight.as_ref() else {
+            return false;
+        };
+        let results = match receiver.try_recv() {
+            Ok(results) => results,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.in_flight = None;
+                return false;
+            }
+        };
+        self.in_flight = None;
+        let mut changed = false;
+        for (source, icon) in results {
+            if self.requested.contains(&source) {
+                changed |= icon.is_some();
+                self.loaded.insert(source, icon);
+            }
+        }
+        changed
+    }
+
+    fn request_missing(&mut self, executor: &gpui::BackgroundExecutor) {
+        if self.in_flight.is_some() {
+            return;
+        }
+        // Keep native file and window icon calls off the UI thread with only
+        // one bounded batch in flight, even if the window inventory changes.
+        let sources = self
+            .requested
+            .iter()
+            .filter(|source| !self.loaded.contains_key(*source))
+            .take(16)
+            .cloned()
+            .collect::<Vec<_>>();
+        if sources.is_empty() {
+            return;
+        }
+        let (sender, receiver) = mpsc::sync_channel(1);
+        self.in_flight = Some(receiver);
+        executor
+            .spawn(async move {
+                let results = sources
+                    .into_iter()
+                    .map(|source| {
+                        let icon = source.load();
+                        (source, icon)
+                    })
+                    .collect();
+                let _ = sender.send(results);
+            })
+            .detach();
+    }
+}
+
 fn visible_tasks(
     windows: Vec<OwnedTaskWindow>,
     pin_order: &[String],
     combine_groups: bool,
     icon_edge: u32,
-    icon_cache: &mut BTreeMap<String, Option<IconData>>,
+    icon_cache: &mut TaskIconCache,
     attention_windows: &BTreeSet<(isize, u32)>,
     minimized_window_shelf: Option<&Rc<RefCell<MinimizedWindowShelf>>>,
     routing: Option<&TaskbarWindowRouting>,
@@ -2383,6 +2474,7 @@ fn visible_tasks(
     } else {
         windows
     };
+    icon_cache.requested.clear();
     let mut compose = |windows| {
         group_task_windows(windows, pin_order, combine_groups, icon_edge, icon_cache, attention_windows)
     };
@@ -2403,11 +2495,7 @@ fn visible_tasks(
     } else {
         TaskbarTasks { shared: compose(windows), by_monitor: None }
     };
-    let live = tasks.shared.iter()
-        .chain(tasks.by_monitor.iter().flat_map(|groups| groups.values().flatten()))
-        .map(|task| task.stable_id.clone())
-        .collect();
-    prune_icon_cache(icon_cache, &live);
+    icon_cache.loaded.retain(|source, _| icon_cache.requested.contains(source));
     tasks
 }
 
@@ -2416,7 +2504,7 @@ fn group_task_windows(
     pin_order: &[String],
     combine_groups: bool,
     icon_edge: u32,
-    icon_cache: &mut BTreeMap<String, Option<IconData>>,
+    icon_cache: &mut TaskIconCache,
     attention_windows: &BTreeSet<(isize, u32)>,
 ) -> Vec<AccessibleTask> {
     let mut grouped = BTreeMap::<String, Vec<_>>::new();
@@ -2485,21 +2573,11 @@ fn group_task_windows(
                     .unwrap_or(&application)
                     .to_owned()
             };
-            let icon = icon_cache
-                .entry(stable_id.clone())
-                .or_insert_with(|| {
-                    let path = Path::new(&application);
-                    if let Some(window) = windows.first() {
-                        platform_win::common::icon::window_icon(
-                            window.hwnd_identity,
-                            path.is_file().then_some(path),
-                            icon_edge,
-                        )
-                    } else {
-                        platform_win::common::icon::shell_icon_for_path(path, icon_edge)
-                    }
-                })
-                .clone();
+            let icon = icon_cache.icon(TaskIconSource {
+                window: windows.first().map(|window| (window.hwnd_identity, window.process_id)),
+                application,
+                edge: icon_edge,
+            });
             AccessibleTask {
                 stable_id,
                 name,
@@ -4368,7 +4446,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
         "taskbar:icon-source-edge:{}",
         task_icon_edge.get()
     ));
-    let task_icon_cache = Rc::new(RefCell::new(BTreeMap::new()));
+    let task_icon_cache = Rc::new(RefCell::new(TaskIconCache::default()));
     let minimized_window_shelf = Rc::new(RefCell::new(MinimizedWindowShelf::default()));
     let initial_tasks = if state_matrix {
         TaskbarTasks { shared: verification_state_tasks(), by_monitor: None }
@@ -7002,7 +7080,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         if refresh_task_icon_edge.replace(next_icon_edge)
                                             != next_icon_edge
                                         {
-                                            refresh_task_icons.borrow_mut().clear();
                                             trace_action(&format!(
                                                 "taskbar:icon-source-edge:{next_icon_edge}"
                                             ));
@@ -7098,15 +7175,18 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             let previous_inputs = task_inputs
                                 .as_ref()
                                 .map(|(pins, combine, edge, attention)| (pins, *combine, *edge, attention));
-                            let tasks_changed =
-                                window_change || routing_changed || previous_inputs != Some(inputs);
+                            let mut icons = refresh_task_icons.borrow_mut();
+                            let icons_in_flight = icons.in_flight.is_some();
+                            let icons_changed = icons.collect();
+                            let tasks_changed = window_change || routing_changed
+                                || previous_inputs != Some(inputs) || icons_changed;
                             if tasks_changed {
                                 tasks = visible_tasks(
                                     task_windows.windows(),
                                     inputs.0,
                                     inputs.1,
                                     inputs.2,
-                                    &mut refresh_task_icons.borrow_mut(),
+                                    &mut icons,
                                     inputs.3,
                                     shell.then_some(&refresh_minimized_window_shelf),
                                     routing.as_ref(),
@@ -7115,6 +7195,13 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 task_inputs =
                                     Some((inputs.0.clone(), inputs.1, inputs.2, inputs.3.clone()));
                             }
+                            if icons_changed {
+                                trace_action("taskbar:icons-ready");
+                            }
+                            if tasks_changed || (icons_in_flight && icons.in_flight.is_none()) {
+                                icons.request_missing(&refresh_background);
+                            }
+                            drop(icons);
                             let (_, status_result, taskbar_result) =
                                 refresh_provider_batch.lock().map_or(
                                     (None, None, None),
@@ -7847,14 +7934,7 @@ mod live_parity_tests {
             displays: BTreeSet::from(["primary".into(), "second".into()]),
             primary: "primary".into(),
         };
-        let mut icons = BTreeMap::from([
-            ("win:2:1".into(), None),
-            ("win:2:2".into(), None),
-            ("win:2:3".into(), None),
-            ("task-group:1,2".into(), None),
-            ("task-group:1,2,3".into(), None),
-            ("task-group:1,3".into(), None),
-        ]);
+        let mut icons = super::TaskIconCache::default();
         let mut route = |routing, first| super::visible_tasks(
             vec![window(1), window(2), window(3)],
             &[], true, 32, &mut icons, &BTreeSet::new(), None, routing,
@@ -7908,11 +7988,7 @@ mod live_parity_tests {
         };
         let closed_id = format!("task-pin:{closed}");
         let running_pin_id = format!("task-pin:{running}");
-        let mut icons = BTreeMap::from([
-            (closed_id.clone(), None),
-            (running_pin_id.clone(), None),
-            ("win:2:1".into(), None),
-        ]);
+        let mut icons = super::TaskIconCache::default();
         let tasks = super::visible_tasks(
             windows,
             &pins,
@@ -7934,6 +8010,35 @@ mod live_parity_tests {
         assert_eq!(second.len(), 2);
         assert_eq!(second[0].stable_id, closed_id);
         assert_eq!(second[1].stable_id, running_pin_id);
+    }
+
+    #[test]
+    fn task_icon_results_cache_misses_and_drop_retired_sources() {
+        use super::{TaskIconCache, TaskIconSource};
+
+        let live = TaskIconSource {
+            window: Some((10, 2)),
+            application: r"C:\Apps\Fixture.exe".into(),
+            edge: 32,
+        };
+        let retired = TaskIconSource { edge: 24, ..live.clone() };
+        let missing = TaskIconSource { window: None, ..live.clone() };
+        let icon = super::IconData { width: 1, height: 1, rgba: vec![0, 0, 0, 255] };
+        let mut icons = TaskIconCache::default();
+        assert!(icons.icon(live.clone()).is_none());
+        assert!(icons.icon(missing.clone()).is_none());
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        icons.in_flight = Some(receiver);
+        assert!(!icons.collect());
+        sender.send(vec![
+            (live.clone(), Some(icon.clone())),
+            (retired.clone(), Some(icon.clone())),
+            (missing.clone(), None),
+        ]).expect("send batch");
+        assert!(icons.collect());
+        assert_eq!(icons.icon(live), Some(icon));
+        assert_eq!(icons.loaded.get(&missing), Some(&None));
+        assert!(!icons.loaded.contains_key(&retired));
     }
 
     #[test]
