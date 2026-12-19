@@ -143,10 +143,6 @@ fn toggled_system_flyout(
     (current != Some(requested)).then_some(requested)
 }
 
-fn activates_button(key: &str) -> bool {
-    matches!(key, "enter" | "space")
-}
-
 fn clock_accessible_label(status: &StatusRegion, rows: u8) -> String {
     if rows >= 3 {
         format!("{} {} {}", status.time, status.weekday, status.date)
@@ -340,7 +336,6 @@ impl Render for TaskbarView {
             .callbacks
             .as_ref()
             .map(|value| Rc::clone(&value.show_desktop));
-        let show_desktop_key = show_desktop.clone();
         let task_view = self
             .callbacks
             .as_ref()
@@ -385,15 +380,11 @@ impl Render for TaskbarView {
             .as_ref()
             .map(|value| Rc::clone(&value.system_context));
         let network_flyout_callback = system_flyout_callback.clone();
-        let network_flyout_key_callback = system_flyout_callback.clone();
         let volume_flyout_callback = system_flyout_callback.clone();
-        let volume_flyout_key_callback = system_flyout_callback.clone();
         let input_flyout_callback = system_flyout_callback.clone();
-        let input_flyout_key_callback = system_flyout_callback.clone();
         let volume_context_callback = system_context_callback.clone();
         let input_context_callback = system_context_callback;
         let calendar_flyout_callback = system_flyout_callback;
-        let calendar_flyout_key_callback = calendar_flyout_callback.clone();
         let volume_callback = system_status_callback.clone();
         let mute_callback = system_status_callback.clone();
         let input_callback = system_status_callback.clone();
@@ -401,9 +392,7 @@ impl Render for TaskbarView {
         // Product composition opens the flyout in its own popup window. Keep
         // the inline branch disabled so the taskbar HWND never clips it.
         let system_flyout: Option<SystemFlyoutKind> = None;
-        let start_key = start.clone();
         let search_callback = start.clone();
-        let search_key = start.clone();
         let task_view_key = task_view.clone();
         let keyboard_focus = self.keyboard_focus.clone();
         let dismiss_focus = self.keyboard_focus.clone();
@@ -693,13 +682,6 @@ impl Render for TaskbarView {
                             callback(LauncherInvocation::ToggleStart, cx);
                         }
                     })
-                    .on_key_down(move |event, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space")
-                            && let Some(callback) = &start_key
-                        {
-                            callback(LauncherInvocation::ToggleStart, cx);
-                        }
-                    })
                     .child(
                         svg()
                             .external_path(concat!(
@@ -713,7 +695,6 @@ impl Render for TaskbarView {
             )
             .when(search_mode != TaskbarSearchMode::Hidden, |element| {
                 let search = search_callback.clone();
-                let search_key = search_key.clone();
                 element.child(
                     div()
                         .id("taskbar-search-control")
@@ -740,14 +721,6 @@ impl Render for TaskbarView {
                         })
                         .on_click(move |_, _, cx| {
                             if let Some(callback) = &search {
-                                callback(LauncherInvocation::FocusSearch, cx);
-                            }
-                        })
-                        .on_key_down(move |event, _, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space")
-                                && let Some(callback) = &search_key
-                            {
-                                cx.stop_propagation();
                                 callback(LauncherInvocation::FocusSearch, cx);
                             }
                         })
@@ -795,12 +768,10 @@ impl Render for TaskbarView {
                     .overflow_hidden()
                     .children(self.tasks.iter().map(move |task| {
                         let callback = task_callback.clone();
-                        let key_callback = callback.clone();
                         let context_callback = task_context_callback.clone();
                         let key_context_callback = task_context_callback.clone();
                         let hover_callback = task_hover_callback.clone();
                         let stable_id = task.stable_id.clone();
-                        let key_stable_id = stable_id.clone();
                         let context_stable_id = stable_id.clone();
                         let key_context_stable_id = stable_id.clone();
                         let hover_stable_id = stable_id.clone();
@@ -913,20 +884,12 @@ impl Render for TaskbarView {
                                         }
                                     })
                                     .on_key_down(move |event, _, cx| {
-                                        if matches!(event.keystroke.key.as_str(), "enter" | "space")
-                                            && let Some(callback) = &key_callback
-                                        {
-                                            callback(
-                                                &key_stable_id,
-                                                observed_active,
-                                                observed_minimized,
-                                                cx,
-                                            );
-                                        } else if event.keystroke.key == "f10"
+                                        if event.keystroke.key == "f10"
                                             && event.keystroke.modifiers.shift
                                             && let Some(callback) = &key_context_callback
                                         {
                                             callback(&key_context_stable_id, cx);
+                                            cx.stop_propagation();
                                         }
                                     })
                                     .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| {
@@ -1050,20 +1013,6 @@ impl Render for TaskbarView {
                                 }
                                 cx.notify();
                             }))
-                            .on_key_down(_cx.listener(
-                                move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                    if activates_button(&event.keystroke.key) {
-                                        this.system_flyout = toggled_system_flyout(
-                                            this.system_flyout,
-                                            SystemFlyoutKind::NetworkPower,
-                                        );
-                                        if let Some(callback) = &network_flyout_key_callback {
-                                            callback(SystemFlyoutKind::NetworkPower, cx);
-                                        }
-                                        cx.notify();
-                                    }
-                                },
-                            ))
                             .child(
                                 svg()
                                     .external_path(concat!(
@@ -1132,20 +1081,6 @@ impl Render for TaskbarView {
                             .on_mouse_up(gpui::MouseButton::Right, move |_, _, cx| {
                                 cx.stop_propagation();
                             })
-                            .on_key_down(_cx.listener(
-                                move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                    if activates_button(&event.keystroke.key) {
-                                        this.system_flyout = toggled_system_flyout(
-                                            this.system_flyout,
-                                            SystemFlyoutKind::Volume,
-                                        );
-                                        if let Some(callback) = &volume_flyout_key_callback {
-                                            callback(SystemFlyoutKind::Volume, cx);
-                                        }
-                                        cx.notify();
-                                    }
-                                },
-                            ))
                             .child(
                                 svg()
                                     .external_path(concat!(
@@ -1218,20 +1153,6 @@ impl Render for TaskbarView {
                             .on_mouse_up(gpui::MouseButton::Right, move |_, _, cx| {
                                 cx.stop_propagation();
                             })
-                            .on_key_down(_cx.listener(
-                                move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                    if activates_button(&event.keystroke.key) {
-                                        this.system_flyout = toggled_system_flyout(
-                                            this.system_flyout,
-                                            SystemFlyoutKind::Input,
-                                        );
-                                        if let Some(callback) = &input_flyout_key_callback {
-                                            callback(SystemFlyoutKind::Input, cx);
-                                        }
-                                        cx.notify();
-                                    }
-                                },
-                            ))
                             .child(match &self.status.core.input_language {
                                 crate::ProviderState::Available(value) => compact_input_language(value),
                                 crate::ProviderState::Unavailable(_) => "Input —".into(),
@@ -1265,20 +1186,6 @@ impl Render for TaskbarView {
                                 }
                                 cx.notify();
                             }))
-                            .on_key_down(_cx.listener(
-                                move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                    if activates_button(&event.keystroke.key) {
-                                        this.system_flyout = toggled_system_flyout(
-                                            this.system_flyout,
-                                            SystemFlyoutKind::Calendar,
-                                        );
-                                        if let Some(callback) = &calendar_flyout_key_callback {
-                                            callback(SystemFlyoutKind::Calendar, cx);
-                                        }
-                                        cx.notify();
-                                    }
-                                },
-                            ))
                             .child(
                                 div()
                                     .w_full()
@@ -1332,16 +1239,7 @@ impl Render for TaskbarView {
                                 if let Some(callback) = &show_desktop {
                                     callback(cx);
                                 }
-                            }))
-                            .on_key_down(_cx.listener(
-                                move |_, event: &gpui::KeyDownEvent, _, cx| {
-                                    if activates_button(&event.keystroke.key)
-                                        && let Some(callback) = &show_desktop_key
-                                    {
-                                        callback(cx);
-                                    }
-                                },
-                            )),
+                            })),
                     )
                     .when_some(system_flyout, |region, flyout| {
                         region.child(
@@ -1376,9 +1274,7 @@ impl Render for TaskbarView {
                                                     .iter()
                                                     .map(|profile| {
                                                         let callback = input_callback.clone();
-                                                        let key_callback = input_callback.clone();
                                                         let id = profile.id.clone();
-                                                        let key_id = profile.id.clone();
                                                         div()
                                                             .id(format!("input-profile-{}", profile.id))
                                                             .role(gpui::Role::Button)
@@ -1401,20 +1297,6 @@ impl Render for TaskbarView {
                                                             .on_click(move |_, _, cx| {
                                                                 if let Some(callback) = &callback {
                                                                     callback(SystemStatusAction::ActivateInputProfile(id.clone()), cx);
-                                                                }
-                                                            })
-                                                            .on_key_down(move |event, _, cx| {
-                                                                if activates_button(
-                                                                    &event.keystroke.key,
-                                                                ) && let Some(callback) =
-                                                                    &key_callback
-                                                                {
-                                                                    callback(
-                                                                        SystemStatusAction::ActivateInputProfile(
-                                                                            key_id.clone(),
-                                                                        ),
-                                                                        cx,
-                                                                    );
                                                                 }
                                                             })
                                                             .child(profile.display_name.clone())
@@ -1465,7 +1347,7 @@ impl Render for TaskbarView {
 #[cfg(test)]
 mod tests {
     use super::{
-        CLOCK_CONTROL_WIDTH, SHOW_DESKTOP_CORNER_WIDTH, TaskbarChromeTokens, activates_button,
+        CLOCK_CONTROL_WIDTH, SHOW_DESKTOP_CORNER_WIDTH, TaskbarChromeTokens,
         adaptive_labeled_task_width, bc7_render_image, clock_accessible_label,
         compact_input_language, icon_render_image, task_display_label, taskbar_catalog,
         taskbar_rows_for_logical_height, taskbar_search_label, toggled_system_flyout,
@@ -1503,9 +1385,6 @@ mod tests {
 
     #[test]
     fn system_flyouts_are_exclusive_and_rapid_switches_are_deterministic() {
-        assert!(activates_button("enter"));
-        assert!(activates_button("space"));
-        assert!(!activates_button("tab"));
         let current = toggled_system_flyout(None, SystemFlyoutKind::Input);
         assert_eq!(current, Some(SystemFlyoutKind::Input));
         let current = toggled_system_flyout(current, SystemFlyoutKind::Volume);
@@ -1514,6 +1393,27 @@ mod tests {
             toggled_system_flyout(current, SystemFlyoutKind::Volume),
             None
         );
+    }
+
+    #[test]
+    fn taskbar_buttons_let_gpui_dispatch_keyboard_clicks_once() {
+        let source = include_str!("view.rs");
+        for (start, end) in [
+            ("start-control", "taskbar-search-control"),
+            ("taskbar-search-control", "task-view-control"),
+            ("network-power-control", "volume-control"),
+            ("volume-control", "input-language-control"),
+            ("input-language-control", "clock-calendar-control"),
+            ("clock-calendar-control", "show-desktop-corner"),
+        ] {
+            let control = source
+                .split_once(&format!(".id(\"{start}\")"))
+                .and_then(|(_, tail)| tail.split_once(&format!(".id(\"{end}\")")))
+                .map(|(control, _)| control)
+                .expect(start);
+            assert_eq!(control.matches(".on_click(").count(), 1, "{start}");
+            assert!(!control.contains(".on_key_down"), "{start}");
+        }
     }
 
     #[test]
@@ -1642,9 +1542,6 @@ mod tests {
     #[test]
     fn show_desktop_corner_is_exact_owned_accessible_and_full_height() {
         assert_eq!(SHOW_DESKTOP_CORNER_WIDTH, 8.0);
-        assert!(activates_button("enter"));
-        assert!(activates_button("space"));
-        assert!(!activates_button("escape"));
         let source = include_str!("view.rs");
         for required in [
             "show-desktop-corner",
@@ -1668,6 +1565,7 @@ mod tests {
             .expect("show desktop render source");
         assert!(!corner.contains("border_b_1"));
         assert!(!corner.contains("Shell_TrayWnd"));
+        assert!(!corner.contains(".on_key_down"));
     }
 
     #[test]

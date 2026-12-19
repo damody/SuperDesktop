@@ -15,8 +15,8 @@ use shell_provider_protocol::{
     IconData, IconKey, NotificationIcon, NotificationSnapshot, RegisteredIcon,
 };
 use taskbar_ui::{
-    CoreStatus, NotificationAreaModel, NotificationOverflowView, ProviderState, StatusRegion,
-    TaskbarCallbacks, TaskbarLayout, TaskbarView, TestClock,
+    AccessibleTask, CoreStatus, NotificationAreaModel, NotificationOverflowView, ProviderState,
+    StatusRegion, TaskbarCallbacks, TaskbarLayout, TaskbarView, TestClock,
 };
 
 fn options(width: f32, height: f32, left: f32, top: f32, keyboard_fixture: bool) -> WindowOptions {
@@ -124,13 +124,24 @@ fn main() -> ExitCode {
                 None::<gpui::WindowHandle<NotificationOverflowView>>,
             ));
             let popup_for_callback = Rc::clone(&popup_slot);
+            let start_log = event_log.clone();
+            let desktop_log = event_log.clone();
+            let task_log = event_log.clone();
+            let context_log = event_log.clone();
+            let flyout_log = event_log.clone();
             let callbacks = TaskbarCallbacks {
-                start: Rc::new(|_, _| {}),
-                show_desktop: Rc::new(|_| {}),
+                start: Rc::new(move |invocation, _| {
+                    trace(&start_log, format_args!("start {invocation:?}"))
+                }),
+                show_desktop: Rc::new(move |_| trace(&desktop_log, format_args!("show desktop"))),
                 task_view: Rc::new(|_| {}),
-                task: Rc::new(|_, _, _, _| {}),
+                task: Rc::new(move |id, active, minimized, _| {
+                    trace(&task_log, format_args!("task {id} {active} {minimized}"));
+                }),
                 task_hover: Rc::new(|_, _, _| {}),
-                task_context: Rc::new(|_, _| {}),
+                task_context: Rc::new(move |id, _| {
+                    trace(&context_log, format_args!("task context {id}"))
+                }),
                 taskbar_context: Rc::new(|_, _| {}),
                 resize_rows: Rc::new(|_, _, _| false),
                 notification: Rc::new(|_, _| {}),
@@ -171,11 +182,14 @@ fn main() -> ExitCode {
                     }
                 }),
                 system_status: Rc::new(|_, _| {}),
-                system_flyout: Rc::new(|_, _| {}),
+                system_flyout: Rc::new(move |kind, _| {
+                    trace(&flyout_log, format_args!("flyout {kind:?}"))
+                }),
                 system_context: Rc::new(|_, _, _| {}),
                 rendered: Rc::new(|| {}),
             };
             let mut notification_area = NotificationAreaModel::default();
+            let status_fixture = mode == "status";
             let icons = if mode == "populated" {
                 vec![registered_icon(1), registered_icon(2), registered_icon(3)]
             } else {
@@ -199,14 +213,33 @@ fn main() -> ExitCode {
                     cx.new(move |_| TaskbarView {
                         accessible_root_name: "Show all tray icons fixture".into(),
                         layout: TaskbarLayout::calculate(1, 96, 900.0, &[], &[]),
-                        tasks: Vec::new(),
+                        tasks: if status_fixture {
+                            vec![AccessibleTask {
+                                stable_id: "fixture-task".into(),
+                                name: "Fixture Task".into(),
+                                icon: None,
+                                role: "button",
+                                active: false,
+                                minimized: false,
+                                attention: false,
+                                group_size: 1,
+                                available: true,
+                                actions: Vec::new(),
+                            }]
+                        } else {
+                            Vec::new()
+                        },
                         status: status(),
                         system_snapshot: None,
                         system_flyout: None,
                         notification_area,
                         overlays: Default::default(),
                         show_labels: false,
-                        search_mode: TaskbarSearchMode::Hidden,
+                        search_mode: if status_fixture {
+                            TaskbarSearchMode::Icon
+                        } else {
+                            TaskbarSearchMode::Hidden
+                        },
                         show_task_view: false,
                         alignment: TaskbarAlignment::Left,
                         locked: true,
