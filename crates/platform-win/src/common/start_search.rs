@@ -110,6 +110,21 @@ pub fn resolve_launcher_path(input: &str) -> Option<SearchResult> {
     })
 }
 
+pub fn indexed_launcher_result(path: &Path) -> Option<SearchResult> {
+    let resolved = resolve_launcher_path(path.to_str()?)?;
+    let command = &resolved.activation.id.0;
+    let (path, directory) = if let Some(path) = command.strip_prefix("folder:") {
+        (path, true)
+    } else {
+        (command.strip_prefix("open:")?, false)
+    };
+    Some(result_for_path(
+        Path::new(path),
+        SearchCategory::File,
+        directory,
+    ))
+}
+
 pub fn search_provider(
     query: &SearchQuery,
     provider: SearchProvider,

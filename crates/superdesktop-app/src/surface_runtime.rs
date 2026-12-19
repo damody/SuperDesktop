@@ -3812,7 +3812,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     let desktop_operations = Rc::new(RefCell::new(DesktopOperationController::default()));
     let desktop_transfers = ProductionTransferRuntime::default();
     let provider_client = Rc::new(RefCell::new(ProviderClient::adjacent()?));
-    let start_search = taskbar_ui::StartSearch::default();
+    let start_search = taskbar_ui::StartSearch::with_indexed_paths(|query, deadline, cancelled| {
+        resolve_superexplorer().map_or_else(|_| Vec::new(), |explorer| {
+            explorer_bridge::query_indexed_paths(&explorer, query, deadline, cancelled)
+        })
+    });
     let verification_notifyicon_compatibility = verification_surface.as_deref() == Some("taskbar")
         && std::env::var("SUPERDESKTOP_VERIFICATION_NOTIFYICON_COMPAT")
             .is_ok_and(|value| value == "1");

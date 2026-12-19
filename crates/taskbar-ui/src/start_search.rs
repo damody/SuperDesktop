@@ -12,7 +12,8 @@ use futures::{
 };
 use gpui::BackgroundExecutor;
 use platform_win::common::start_search::{
-    default_application_roots, discover_applications, resolve_launcher_path, search_provider,
+    default_application_roots, discover_applications, indexed_launcher_result,
+    resolve_launcher_path, search_provider,
 };
 use shell_provider_protocol::{
     SearchBatch, SearchProvider, SearchProviderState, SearchQuery, SearchResult, Validate,
@@ -21,14 +22,74 @@ use shell_provider_protocol::{
 pub(crate) const SEARCH_DEBOUNCE: Duration = Duration::from_millis(50);
 pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(2);
 
+type IndexedPaths = dyn Fn(&str, Instant, &AtomicBool) -> Vec<std::path::PathBuf> + Send + Sync;
+
 #[derive(Clone, Default)]
 pub struct StartSearch {
     applications: Arc<Mutex<()>>,
     files: Arc<Mutex<()>>,
     catalog: Arc<Mutex<Option<(Instant, Vec<SearchResult>)>>>,
+    indexed_paths: Option<Arc<IndexedPaths>>,
+    index_gate: Arc<Mutex<()>>,
 }
 
 impl StartSearch {
+    pub fn with_indexed_paths(
+        indexed_paths: impl Fn(&str, Instant, &AtomicBool) -> Vec<std::path::PathBuf>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self {
+            indexed_paths: Some(Arc::new(indexed_paths)),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn can_query_index(&self, query: &SearchQuery) -> bool {
+        let text = query.text.trim();
+        self.indexed_paths.is_some()
+            && text.len() <= 512
+            && text.chars().take(2).count() == 2
+            && !text.contains(['/', '\\', ':', '"'])
+            && !text.chars().any(char::is_control)
+    }
+
+    pub(crate) async fn run_indexed_files(
+        &self,
+        query: Arc<SearchQuery>,
+        cancelled: Arc<AtomicBool>,
+        deadline: Instant,
+        background: &BackgroundExecutor,
+    ) -> SearchBatch {
+        let indexed_paths = self.indexed_paths.clone();
+        let gate = Arc::clone(&self.index_gate);
+        background
+            .spawn(async move {
+                let _active = gate.lock().await;
+                let deadline = deadline.min(Instant::now() + Duration::from_millis(950));
+                let results = indexed_paths
+                    .filter(|_| !cancelled.load(Ordering::Relaxed) && Instant::now() < deadline)
+                    .map(|paths| {
+                        paths(query.text.trim(), deadline, &cancelled)
+                            .iter()
+                            .take_while(|_| {
+                                !cancelled.load(Ordering::Relaxed) && Instant::now() < deadline
+                            })
+                            .filter_map(|path| indexed_launcher_result(path))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                SearchBatch {
+                    generation: query.generation,
+                    provider: SearchProvider::Files,
+                    state: SearchProviderState::Complete,
+                    results,
+                }
+            })
+            .await
+    }
+
     pub(crate) async fn application_catalog(&self) -> Vec<SearchResult> {
         let mut catalog = self.catalog.lock().await;
         if let Some((updated, apps)) = catalog.as_ref()
@@ -127,6 +188,44 @@ mod tests {
     use super::*;
     use futures::{executor::block_on, pin_mut};
     use gpui::Platform;
+
+    #[test]
+    fn indexed_results_use_the_launcher_folder_route_and_skip_cancelled_queries() {
+        let platform = gpui_windows::WindowsPlatform::new(true).unwrap();
+        let directory = std::env::current_dir().unwrap();
+        let search = StartSearch::with_indexed_paths(move |query, _, _| {
+            assert_eq!(query, "folder");
+            vec![directory.clone()]
+        });
+        let query = Arc::new(SearchQuery {
+            generation: 3,
+            text: "folder".into(),
+            max_results: 100,
+            providers: vec![SearchProvider::Files],
+        });
+        assert!(search.can_query_index(&query));
+        let absolute_path = SearchQuery {
+            text: r"C:\Documents".into(),
+            ..(*query).clone()
+        };
+        assert!(!search.can_query_index(&absolute_path));
+        let background = platform.background_executor();
+        let batch = block_on(search.run_indexed_files(
+            Arc::clone(&query),
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + SEARCH_TIMEOUT,
+            &background,
+        ));
+        assert_eq!(batch.generation, 3);
+        assert!(batch.results[0].activation.id.0.starts_with("folder:"));
+        let cancelled = block_on(search.run_indexed_files(
+            query,
+            Arc::new(AtomicBool::new(true)),
+            Instant::now() + SEARCH_TIMEOUT,
+            &background,
+        ));
+        assert!(cancelled.results.is_empty());
+    }
 
     #[test]
     fn settings_arrive_while_files_wait_and_remain_available_after_timeout() {

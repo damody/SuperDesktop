@@ -21,7 +21,8 @@ $names = @(
     'explorer-extension-broker.exe',
     'explorer-extension-worker.exe',
     'superexplorer-mft-helper.exe',
-    'superexplorer-shell-reveal.exe'
+    'superexplorer-shell-reveal.exe',
+    'superexplorer-indexed-search.exe'
 )
 $expected = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach ($name in $names) { [void]$expected.Add([IO.Path]::GetFullPath((Join-Path $root $name))) }

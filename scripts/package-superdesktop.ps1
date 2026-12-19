@@ -18,6 +18,10 @@ $superExplorerInputs = [ordered]@{
     'explorer-extension-broker.exe' = Join-Path $superExplorerDirectory 'explorer-extension-broker.exe'
     'explorer-extension-worker.exe' = Join-Path $superExplorerDirectory 'explorer-extension-worker.exe'
 }
+$indexedSearch = Join-Path $superExplorerDirectory 'superexplorer-indexed-search.exe'
+if (Test-Path -LiteralPath $indexedSearch -PathType Leaf) {
+    $superExplorerInputs.Add('superexplorer-indexed-search.exe', $indexedSearch)
+}
 foreach ($binary in $superExplorerInputs.Values) {
     if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
         throw "Required SuperExplorer binary missing: $binary"

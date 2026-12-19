@@ -11,4 +11,5 @@ workspace = true
 [dependencies]
 explorer-i18n.workspace = true
 platform-win = { path = "../platform-win" }
+serde_json.workspace = true
 shell-core = { path = "../shell-core" }

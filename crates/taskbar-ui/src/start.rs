@@ -1231,15 +1231,38 @@ impl StartView {
                 let this = this.clone();
                 let mut cx = cx.clone();
                 async move {
-                    let batch = search
-                        .run(query, provider, cancelled, deadline, background)
+                    let mut batch = search
+                        .run(
+                            Arc::clone(&query),
+                            provider,
+                            Arc::clone(&cancelled),
+                            deadline,
+                            background,
+                        )
                         .await;
+                    let query_index = provider == SearchProvider::Files
+                        && batch.state == SearchProviderState::Complete
+                        && search.can_query_index(&query);
+                    if query_index {
+                        batch.state = SearchProviderState::Streaming;
+                    }
                     this.update(&mut cx, |this, cx| {
                         if this.model.accept_batch(batch) {
                             cx.notify();
                         }
                     })
                     .ok();
+                    if query_index {
+                        let batch = search
+                            .run_indexed_files(query, cancelled, deadline, background)
+                            .await;
+                        this.update(&mut cx, |this, cx| {
+                            if this.model.accept_batch(batch) {
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    }
                 }
             }))
             .await;
@@ -1409,7 +1432,7 @@ impl StartView {
             let mut states = self.model.states.values();
             if states
                 .clone()
-                .any(|state| *state == SearchProviderState::Pending)
+                .any(|state| matches!(state, SearchProviderState::Pending | SearchProviderState::Streaming))
             {
                 Some(strings.searching.clone())
             } else if states.any(|state| {
