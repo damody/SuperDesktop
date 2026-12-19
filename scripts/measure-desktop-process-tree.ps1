@@ -89,6 +89,13 @@ function Get-P95([double[]]$Values) {
     $sorted[[int][Math]::Ceiling($sorted.Count * 0.95) - 1]
 }
 
+function Get-Median([double[]]$Values) {
+    $sorted = @($Values | Sort-Object)
+    $upper = [int][Math]::Floor($sorted.Count / 2)
+    if ($sorted.Count % 2 -eq 1) { return $sorted[$upper] }
+    ($sorted[$upper - 1] + $sorted[$upper]) / 2
+}
+
 $roots = @{}
 foreach ($process in Get-Process -Id $RootProcessId) {
     try { $roots[$process.Id] = $process.StartTime.ToUniversalTime().Ticks }
@@ -140,6 +147,8 @@ for ($iteration = 0; $iteration -lt $Samples; $iteration++) {
     childProcessNames = $ChildProcessName
     observedProcessNames = @($observedNames | Sort-Object)
     requestedIntervalMs = $IntervalMs
+    medianCpuPercentOfOneCore = Get-Median $series.cpuPercentOfOneCore
+    meanCpuPercentOfOneCore = [Math]::Round(100 * ($series.cpuMs | Measure-Object -Sum).Sum / ($series.intervalMs | Measure-Object -Sum).Sum, 3)
     p95CpuPercentOfOneCore = Get-P95 $series.cpuPercentOfOneCore
     p95PrivateBytes = Get-P95 $series.privateBytes
     p95WorkingSetBytes = Get-P95 $series.workingSetBytes

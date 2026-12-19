@@ -123,3 +123,31 @@ first GPUI scene, and the catalog timer ends after applying the background list
 to the Start model. Physical input delivery, compositor presentation, and icon
 loading are outside these timings. Physical click-to-display timing and a
 matched Windows Explorer and WinRust desktop comparison remain to be measured.
+
+### Matched release preview on 2026-12-20
+
+Windows 11 build 26300, 32 logical processors. The earlier Start benchmark
+executable and SuperDesktop `7bd0e437` used the same adjacent provider binaries,
+the light theme, and separate fresh settings directories. Capture the full
+preview with `measure-desktop-idle-preview.ps1 -WithTaskbar`. Each idle sample
+series starts after five seconds. The CPU percentages are relative to one
+logical core.
+
+| Measurement | Earlier benchmark binary | `7bd0e437` |
+| --- | ---: | ---: |
+| First Start draw | 19.32 ms | 17.62 ms |
+| Warm Start draw median | 18.53 ms | 20.34 ms |
+| Warm Start draw maximum | 24.28 ms | 26.43 ms |
+| Warm Start catalog median | 19.34 ms | 21.17 ms |
+| Idle CPU mean | 9.62% | 28.08% |
+| Idle CPU P95 | 20.30% | 49.29% |
+| P95 private memory | 785.2 MiB | 529.0 MiB |
+| P95 summed working set | 142.6 MiB | 235.2 MiB |
+| Peak observed processes | 5 | 5 |
+
+The current preview exited cleanly. The earlier preview delivered all 18 idle
+samples before timing out during shutdown. The sampler preserves these samples
+before checking how the preview exits. The idle measurement is one series per
+build, with 13.48 and 14.62 seconds of samples respectively. Repeat the pair
+before attributing the CPU difference to a particular change. Reports and
+executable hashes are under `target/matched-perf-9d81ead2f6d04cd9bf6ecd3b8a7eae60`.
