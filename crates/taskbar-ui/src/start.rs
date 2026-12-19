@@ -26,6 +26,7 @@ use explorer_i18n::{AppLocale, Catalog};
 
 use crate::view::icon_render_image;
 use crate::{
+    launcher_calculation::{COPY_CALCULATION_COMMAND, calculation_result},
     start_search::{SEARCH_DEBOUNCE, SEARCH_TIMEOUT, StartSearch},
     taskbar_settings::live_desktop_catalog,
 };
@@ -162,6 +163,7 @@ pub struct StartModel {
     all_apps: Vec<SearchResult>,
     batches: BTreeMap<SearchProvider, Vec<SearchResult>>,
     states: BTreeMap<SearchProvider, SearchProviderState>,
+    calculation: Option<SearchResult>,
     pending_query: Option<(Instant, SearchQuery)>,
 }
 
@@ -218,7 +220,7 @@ impl StartModel {
 
     pub fn commit_text(&mut self, value: impl Into<String>, now: Instant) {
         let query = self.commit_query(value);
-        if !query.text.trim().is_empty() {
+        if !query.providers.is_empty() {
             self.pending_query = Some((now + SEARCH_DEBOUNCE, query));
         }
     }
@@ -237,28 +239,35 @@ impl StartModel {
         self.query = value.into();
         self.composition.clear();
         self.batches.clear();
-        self.states = [
-            (SearchProvider::Applications, SearchProviderState::Pending),
-            (SearchProvider::Files, SearchProviderState::Pending),
-            (SearchProvider::Settings, SearchProviderState::Pending),
-        ]
-        .into_iter()
-        .collect();
-        self.focused_result = None;
+        let input = self.query.trim();
+        self.calculation = calculation_result(input);
+        let providers = if input.is_empty() || input.starts_with('=') {
+            Vec::new()
+        } else {
+            vec![
+                SearchProvider::Applications,
+                SearchProvider::Files,
+                SearchProvider::Settings,
+            ]
+        };
+        self.states = providers
+            .iter()
+            .map(|&provider| (provider, SearchProviderState::Pending))
+            .collect();
+        self.focused_result = self.calculation.as_ref().map(|_| 0);
         SearchQuery {
             generation: self.generation,
             text: self.query.clone(),
             max_results: 100,
-            providers: vec![
-                SearchProvider::Applications,
-                SearchProvider::Files,
-                SearchProvider::Settings,
-            ],
+            providers,
         }
     }
 
     pub fn accept_batch(&mut self, mut batch: SearchBatch) -> bool {
-        if !self.open || batch.generation != self.generation {
+        if !self.open
+            || batch.generation != self.generation
+            || !self.states.contains_key(&batch.provider)
+        {
             return false;
         }
         let focused_id = self.focused_result().map(|result| result.id);
@@ -285,6 +294,9 @@ impl StartModel {
                     .collect(),
                 StartPage::AllApps => self.all_apps_results(),
             };
+        }
+        if let Some(calculation) = self.calculation.as_ref() {
+            return vec![calculation];
         }
         let mut output: Vec<_> = self.batches.values().flatten().collect();
         output.sort_by(|left, right| {
@@ -366,6 +378,9 @@ impl StartModel {
     }
 
     pub fn toggle_pin(&mut self, item: SearchResult) -> bool {
+        if item.activation.id.0 == COPY_CALCULATION_COMMAND {
+            return false;
+        }
         if let Some(index) = self
             .pinned
             .iter()
@@ -794,7 +809,11 @@ impl StartView {
         });
     }
 
-    fn activate_result(&mut self, result: SearchResult) {
+    fn activate_result(&mut self, result: SearchResult, cx: &mut Context<Self>) {
+        if result.activation.id.0 == COPY_CALCULATION_COMMAND {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(result.title));
+            return;
+        }
         (self.activate)(&result.activation);
         self.model.record_recent(result);
         (self.persist)(&self.model.snapshot());
@@ -950,14 +969,16 @@ impl StartView {
                         "up" | "left" => this.model.move_focus(-1),
                         "enter" => {
                             if let Some(result) = this.model.focused_result() {
-                                this.activate_result(result);
+                                this.activate_result(result, cx);
                                 this.close();
                                 this.flush_window_size(window);
                                 dismiss_for_key(window, cx);
                             }
                         }
                         "p" if event.keystroke.modifiers.control => {
-                            if let Some(result) = this.model.focused_result() {
+                            if let Some(result) = this.model.focused_result()
+                                && result.activation.id.0 != COPY_CALCULATION_COMMAND
+                            {
                                 this.model.toggle_pin(result);
                                 (this.persist)(&this.model.snapshot());
                             }
@@ -1084,7 +1105,7 @@ impl StartView {
                                             style.border_2().border_color(rgb(tokens.focus))
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.activate_result(activate_result.clone());
+                                            this.activate_result(activate_result.clone(), cx);
                                             this.close();
                                             this.flush_window_size(window);
                                             dismiss(window, cx);
@@ -1141,7 +1162,7 @@ impl StartView {
                                             style.border_2().border_color(rgb(tokens.focus))
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.activate_result(activate_result.clone());
+                                            this.activate_result(activate_result.clone(), cx);
                                             this.close();
                                             this.flush_window_size(window);
                                             dismiss(window, cx);
@@ -1264,7 +1285,7 @@ impl StartView {
                                             style.border_2().border_color(rgb(tokens.focus))
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.activate_result(activate_result.clone());
+                                            this.activate_result(activate_result.clone(), cx);
                                             this.close();
                                             this.flush_window_size(window);
                                             dismiss(window, cx);
@@ -1790,6 +1811,29 @@ mod tests {
             results: vec![result("stale", "Network")],
         }));
         assert!(start.results().is_empty());
+    }
+
+    #[test]
+    fn calculations_are_immediate_and_replace_the_previous_search() {
+        let mut start = StartModel::default();
+        start.open();
+        let previous = start.commit_query("network");
+        let now = Instant::now();
+        start.commit_text("= 2 * (3 + 4)", now);
+        assert!(start.take_debounced_query(now + SEARCH_DEBOUNCE).is_none());
+        let calculation = start.focused_result().unwrap();
+        assert_eq!(calculation.title, "14");
+        assert!(!start.toggle_pin(calculation));
+        assert!(!start.accept_batch(SearchBatch {
+            generation: previous.generation,
+            provider: SearchProvider::Settings,
+            state: SearchProviderState::Complete,
+            results: vec![result("network", "Network")],
+        }));
+        assert_eq!(start.results()[0].title, "14");
+        start.commit_text("network", now);
+        assert!(start.results().is_empty());
+        assert!(start.take_debounced_query(now + SEARCH_DEBOUNCE).is_some());
     }
 
     #[test]

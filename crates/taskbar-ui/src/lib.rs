@@ -7,6 +7,7 @@ mod advanced;
 mod auto_hide;
 mod grouping;
 mod interaction;
+mod launcher_calculation;
 mod layout;
 mod notification_area;
 mod notification_overflow;
