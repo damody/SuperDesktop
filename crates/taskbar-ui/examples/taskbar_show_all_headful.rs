@@ -12,11 +12,13 @@ use gpui::{
 };
 use settings_store::{TaskbarAlignment, TaskbarSearchMode};
 use shell_provider_protocol::{
-    IconData, IconKey, NotificationIcon, NotificationSnapshot, RegisteredIcon,
+    IconData, IconKey, InputProfile, InputStatus, NotificationIcon, NotificationSnapshot,
+    RegisteredIcon, StatusAvailability, SystemStatusSnapshot,
 };
 use taskbar_ui::{
     AccessibleTask, CoreStatus, NotificationAreaModel, NotificationOverflowView, ProviderState,
-    StatusRegion, TaskbarCallbacks, TaskbarLayout, TaskbarView, TestClock,
+    StatusRegion, SystemFlyoutKind, SystemFlyoutPresentation, SystemFlyoutTheme, SystemFlyoutView,
+    TaskbarCallbacks, TaskbarLayout, TaskbarView, TestClock,
 };
 
 fn options(width: f32, height: f32, left: f32, top: f32, keyboard_fixture: bool) -> WindowOptions {
@@ -96,6 +98,64 @@ fn registered_icon(id: u32) -> RegisteredIcon {
     }
 }
 
+fn panel_status() -> SystemStatusSnapshot {
+    let profiles = [
+        ("en", "en-US", "Fixture English"),
+        ("zh", "zh-TW", "Fixture Chinese"),
+    ]
+    .into_iter()
+    .map(|(id, language_tag, display_name)| InputProfile {
+        id: id.into(),
+        language_tag: language_tag.into(),
+        display_name: display_name.into(),
+        input_method_name: "Fixture keyboard".into(),
+        kind: Default::default(),
+        language_id: 0,
+        tsf_class_id: None,
+        tsf_profile_id: None,
+        hkl: None,
+    })
+    .collect();
+    SystemStatusSnapshot {
+        host_generation: 1,
+        snapshot_generation: 1,
+        network: StatusAvailability::NotPresent,
+        audio: StatusAvailability::NotPresent,
+        power: StatusAvailability::NotPresent,
+        clock: StatusAvailability::NotPresent,
+        input: StatusAvailability::Available(InputStatus {
+            active_profile_id: "en".into(),
+            profiles,
+        }),
+        overflowed: false,
+    }
+}
+
+fn open_panel(app: &mut App, kind: SystemFlyoutKind, log: Option<PathBuf>) {
+    app.open_window(options(440., 620., 510., 110., true), move |window, cx| {
+        window.set_window_title(&format!("SuperDesktop {kind:?} Panel Fixture"));
+        window.activate_window();
+        cx.new(move |cx| {
+            SystemFlyoutView::new(
+                kind,
+                Some(panel_status()),
+                status(),
+                None,
+                SystemFlyoutPresentation::new(
+                    SystemFlyoutTheme::Light,
+                    Catalog::new(AppLocale::En),
+                ),
+                Rc::new(move |action, _| trace(&log, format_args!("status {action:?}"))),
+                Rc::new(|_, _| Err("fixture has no notification provider".into())),
+                Rc::new(|window, _| window.remove_window()),
+                window,
+                cx,
+            )
+        })
+    })
+    .expect("open system flyout fixture");
+}
+
 fn main() -> ExitCode {
     let mode = std::env::args()
         .skip_while(|argument| argument != "--mode")
@@ -111,6 +171,7 @@ fn main() -> ExitCode {
         .nth(1)
         .map(PathBuf::from);
     let keyboard_fixture = event_log.is_some();
+    let panels_fixture = mode == "panels";
     let terminal = Rc::new(RefCell::new(false));
     let terminal_for_app = Rc::clone(&terminal);
     let platform = match gpui_windows::WindowsPlatform::new(false) {
@@ -182,8 +243,11 @@ fn main() -> ExitCode {
                     }
                 }),
                 system_status: Rc::new(|_, _| {}),
-                system_flyout: Rc::new(move |kind, _| {
-                    trace(&flyout_log, format_args!("flyout {kind:?}"))
+                system_flyout: Rc::new(move |kind, app| {
+                    trace(&flyout_log, format_args!("flyout {kind:?}"));
+                    if panels_fixture {
+                        open_panel(app, kind, flyout_log.clone());
+                    }
                 }),
                 system_context: Rc::new(|_, _, _| {}),
                 rendered: Rc::new(|| {}),

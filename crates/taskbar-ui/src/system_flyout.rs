@@ -193,6 +193,7 @@ impl SystemFlyoutView {
         status: StatusRegion,
         notifications: Option<NotificationSnapshot>,
     ) -> bool {
+        let previous_volume = self.volume();
         let provider_volume = match &status.core.volume {
             crate::ProviderState::Available(value) => Some(*value),
             _ => None,
@@ -213,7 +214,7 @@ impl SystemFlyoutView {
         self.snapshot = snapshot;
         self.status = status;
         self.notifications = notifications;
-        changed
+        changed || previous_volume != self.volume()
     }
 
     fn apply_notification_action(
@@ -230,10 +231,6 @@ impl SystemFlyoutView {
         }
         cx.notify();
     }
-}
-
-fn activates_button(key: &str) -> bool {
-    matches!(key, "enter" | "space")
 }
 
 fn wifi_row_action(network: &WifiNetwork) -> Option<SystemStatusAction> {
@@ -523,7 +520,6 @@ impl Render for SystemFlyoutView {
         let presentation = self.presentation;
         let tokens = SystemFlyoutChromeTokens::new(presentation.theme);
         let volume = self.volume();
-        let root_volume = volume;
         let calendar = calendar_month(&self.status.date);
         let (network_name, network_detail, network_available) =
             network_summary(snapshot.as_ref(), presentation);
@@ -548,7 +544,7 @@ impl Render for SystemFlyoutView {
                 }
                 SystemFlyoutKind::Calendar => presentation.catalog.t("desktop-calendar"),
             })
-            .tab_index(0)
+            .tab_group()
             .track_focus(&self.focus)
             .size_full()
             .p_4()
@@ -563,24 +559,30 @@ impl Render for SystemFlyoutView {
             .gap_2()
             .on_key_down(
                 cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" {
-                        dismiss(window, cx);
-                        cx.stop_propagation();
-                    } else if kind == SystemFlyoutKind::Volume
-                        && let Some((current, _)) = root_volume
-                    {
-                        let value = match event.keystroke.key.as_str() {
-                            "left" | "down" => Some(current.saturating_sub(5)),
-                            "right" | "up" => Some(current.saturating_add(5).min(100)),
-                            "home" => Some(0),
-                            "end" => Some(100),
-                            _ => None,
-                        };
-                        if let Some(value) = value {
-                            this.set_volume(value, cx);
-                            cx.stop_propagation();
+                    let modifiers = event.keystroke.modifiers;
+                    match event.keystroke.key.as_str() {
+                        "escape" => dismiss(window, cx),
+                        "tab" if !(modifiers.alt || modifiers.control || modifiers.platform) => {
+                            if modifiers.shift {
+                                window.focus_prev(cx);
+                            } else {
+                                window.focus_next(cx);
+                            }
                         }
+                        key if kind == SystemFlyoutKind::Volume && !modifiers.modified() => {
+                            let Some((current, _)) = this.volume() else { return };
+                            let value = match key {
+                                "left" | "down" => current.saturating_sub(5),
+                                "right" | "up" => current.saturating_add(5).min(100),
+                                "home" => 0,
+                                "end" => 100,
+                                _ => return,
+                            };
+                            this.set_volume(value, cx);
+                        }
+                        _ => return,
                     }
+                    cx.stop_propagation();
                 }),
             )
             .when(kind == SystemFlyoutKind::Input, |root| {
@@ -659,9 +661,7 @@ impl Render for SystemFlyoutView {
                                 .children(input.profiles.into_iter().enumerate().map(
                                     |(index, profile)| {
                                         let click_action = action.clone();
-                                        let key_action = action.clone();
                                         let click_id = profile.id.clone();
-                                        let key_id = profile.id.clone();
                                         let active = profile.id == input.active_profile_id;
                                         let primary = input_profile_primary(
                                             &profile,
@@ -731,16 +731,6 @@ impl Render for SystemFlyoutView {
                                                     cx,
                                                 );
                                             })
-                                            .on_key_down(move |event, _, cx| {
-                                                if activates_button(&event.keystroke.key) {
-                                                    key_action(
-                                                        SystemStatusAction::ActivateInputProfile(
-                                                            key_id.clone(),
-                                                        ),
-                                                        cx,
-                                                    );
-                                                }
-                                            })
                                             .child(
                                                 div()
                                                     .w(px(48.))
@@ -800,14 +790,6 @@ impl Render for SystemFlyoutView {
                                         action(SystemStatusAction::OpenLanguagePreferences, cx);
                                     }
                                 })
-                                .on_key_down({
-                                    let action = action.clone();
-                                    move |event, _, cx| {
-                                        if activates_button(&event.keystroke.key) {
-                                            action(SystemStatusAction::OpenLanguagePreferences, cx);
-                                        }
-                                    }
-                                })
                                 .child(div().w(px(48.)).text_size(px(20.)).child("A字"))
                                 .child(presentation.catalog.t("desktop-language-preferences")),
                         ),
@@ -822,12 +804,7 @@ impl Render for SystemFlyoutView {
             })
             .when(kind == SystemFlyoutKind::Volume, |root| match volume {
                 Some((current, muted)) => {
-                    let lower = action.clone();
-                    let lower_key = action.clone();
                     let mute = action.clone();
-                    let mute_key = action.clone();
-                    let higher = action.clone();
-                    let higher_key = action.clone();
                     root.child(
                         div()
                             .id("owned-volume-heading")
@@ -864,20 +841,7 @@ impl Render for SystemFlyoutView {
                             .h(px(34.))
                             .mt_2()
                             .mb_2()
-                            .on_key_down(cx.listener(
-                                move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                let value = match event.keystroke.key.as_str() {
-                                    "left" | "down" => Some(current.saturating_sub(5)),
-                                    "right" | "up" => Some(current.saturating_add(5).min(100)),
-                                    "home" => Some(0),
-                                    "end" => Some(100),
-                                    _ => None,
-                                };
-                                if let Some(value) = value {
-                                    this.set_volume(value, cx);
-                                }
-                                },
-                            ))
+                            .focus_visible(move |style| style.rounded(px(6.)).border_2().border_color(rgb(tokens.focus)))
                             .child(
                                 div()
                                     .absolute()
@@ -966,24 +930,11 @@ impl Render for SystemFlyoutView {
                                     .focus_visible(move |style| {
                                         style.border_2().border_color(rgb(tokens.focus))
                                     })
-                                    .on_click(move |_, _, cx| {
-                                        lower(
-                                            SystemStatusAction::SetVolume(
-                                                current.saturating_sub(10),
-                                            ),
-                                            cx,
-                                        );
-                                    })
-                                    .on_key_down(move |event, _, cx| {
-                                        if activates_button(&event.keystroke.key) {
-                                            lower_key(
-                                                SystemStatusAction::SetVolume(
-                                                    current.saturating_sub(10),
-                                                ),
-                                                cx,
-                                            );
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some((volume, _)) = this.volume() {
+                                            this.set_volume(volume.saturating_sub(10), cx);
                                         }
-                                    })
+                                    }))
                                     .child("-"),
                             )
                             .child(
@@ -1014,11 +965,6 @@ impl Render for SystemFlyoutView {
                                     .on_click(move |_, _, cx| {
                                         mute(SystemStatusAction::SetMute(!muted), cx);
                                     })
-                                    .on_key_down(move |event, _, cx| {
-                                        if activates_button(&event.keystroke.key) {
-                                            mute_key(SystemStatusAction::SetMute(!muted), cx);
-                                        }
-                                    })
                                     .child(if muted {
                                         presentation.catalog.t("desktop-unmute")
                                     } else {
@@ -1046,24 +992,11 @@ impl Render for SystemFlyoutView {
                                     .focus_visible(move |style| {
                                         style.border_2().border_color(rgb(tokens.focus))
                                     })
-                                    .on_click(move |_, _, cx| {
-                                        higher(
-                                            SystemStatusAction::SetVolume(
-                                                current.saturating_add(10).min(100),
-                                            ),
-                                            cx,
-                                        );
-                                    })
-                                    .on_key_down(move |event, _, cx| {
-                                        if activates_button(&event.keystroke.key) {
-                                            higher_key(
-                                                SystemStatusAction::SetVolume(
-                                                    current.saturating_add(10).min(100),
-                                                ),
-                                                cx,
-                                            );
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some((volume, _)) = this.volume() {
+                                            this.set_volume(volume.saturating_add(10), cx);
                                         }
-                                    })
+                                    }))
                                     .child("+"),
                             ),
                     )
@@ -1078,7 +1011,6 @@ impl Render for SystemFlyoutView {
             })
             .when(kind == SystemFlyoutKind::NetworkPower, |root| {
                 let refresh = action.clone();
-                let refresh_key = action.clone();
                 root.child(
                     div()
                         .flex()
@@ -1114,11 +1046,6 @@ impl Render for SystemFlyoutView {
                                 })
                                 .on_click(move |_, _, cx| {
                                     refresh(SystemStatusAction::RefreshWifi, cx)
-                                })
-                                .on_key_down(move |event, _, cx| {
-                                    if activates_button(&event.keystroke.key) {
-                                        refresh_key(SystemStatusAction::RefreshWifi, cx);
-                                    }
                                 })
                                 .child(presentation.catalog.t("desktop-refresh")),
                         ),
@@ -1214,7 +1141,6 @@ impl Render for SystemFlyoutView {
                             .children(wifi.networks.into_iter().enumerate().map(
                                 |(index, network)| {
                                     let row_action = action.clone();
-                                    let row_action_key = action.clone();
                                     let detail = if network.connected {
                                         presentation.catalog.t("desktop-connected").to_owned()
                                     } else if network.profile_name.is_some() {
@@ -1229,7 +1155,6 @@ impl Render for SystemFlyoutView {
                                     let detail = format!("{detail} · {}%", network.signal_quality);
                                     let command = wifi_row_action(&network);
                                     let button_command = command.clone();
-                                    let key_command = command.clone();
                                     div()
                                         .id(("owned-wifi-network", index))
                                         .role(gpui::Role::Group)
@@ -1307,13 +1232,6 @@ impl Render for SystemFlyoutView {
                                                     })
                                                     .on_click(move |_, _, cx| {
                                                         row_action(command.clone(), cx)
-                                                    })
-                                                    .on_key_down(move |event, _, cx| {
-                                                        if activates_button(&event.keystroke.key)
-                                                            && let Some(command) = &key_command
-                                                        {
-                                                            row_action_key(command.clone(), cx);
-                                                        }
                                                     })
                                                     .child(label),
                                             )
@@ -1466,19 +1384,6 @@ impl Render for SystemFlyoutView {
                                             cx,
                                         );
                                     }))
-                                    .on_key_down(cx.listener(
-                                        move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                            if activates_button(&event.keystroke.key) {
-                                                this.apply_notification_action(
-                                                    NotificationCenterAction::ClearAll {
-                                                        expected_generation:
-                                                            notification_generation,
-                                                    },
-                                                    cx,
-                                                );
-                                            }
-                                        },
-                                    ))
                                     .child(presentation.catalog.t("desktop-clear-all")),
                             )
                         }),
@@ -1974,10 +1879,10 @@ mod tests {
     #[test]
     fn owned_flyout_contract_is_keyboard_accessible_and_has_no_fake_unavailable_action() {
         let source = include_str!("system_flyout.rs");
-        let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let production = source.rsplit_once("#[cfg(test)]").unwrap().0;
         for required in [
             "owned-system-flyout",
-            "event.keystroke.key == \"escape\"",
+            "\"escape\" => dismiss(window, cx)",
             "owned-input-profile-list",
             "owned-input-profile",
             "owned-input-empty",
@@ -1996,8 +1901,10 @@ mod tests {
             "(0u8..=100).map(|value|",
             "event.dragging()",
             "optimistic_volume_deadline",
-            "\"home\" => Some(0)",
-            "\"end\" => Some(100)",
+            "\"home\" => 0",
+            "\"end\" => 100",
+            "window.focus_next(cx)",
+            "window.focus_prev(cx)",
             "observe_window_activation",
             "owned-input-unavailable",
             "owned-volume-unavailable",
@@ -2044,6 +1951,7 @@ mod tests {
         }
         assert_eq!(production.matches("window.focus(&focus, cx)").count(), 1);
         assert_eq!(production.matches("window.focus(").count(), 1);
+        assert_eq!(production.matches("\"right\" | \"up\" =>").count(), 1);
         assert!(!production.contains("keyboard_settings_open"));
         for forbidden in [
             "explorer.exe",
