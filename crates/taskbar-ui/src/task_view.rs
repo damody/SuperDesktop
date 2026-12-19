@@ -8,8 +8,11 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 
+use explorer_i18n::{Catalog, FluentArgs};
 use platform_win::common::virtual_desktop::VirtualDesktopCapabilities;
 use shell_core::WindowId;
+
+use crate::taskbar_settings::CommandSurfaceTokens;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DesktopCard {
@@ -57,6 +60,7 @@ pub struct TaskViewModel {
     pub focused: Option<usize>,
     pub capabilities: VirtualDesktopCapabilities,
     pub unavailable_reason: Option<String>,
+    window_titles: BTreeMap<WindowId, String>,
 }
 
 pub type TaskViewDismissAction = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
@@ -68,6 +72,7 @@ pub struct TaskViewSurface {
     action: TaskViewAction,
     focus: FocusHandle,
     selected_window: Option<WindowId>,
+    catalog: Catalog,
 }
 
 impl TaskViewSurface {
@@ -75,6 +80,7 @@ impl TaskViewSurface {
         mut model: TaskViewModel,
         action: TaskViewAction,
         dismiss: TaskViewDismissAction,
+        catalog: Catalog,
         cx: &mut Context<Self>,
     ) -> Self {
         model.open();
@@ -84,6 +90,7 @@ impl TaskViewSurface {
             action,
             focus: cx.focus_handle(),
             selected_window: None,
+            catalog,
         }
     }
 
@@ -104,7 +111,7 @@ impl TaskViewSurface {
             .selected_window
             .as_ref()
             .and_then(|window| desktop.windows.iter().position(|item| item == window))
-            .unwrap_or(0) as i32;
+            .map_or(if delta < 0 { 0 } else { -1 }, |index| index as i32);
         self.selected_window = Some(
             desktop.windows[(current + delta).rem_euclid(desktop.windows.len() as i32) as usize]
                 .clone(),
@@ -136,14 +143,21 @@ impl Render for TaskViewSurface {
         let dismiss = self.dismiss.clone();
         let action_for_key = self.action.clone();
         let selected_window = self.selected_window.clone();
-        let switch_available = self.model.capabilities.switch;
-        let unavailable = (!switch_available).then_some(
-            "Desktop switching is unavailable through the documented Windows API; window membership remains observable.",
-        );
+        let catalog = self.catalog;
+        let colors = CommandSurfaceTokens::current(window);
+        let unavailable = if !self.model.capabilities.query_window {
+            Some(catalog.t("desktop-task-view-provider-unavailable"))
+        } else if self.model.unavailable_reason.as_deref() == Some("virtual-desktop-move-failed") {
+            Some(catalog.t("desktop-task-view-move-failed"))
+        } else if !self.model.capabilities.switch {
+            Some(catalog.t("desktop-task-view-observed-only"))
+        } else {
+            None
+        };
         div()
             .id("task-view-surface")
             .role(gpui::Role::Dialog)
-            .aria_label("Task View")
+            .aria_label(catalog.t("desktop-setting-task-view"))
             .tab_index(0)
             .track_focus(&self.focus)
             .size_full()
@@ -151,8 +165,8 @@ impl Render for TaskViewSurface {
             .flex()
             .flex_col()
             .gap_3()
-            .bg(rgb(0x182028))
-            .text_color(rgb(0xf4f7fa))
+            .bg(rgb(colors.background))
+            .text_color(rgb(colors.foreground))
             .on_key_down(
                 cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
                     match event.keystroke.key.as_str() {
@@ -200,47 +214,69 @@ impl Render for TaskViewSurface {
                     cx.notify();
                 }),
             )
-            .child(div().text_size(px(24.)).child("Task View"))
+            .child(
+                div()
+                    .text_size(px(24.))
+                    .child(catalog.t("desktop-setting-task-view")),
+            )
             .when_some(unavailable, |root, message| {
-                root.child(div().text_color(rgb(0xffcc66)).child(message))
+                root.child(div().child(message))
             })
             .child(
                 div()
                     .id("virtual-desktop-list")
                     .role(gpui::Role::TabList)
-                    .aria_label("Virtual desktops")
+                    .aria_label(catalog.t("desktop-task-view-desktops"))
                     .flex_1()
+                    .min_h_0()
                     .flex()
                     .gap_3()
+                    .overflow_x_scroll()
                     .children(nodes.into_iter().zip(cards).enumerate().map(
                         |(index, (node, card))| {
                             let switch_action = self.action.clone();
                             let move_available = self.model.capabilities.move_window;
                             let selected_for_card = selected_window.clone();
                             let selected_for_windows = selected_for_card.clone();
-                            let has_selected = selected_for_card.is_some();
+                            let can_move_here = selected_for_card
+                                .as_ref()
+                                .is_some_and(|id| !card.windows.contains(id));
                             let destination_id = card.id;
                             let desktop_name = card.name.clone();
+                            let mut args = FluentArgs::new();
+                            args.set("count", card.windows.len() as i64);
+                            let window_count =
+                                catalog.t_args("desktop-task-view-window-count", &args);
+                            let current =
+                                card.active.then(|| catalog.t("desktop-task-view-current"));
+                            let accessible_name = format!(
+                                "{}, {}{}",
+                                node.name,
+                                window_count,
+                                current
+                                    .as_ref()
+                                    .map_or(String::new(), |label| format!(", {label}"))
+                            );
+                            let mut move_args = FluentArgs::new();
+                            move_args.set("desktop", desktop_name);
+                            let move_label =
+                                catalog.t_args("desktop-task-view-move-here", &move_args);
                             div()
                                 .id(node.stable_id)
                                 .role(gpui::Role::Tab)
-                                .aria_label(format!(
-                                    "{}; {} windows{}",
-                                    node.name,
-                                    card.windows.len(),
-                                    if node.available {
-                                        ""
-                                    } else {
-                                        "; switching unavailable"
-                                    }
-                                ))
+                                .aria_label(accessible_name)
                                 .tab_index(0)
                                 .w(px(280.))
+                                .flex_none()
+                                .overflow_y_scroll()
                                 .p_3()
                                 .rounded_md()
-                                .bg(rgb(0x2a343e))
+                                .border_1()
+                                .border_color(rgb(colors.border))
                                 .when(node.focused, |element| {
-                                    element.border_2().border_color(rgb(0x4aa3ff))
+                                    element
+                                        .border_2()
+                                        .border_color(rgb(colors.selected_foreground))
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.model.focused = Some(index);
@@ -252,47 +288,56 @@ impl Render for TaskViewSurface {
                                     cx.notify();
                                 }))
                                 .child(node.name)
-                                .child(format!("{} windows", card.windows.len()))
+                                .child(window_count)
+                                .when_some(current, |element, label| element.child(label))
                                 .children(card.windows.into_iter().map(|window_id| {
                                     let selected =
                                         selected_for_windows.as_ref() == Some(&window_id);
-                                    let display_id = window_id.to_string();
+                                    let title = self
+                                        .model
+                                        .window_titles
+                                        .get(&window_id)
+                                        .cloned()
+                                        .unwrap_or_else(|| catalog.t("desktop-untitled"));
                                     div()
                                         .id(format!("task-view-window-{window_id}"))
                                         .role(gpui::Role::Button)
-                                        .aria_label(format!("Select window {window_id}"))
+                                        .aria_label(title.clone())
                                         .tab_index(0)
                                         .px_2()
                                         .py_1()
                                         .rounded_md()
-                                        .when(selected, |element| element.bg(rgb(0x285b8f)))
+                                        .when(selected, |element| {
+                                            element
+                                                .bg(rgb(colors.selected))
+                                                .text_color(rgb(colors.selected_foreground))
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.selected_window = Some(window_id.clone());
                                             cx.stop_propagation();
                                             cx.notify();
                                         }))
-                                        .child(display_id)
+                                        .child(title)
                                 }))
-                                .when(move_available && has_selected, |element| {
+                                .when(move_available && can_move_here, |element| {
                                     element.child(
                                         div()
                                             .id(format!("task-view-move-to-{destination_id:032x}"))
                                             .role(gpui::Role::Button)
-                                            .aria_label(format!(
-                                                "Move selected window to {desktop_name}"
-                                            ))
+                                            .aria_label(move_label.clone())
                                             .tab_index(0)
                                             .mt_2()
                                             .px_2()
                                             .py_1()
                                             .rounded_md()
-                                            .bg(rgb(0x285b8f))
+                                            .bg(rgb(colors.selected))
+                                            .text_color(rgb(colors.selected_foreground))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.move_selected_to(destination_id);
                                                 cx.stop_propagation();
                                                 cx.notify();
                                             }))
-                                            .child("Move selected here"),
+                                            .child(move_label),
                                     )
                                 })
                         },
@@ -310,12 +355,17 @@ impl TaskViewModel {
             focused: None,
             capabilities,
             unavailable_reason: None,
+            window_titles: BTreeMap::new(),
         }
     }
 
     pub fn open(&mut self) {
         self.visible = true;
-        self.focused = (!self.desktops.is_empty()).then_some(0)
+        self.focused = self
+            .desktops
+            .iter()
+            .position(|desktop| desktop.active)
+            .or_else(|| (!self.desktops.is_empty()).then_some(0));
     }
     pub fn dismiss(&mut self) {
         self.visible = false;
@@ -347,6 +397,8 @@ impl TaskViewModel {
         for desktop in &mut self.desktops {
             desktop.windows.retain(|window| available.contains(window));
         }
+        self.window_titles
+            .retain(|window_id, _| available.contains(window_id));
     }
 
     pub fn reconcile_successful_move(&mut self, window_id: &WindowId, desktop_id: u128) {
@@ -360,26 +412,34 @@ impl TaskViewModel {
         self.unavailable_reason = None;
     }
 
-    pub fn observed_membership(&mut self, membership: BTreeMap<u128, Vec<WindowId>>) {
+    pub fn observed_membership(
+        &mut self,
+        membership: BTreeMap<u128, Vec<WindowId>>,
+        titles: BTreeMap<WindowId, String>,
+        current_desktop: Option<u128>,
+        catalog: Catalog,
+    ) {
         if self.capabilities.enumerate {
             return;
         }
-        let mut desktops: Vec<_> = membership
+        let desktops = membership
             .into_iter()
-            .map(|(id, mut windows)| {
+            .enumerate()
+            .map(|(index, (id, mut windows))| {
                 windows.sort();
                 windows.dedup();
+                let mut args = FluentArgs::new();
+                args.set("index", index as i64 + 1);
                 DesktopCard {
                     id,
-                    name: format!("Desktop {id:032x}"),
-                    active: false,
+                    name: catalog.t_args("desktop-task-view-observed-desktop", &args),
+                    active: current_desktop == Some(id),
                     windows,
                 }
             })
             .collect();
-        desktops.sort_by_key(|desktop| desktop.id);
         self.desktops = desktops;
-        self.focused = (!self.desktops.is_empty()).then_some(0);
+        self.window_titles = titles;
     }
 
     pub fn switch(&mut self, desktop_id: u128) -> Option<TaskViewEffect> {
@@ -411,6 +471,15 @@ impl TaskViewModel {
         )
     }
     pub fn move_window(&mut self, window_id: WindowId, desktop_id: u128) -> Option<TaskViewEffect> {
+        let observed_source = self
+            .desktops
+            .iter()
+            .find(|desktop| desktop.windows.contains(&window_id))?;
+        if observed_source.id == desktop_id
+            || !self.desktops.iter().any(|desktop| desktop.id == desktop_id)
+        {
+            return None;
+        }
         capability_effect(
             self.capabilities.move_window,
             &mut self.unavailable_reason,
@@ -465,12 +534,27 @@ mod tests {
     #[test]
     fn partial_capability_is_truthful_and_window_move_remains_available() {
         let mut model = TaskViewModel::new(partial());
+        let window = WindowId::new("window").unwrap();
+        let catalog = Catalog::new(explorer_i18n::AppLocale::En);
         model.observed_membership(
-            [(1, vec![WindowId::new("window").unwrap()]), (2, Vec::new())]
+            [(1, vec![window.clone()]), (2, Vec::new())]
                 .into_iter()
                 .collect(),
+            [(window.clone(), "Example window".into())]
+                .into_iter()
+                .collect(),
+            Some(2),
+            catalog,
         );
         model.open();
+        assert_eq!(model.focused, Some(1));
+        assert_eq!(
+            model.window_titles.get(&window).map(String::as_str),
+            Some("Example window")
+        );
+        assert!(model.desktops[1].active);
+        assert!(model.move_window(window.clone(), 1).is_none());
+        assert!(model.move_window(window.clone(), 3).is_none());
         assert!(model.switch(1).is_none());
         assert!(model.unavailable_reason.is_some());
         assert!(matches!(

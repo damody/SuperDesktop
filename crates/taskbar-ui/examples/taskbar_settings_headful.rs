@@ -2,19 +2,21 @@
 
 use std::{cell::RefCell, path::PathBuf, process::ExitCode, rc::Rc, time::Duration};
 
+use explorer_i18n::{AppLocale, Catalog};
 use gpui::{
     App, AppContext, Bounds, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
     point, px, size,
 };
 use platform_win::common::{
     appearance::set_desktop_appearance_preferences, settings_file::NativeSettingsFileSystem,
-    taskbar::promote_owned_popup_topmost,
+    taskbar::promote_owned_popup_topmost, virtual_desktop::VirtualDesktopCapabilities,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use settings_store::{FixtureRootGuard, SettingsStore, SettingsV1};
 use shell_core::WindowId;
 use taskbar_ui::{
-    PreviewCard, TaskFlyoutView, TaskbarContextView, TaskbarSettingsEffect, TaskbarSettingsView,
+    PreviewCard, TaskFlyoutView, TaskViewEffect, TaskViewModel, TaskViewSurface,
+    TaskbarContextView, TaskbarSettingsEffect, TaskbarSettingsView,
 };
 
 fn options(surface: &str, _cx: &App) -> WindowOptions {
@@ -36,7 +38,7 @@ fn options(surface: &str, _cx: &App) -> WindowOptions {
         titlebar: None,
         focus: surface != "preview",
         show: true,
-        kind: if surface == "settings-keyboard" {
+        kind: if matches!(surface, "settings-keyboard" | "task-view") {
             WindowKind::Normal
         } else {
             WindowKind::PopUp
@@ -140,6 +142,56 @@ fn main() -> ExitCode {
                             Rc::new(|_, _| {}),
                             Rc::new(|window, _| window.remove_window()),
                             window,
+                            cx,
+                        )
+                    })
+                }) else {
+                    cx.quit();
+                    return;
+                };
+                foreground
+                    .spawn(async move {
+                        background.timer(Duration::from_millis(hold_ms)).await;
+                        app.update(|app| {
+                            let _ = handle.update(app, |_, window, _| window.remove_window());
+                            *terminal_for_app.borrow_mut() = true;
+                            app.quit();
+                        });
+                    })
+                    .detach();
+            } else if surface == "task-view" {
+                let catalog = Catalog::new(AppLocale::ZhTw);
+                let editor = WindowId::new("fixture-editor").unwrap();
+                let browser = WindowId::new("fixture-browser").unwrap();
+                let mut model = TaskViewModel::new(VirtualDesktopCapabilities {
+                    query_window: true,
+                    move_window: true,
+                    ..VirtualDesktopCapabilities::UNAVAILABLE
+                });
+                model.observed_membership(
+                    [(1, vec![editor.clone()]), (2, vec![browser.clone()])]
+                        .into_iter()
+                        .collect(),
+                    [
+                        (editor, "Fixture Editor".into()),
+                        (browser, "Fixture Browser".into()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    Some(1),
+                    catalog,
+                );
+                let Ok(handle) = cx.open_window(options(&surface, cx), move |window, cx| {
+                    window.set_window_title("SuperDesktop Task View Fixture");
+                    window.activate_window();
+                    cx.new(move |cx| {
+                        TaskViewSurface::new(
+                            model,
+                            Rc::new(|effect| {
+                                matches!(effect, TaskViewEffect::MoveWindow { desktop_id: 2, .. })
+                            }),
+                            Rc::new(|window, _| window.remove_window()),
+                            catalog,
                             cx,
                         )
                     })

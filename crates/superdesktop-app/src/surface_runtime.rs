@@ -35,6 +35,7 @@ use platform_win::common::{
         set_owned_taskbar_auto_hide_clip,
         snapshot_task_windows, take_owned_taskbar_display_events,
     },
+    virtual_desktop::VirtualDesktopMembership,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use settings_store::{
@@ -1721,12 +1722,22 @@ fn apply_task_view_effect(effect: TaskViewEffect) -> bool {
         trace_action("task-view:unsupported-effect-rejected");
         return false;
     };
-    let completed = task_hwnd(window_id.as_str()).is_some_and(|hwnd| {
-        platform_win::common::virtual_desktop::move_window_to_desktop(hwnd, false, desktop_id)
-            .is_ok()
-            && platform_win::common::virtual_desktop::window_desktop_id(hwnd, false)
-                .is_ok_and(|observed| observed == desktop_id)
-    });
+    let completed = snapshot_task_windows()
+        .ok()
+        .and_then(|windows| {
+            windows.into_iter().find(|window| {
+                window.window_identity == window_id.as_str()
+                    && !window.tool_window
+                    && !window.owned_transient
+            })
+        })
+        .is_some_and(|window| {
+            let hwnd = window.hwnd_identity;
+            platform_win::common::virtual_desktop::move_window_to_desktop(hwnd, false, desktop_id)
+                .is_ok()
+                && platform_win::common::virtual_desktop::window_desktop_id(hwnd, false)
+                    .is_ok_and(|observed| observed == desktop_id)
+        });
     trace_action(if completed {
         "task-view:move-succeeded"
     } else {
@@ -3338,32 +3349,56 @@ fn task_view_options(monitor: &MonitorRecord) -> WindowOptions {
     }
 }
 
-fn observed_task_view_model() -> TaskViewModel {
-    let capabilities = platform_win::common::virtual_desktop::probe_capabilities();
-    let mut model = TaskViewModel::new(capabilities);
+fn task_view_observes_membership(window: &OwnedTaskWindow, observed: VirtualDesktopMembership) -> bool {
+    // A shell-cloaked window can identify another desktop. A hidden app on the
+    // current desktop does not belong in the window list.
+    observed.desktop_id != 0
+        && (!observed.on_current_desktop || (window.visible && !window.cloaked))
+}
+
+fn observed_task_view_model(catalog: Catalog) -> TaskViewModel {
+    use platform_win::common::virtual_desktop::{VirtualDesktopCapabilities, VirtualDesktopObserver};
+    let Ok(observer) = VirtualDesktopObserver::connect() else {
+        return TaskViewModel::new(VirtualDesktopCapabilities::UNAVAILABLE);
+    };
+    let Ok(windows) = snapshot_task_windows() else {
+        return TaskViewModel::new(VirtualDesktopCapabilities::UNAVAILABLE);
+    };
+    let mut model = TaskViewModel::new(observer.capabilities());
     let mut membership = BTreeMap::new();
-    if capabilities.query_window
-        && let Ok(windows) = snapshot_task_windows()
-    {
-        for window in windows.into_iter().filter(|window| {
-            window.visible && !window.tool_window && !window.cloaked && !window.owned_transient
-        }) {
-            let Ok(desktop_id) = platform_win::common::virtual_desktop::window_desktop_id(
-                window.hwnd_identity,
-                false,
-            ) else {
-                continue;
-            };
-            let Ok(window_id) = shell_core::WindowId::new(window.window_identity) else {
-                continue;
-            };
-            membership
-                .entry(desktop_id)
-                .or_insert_with(Vec::new)
-                .push(window_id);
+    let mut titles = BTreeMap::new();
+    let mut current_candidates = BTreeSet::new();
+    for window in windows.into_iter().filter(|window| {
+        (window.visible || window.cloaked)
+            && !window.tool_window
+            && !window.owned_transient
+            && !window.title.trim().is_empty()
+    }) {
+        let Ok(observed) = observer.membership(window.hwnd_identity) else {
+            continue;
+        };
+        if !task_view_observes_membership(&window, observed) {
+            continue;
         }
+        let Ok(window_id) = shell_core::WindowId::new(window.window_identity) else {
+            continue;
+        };
+        if observed.on_current_desktop {
+            current_candidates.insert(observed.desktop_id);
+        }
+        titles.insert(window_id.clone(), window.title);
+        membership
+            .entry(observed.desktop_id)
+            .or_insert_with(Vec::new)
+            .push(window_id);
     }
-    model.observed_membership(membership);
+    // Pinned windows may report current membership while their home desktop is different.
+    let current = if current_candidates.len() == 1 {
+        current_candidates.first().copied()
+    } else {
+        None
+    };
+    model.observed_membership(membership, titles, current, catalog);
     model
 }
 
@@ -4793,7 +4828,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     }
                                     *task_view_window_for_taskbar.borrow_mut() = None;
                                 }
-                                let model = observed_task_view_model();
+                                let model = observed_task_view_model(active_catalog);
                                 let dismiss_slot = Rc::clone(&task_view_window_for_taskbar);
                                 let opened = app.open_window(
                                     task_view_options(&task_view_monitor),
@@ -4809,6 +4844,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                     *dismiss_slot.borrow_mut() = None;
                                                     trace_action("task-view:closed");
                                                 }),
+                                                active_catalog,
                                                 cx,
                                             )
                                         })
@@ -6819,6 +6855,33 @@ mod live_parity_tests {
     };
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::path::Path;
+
+    #[test]
+    fn task_view_discovers_other_desktops_from_cloaked_windows() {
+        use super::{OwnedTaskWindow, VirtualDesktopMembership, task_view_observes_membership};
+
+        let mut window = OwnedTaskWindow {
+            hwnd_identity: 1,
+            process_id: 2,
+            window_identity: "win:2:1".into(),
+            application_identity: "fixture.exe".into(),
+            title: "Fixture window".into(),
+            visible: true,
+            tool_window: false,
+            cloaked: true,
+            owned_transient: false,
+            minimized: false,
+            foreground: false,
+        };
+        let mut observed = VirtualDesktopMembership { desktop_id: 7, on_current_desktop: false };
+        assert!(task_view_observes_membership(&window, observed));
+        observed.on_current_desktop = true;
+        assert!(!task_view_observes_membership(&window, observed));
+        window.cloaked = false;
+        assert!(task_view_observes_membership(&window, observed));
+        observed.desktop_id = 0;
+        assert!(!task_view_observes_membership(&window, observed));
+    }
     use std::time::Instant;
     use taskbar_ui::TaskbarContextCommand;
     use taskbar_ui::WindowsGuiMetrics;
