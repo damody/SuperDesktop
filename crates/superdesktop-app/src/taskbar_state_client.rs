@@ -261,4 +261,52 @@ mod tests {
             Some(Err("taskbar-state-executable-missing"))
         );
     }
+
+    #[test]
+    #[ignore = "requires SUPERDESKTOP_TEST_TASKBAR_HOST pointing to the built Windows taskbar-state host"]
+    fn real_host_resubscribes_after_disconnect() {
+        fn wait_for_update(
+            client: &mut TaskbarStateClient,
+        ) -> Result<TaskbarStateSnapshot, &'static str> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(update) = client.take_update() {
+                    return update;
+                }
+                assert!(Instant::now() < deadline, "taskbar host update timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let mut client = TaskbarStateClient::adjacent().unwrap();
+        client.executable = std::fs::canonicalize(
+            std::env::var_os("SUPERDESKTOP_TEST_TASKBAR_HOST").expect("matching real host path"),
+        )
+        .expect("resolve real taskbar host");
+        let initial = wait_for_update(&mut client).expect("initial subscribed snapshot");
+        let initial_pid = client.child.as_ref().unwrap().id();
+        let input = client.input.as_mut().unwrap();
+        serde_json::to_writer(&mut *input, &TaskbarStateHostRequest::Shutdown).unwrap();
+        input.write_all(b"\n").unwrap();
+        input.flush().unwrap();
+        assert_eq!(
+            wait_for_update(&mut client),
+            Err("taskbar-state-stream-unavailable")
+        );
+
+        let mut reconciler = TaskbarStateReconciler::default();
+        let initial_generation = initial.host_generation;
+        assert!(reconciler.apply(initial));
+        reconciler.provider_unavailable();
+        let disconnected = Instant::now();
+        assert_eq!(client.take_update(), None);
+        let next = wait_for_update(&mut client).expect("snapshot from replacement host");
+        assert_ne!(client.child.as_ref().unwrap().id(), initial_pid);
+        assert!(next.host_generation > initial_generation);
+        assert!(reconciler.apply(next));
+        println!(
+            "Replacement subscription delivered in {} ms after disconnect",
+            disconnected.elapsed().as_millis()
+        );
+    }
 }

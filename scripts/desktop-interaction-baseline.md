@@ -24,6 +24,13 @@ with `--subscribed-taskbar` to check initial delivery, idle traffic and clean
 shutdown. A separate Windows test creates, renames and destroys a private hidden
 window while checking that the inventory changes between full reconciliations.
 
+The host reconnect check runs the Windows provider as a private child, requests
+its shutdown, then waits for the production client to resubscribe. One run
+received a newer full snapshot 1,027 ms after disconnect, including the
+one-second restart delay. Set `SUPERDESKTOP_TEST_TASKBAR_HOST` to the absolute
+path to the built `taskbar-state-host.exe` and run
+`cargo test -p superdesktop-app --lib real_host_resubscribes_after_disconnect -- --ignored --nocapture`.
+
 The Start search worker test holds the file provider busy for its entire
 two-second deadline. The settings batch was available after 1.77 ms on one
 Windows run and remained usable after the file provider timed out. That timing
