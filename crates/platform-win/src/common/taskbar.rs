@@ -4,13 +4,22 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
+    marker::PhantomData,
     mem::size_of,
     os::windows::fs::MetadataExt,
     panic::{AssertUnwindSafe, catch_unwind},
     process::{Command, Stdio},
+    rc::Rc,
     sync::OnceLock,
+    time::{Duration, Instant},
 };
 
+use windows::Win32::UI::WindowsAndMessaging::{
+    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_STATECHANGE, EVENT_OBJECT_UNCLOAKED,
+    EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WS_CHILD,
+};
 use windows::Win32::{
     Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{ClientToScreen, CreateRectRgn, DeleteObject, HGDIOBJ, SetWindowRgn},
@@ -20,6 +29,7 @@ use windows::Win32::{
         QueryFullProcessImageNameW,
     },
     UI::{
+        Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
         HiDpi::GetDpiForWindow,
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
@@ -630,6 +640,209 @@ pub fn snapshot_task_windows() -> Result<Vec<OwnedTaskWindow>, String> {
     Ok(windows)
 }
 
+const TASK_WINDOW_EVENT_CAPACITY: usize = 256;
+const TASK_WINDOW_RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
+const TASK_WINDOW_FALLBACK_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+struct TaskWindowEvents {
+    dirty: BTreeSet<isize>,
+    foreground: bool,
+    rescan: bool,
+}
+
+impl TaskWindowEvents {
+    fn mark_window(&mut self, hwnd: isize) {
+        if !self.rescan {
+            self.dirty.insert(hwnd);
+            if self.dirty.len() > TASK_WINDOW_EVENT_CAPACITY {
+                self.dirty.clear();
+                self.rescan = true;
+            }
+        }
+    }
+}
+
+thread_local! {
+    static TASK_WINDOW_EVENTS: RefCell<Option<TaskWindowEvents>> = const { RefCell::new(None) };
+}
+
+unsafe extern "system" fn task_window_event(
+    _: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    _: u32,
+    _: u32,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = TASK_WINDOW_EVENTS.try_with(|events| {
+            let Ok(mut events) = events.try_borrow_mut() else {
+                return;
+            };
+            let Some(events) = events.as_mut() else {
+                return;
+            };
+            match event {
+                EVENT_SYSTEM_DESKTOPSWITCH => events.rescan = true,
+                EVENT_SYSTEM_FOREGROUND => events.foreground = true,
+                EVENT_OBJECT_CREATE
+                | EVENT_OBJECT_DESTROY
+                | EVENT_OBJECT_SHOW
+                | EVENT_OBJECT_HIDE
+                | EVENT_OBJECT_STATECHANGE
+                | EVENT_OBJECT_NAMECHANGE
+                | EVENT_OBJECT_CLOAKED
+                | EVENT_OBJECT_UNCLOAKED
+                | EVENT_SYSTEM_MINIMIZESTART
+                | EVENT_SYSTEM_MINIMIZEEND
+                    if !hwnd.is_invalid() && object == OBJID_WINDOW.0 && child == 0 =>
+                {
+                    events.mark_window(hwnd.0 as isize);
+                }
+                _ => {}
+            }
+        });
+    }));
+}
+
+/// Tracks top-level changes on the owning Windows message-loop thread.
+pub struct TaskWindowInventory {
+    hooks: Vec<HWINEVENTHOOK>,
+    windows: BTreeMap<isize, OwnedTaskWindow>,
+    reconcile_at: Instant,
+    _thread: PhantomData<Rc<()>>,
+}
+
+impl TaskWindowInventory {
+    pub fn subscribe() -> Self {
+        let mut inventory = Self {
+            hooks: Vec::new(),
+            windows: BTreeMap::new(),
+            reconcile_at: Instant::now(),
+            _thread: PhantomData,
+        };
+        let owns_events = TASK_WINDOW_EVENTS.with(|events| {
+            let mut events = events.borrow_mut();
+            if events.is_some() {
+                return false;
+            }
+            *events = Some(TaskWindowEvents::default());
+            true
+        });
+        if owns_events {
+            for (first, last) in [
+                (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+                (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+                (EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH),
+                (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
+                (EVENT_OBJECT_STATECHANGE, EVENT_OBJECT_NAMECHANGE),
+                (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+            ] {
+                // SAFETY: this thread owns the message loop and unregisters each
+                // hook. The callback only records bounded numeric identifiers.
+                let hook = unsafe {
+                    SetWinEventHook(
+                        first,
+                        last,
+                        None,
+                        Some(task_window_event),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT,
+                    )
+                };
+                if hook.is_invalid() {
+                    inventory.release_hooks();
+                    break;
+                }
+                inventory.hooks.push(hook);
+            }
+        }
+        inventory
+    }
+
+    pub fn refresh(&mut self, now: Instant) -> Result<bool, String> {
+        let events = if self.hooks.is_empty() {
+            TaskWindowEvents::default()
+        } else {
+            TASK_WINDOW_EVENTS.with(|events| {
+                events
+                    .borrow_mut()
+                    .as_mut()
+                    .map(std::mem::take)
+                    .unwrap_or_default()
+            })
+        };
+        if events.rescan || now >= self.reconcile_at {
+            self.reconcile_at = now
+                + if self.hooks.is_empty() {
+                    TASK_WINDOW_FALLBACK_INTERVAL
+                } else {
+                    TASK_WINDOW_RECONCILE_INTERVAL
+                };
+            let windows = snapshot_task_windows()
+                .inspect_err(|_| {
+                    self.reconcile_at = now + TASK_WINDOW_FALLBACK_INTERVAL;
+                })?
+                .into_iter()
+                .map(|window| (window.hwnd_identity, window))
+                .collect();
+            let changed = self.windows != windows;
+            self.windows = windows;
+            return Ok(changed);
+        }
+
+        let mut changed = false;
+        for identity in events.dirty {
+            let hwnd = HWND(identity as _);
+            // SAFETY: observation-only style lookup for an event HWND.
+            let top_level = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32 & WS_CHILD.0 == 0;
+            if let Some(window) = top_level.then(|| snapshot_one(hwnd)).flatten() {
+                if self.windows.get(&identity) != Some(&window) {
+                    self.windows.insert(identity, window);
+                    changed = true;
+                }
+            } else {
+                changed |= self.windows.remove(&identity).is_some();
+            }
+        }
+        if changed || events.foreground {
+            // SAFETY: observation-only query for the current desktop foreground.
+            let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+            for window in self.windows.values_mut() {
+                let active = window.hwnd_identity == foreground;
+                changed |= window.foreground != active;
+                window.foreground = active;
+            }
+        }
+        Ok(changed)
+    }
+
+    pub fn windows(&self) -> Vec<OwnedTaskWindow> {
+        let mut windows = self.windows.values().cloned().collect::<Vec<_>>();
+        windows.sort_by(|a, b| a.window_identity.cmp(&b.window_identity));
+        windows
+    }
+
+    fn release_hooks(&mut self) {
+        for hook in self.hooks.drain(..) {
+            // SAFETY: the registration and removal run on the same thread.
+            let _ = unsafe { UnhookWinEvent(hook) };
+        }
+        let _ = TASK_WINDOW_EVENTS.try_with(|events| *events.borrow_mut() = None);
+    }
+}
+
+impl Drop for TaskWindowInventory {
+    fn drop(&mut self) {
+        if !self.hooks.is_empty() {
+            self.release_hooks();
+        }
+    }
+}
+
 pub fn cursor_root_window() -> Result<isize, String> {
     let mut point = POINT::default();
     unsafe { GetCursorPos(&mut point) }.map_err(|error| error.to_string())?;
@@ -976,6 +1189,92 @@ mod tests {
             assert!(!window.window_identity.is_empty());
             assert!(!window.application_identity.is_empty())
         }
+    }
+
+    #[test]
+    fn native_window_events_update_inventory_between_full_reconciliations() {
+        use windows::Win32::UI::Accessibility::NotifyWinEvent;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, MSG, PM_REMOVE, PeekMessageW, SetWindowTextW,
+            WINDOW_EX_STYLE, WS_POPUP,
+        };
+
+        let mut inventory = TaskWindowInventory::subscribe();
+        assert!(!inventory.hooks.is_empty(), "WinEvent subscription failed");
+        inventory.refresh(Instant::now()).unwrap();
+        let reconcile_at = inventory.reconcile_at;
+        // SAFETY: the standard STATIC class creates a hidden test-owned HWND,
+        // with its lifetime confined to the calling test thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("inventory before"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                // SAFETY: only the test-owned HWND is destroyed, on its creating thread.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let window = TestWindow(hwnd);
+        let mut wait_for = |expected: Option<&str>| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                // SAFETY: an initialized MSG receives messages only from this thread's queue.
+                let mut message = MSG::default();
+                let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) };
+                inventory.refresh(Instant::now()).unwrap();
+                let current = inventory
+                    .windows
+                    .get(&(hwnd.0 as isize))
+                    .map(|window| window.title.as_str());
+                if current == expected {
+                    assert_eq!(inventory.reconcile_at, reconcile_at);
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "expected {expected:?}, found {current:?}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for(Some("inventory before"));
+        // SAFETY: updates only the hidden, test-owned window.
+        unsafe {
+            SetWindowTextW(hwnd, w!("inventory after")).unwrap();
+            // The hidden STATIC fixture does not announce its own title change.
+            NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, hwnd, OBJID_WINDOW.0, 0);
+        }
+        wait_for(Some("inventory after"));
+        drop(window);
+        wait_for(None);
+    }
+
+    #[test]
+    fn window_events_coalesce_and_force_reconciliation_on_overflow() {
+        let mut events = TaskWindowEvents::default();
+        events.mark_window(1);
+        events.mark_window(1);
+        assert_eq!(events.dirty.len(), 1);
+        for identity in 2..=(TASK_WINDOW_EVENT_CAPACITY as isize + 1) {
+            events.mark_window(identity);
+        }
+        assert!(events.rescan);
+        assert!(events.dirty.is_empty());
     }
     #[test]
     fn retired_window_action_fails_closed() {

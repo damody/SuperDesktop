@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     ffi::c_void,
     io::{self, BufRead, Write},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -46,6 +46,7 @@ struct HostState {
     snapshot_generation: u64,
     next_observation_generation: u64,
     windows: BTreeMap<(isize, u32), TaskbarWindowState>,
+    subscriber: Option<mpsc::SyncSender<()>>,
 }
 
 impl HostState {
@@ -59,6 +60,7 @@ impl HostState {
             snapshot_generation: 1,
             next_observation_generation: 1,
             windows: BTreeMap::new(),
+            subscriber: None,
         }
     }
 
@@ -92,6 +94,9 @@ impl HostState {
 
     fn changed(&mut self) {
         self.snapshot_generation = self.snapshot_generation.saturating_add(1).max(1);
+        if let Some(subscriber) = &self.subscriber {
+            let _ = subscriber.try_send(());
+        }
     }
 
     fn snapshot(&self) -> TaskbarStateSnapshot {
@@ -294,6 +299,57 @@ fn write_response(output: &mut impl Write, response: &TaskbarStateHostResponse) 
     output.flush()
 }
 
+fn stream_snapshots(state: Arc<Mutex<HostState>>, input: impl BufRead) -> Result<()> {
+    let (dirty, updates) = mpsc::sync_channel(1);
+    {
+        let mut state = state.lock().map_err(|_| Error::from(E_FAIL))?;
+        let _ = dirty.try_send(());
+        state.subscriber = Some(dirty);
+    }
+    let write_state = Arc::clone(&state);
+    let writer = std::thread::spawn(move || -> io::Result<()> {
+        let mut stdout = io::stdout().lock();
+        let mut sent_generation = 0;
+        for () in updates {
+            let snapshot = {
+                let state = write_state
+                    .lock()
+                    .map_err(|_| io::Error::other("taskbar state poisoned"))?;
+                if sent_generation == state.snapshot_generation {
+                    continue;
+                }
+                state.snapshot()
+            };
+            sent_generation = snapshot.snapshot_generation;
+            write_response(&mut stdout, &TaskbarStateHostResponse::Snapshot(snapshot))?;
+        }
+        write_response(&mut stdout, &TaskbarStateHostResponse::Shutdown)
+    });
+    for line in input.lines() {
+        match line {
+            Ok(line)
+                if matches!(
+                    serde_json::from_str(&line),
+                    Ok(TaskbarStateHostRequest::Shutdown)
+                ) =>
+            {
+                break;
+            }
+            Err(_) => break,
+            _ => {}
+        }
+    }
+    state
+        .lock()
+        .map_err(|_| Error::from(E_FAIL))?
+        .subscriber
+        .take();
+    writer
+        .join()
+        .map_err(|_| Error::from(E_FAIL))?
+        .map_err(|_| Error::from(E_FAIL))
+}
+
 fn run() -> Result<()> {
     // SAFETY: initializes COM once for this process before creating COM objects.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
@@ -312,12 +368,18 @@ fn run() -> Result<()> {
         )?
     };
     let stdin = io::stdin();
-    let mut stdout = io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let response = match line
-            .ok()
-            .and_then(|line| serde_json::from_str::<TaskbarStateHostRequest>(&line).ok())
-        {
+    let mut input = stdin.lock();
+    let result = loop {
+        let mut line = String::new();
+        match input.read_line(&mut line) {
+            Ok(0) => break Ok(()),
+            Err(_) => break Err(Error::from(E_FAIL)),
+            Ok(_) => {}
+        }
+        let response = match serde_json::from_str::<TaskbarStateHostRequest>(&line).ok() {
+            Some(TaskbarStateHostRequest::Subscribe) => {
+                break stream_snapshots(Arc::clone(&state), input);
+            }
             Some(TaskbarStateHostRequest::Snapshot) => state
                 .lock()
                 .map(|state| TaskbarStateHostResponse::Snapshot(state.snapshot()))
@@ -330,21 +392,45 @@ fn run() -> Result<()> {
                 })
                 .unwrap_or(TaskbarStateHostResponse::InvalidRequest),
             Some(TaskbarStateHostRequest::Shutdown) => {
-                write_response(&mut stdout, &TaskbarStateHostResponse::Shutdown)
-                    .map_err(|_| Error::from(E_FAIL))?;
-                break;
+                break write_response(
+                    &mut io::stdout().lock(),
+                    &TaskbarStateHostResponse::Shutdown,
+                )
+                .map_err(|_| Error::from(E_FAIL));
             }
             None => TaskbarStateHostResponse::InvalidRequest,
         };
-        write_response(&mut stdout, &response).map_err(|_| Error::from(E_FAIL))?;
-    }
+        if write_response(&mut io::stdout().lock(), &response).is_err() {
+            break Err(Error::from(E_FAIL));
+        }
+    };
     // SAFETY: revokes exactly the successful registration owned above.
     unsafe { CoRevokeClassObject(cookie) }?;
-    Ok(())
+    result
 }
 
 fn main() {
     if run().is_err() {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn burst_of_mutations_keeps_one_notification_and_latest_generation() {
+        let (dirty, updates) = mpsc::sync_channel(1);
+        let mut state = HostState::new();
+        state.subscriber = Some(dirty);
+        for _ in 0..100 {
+            state.changed();
+        }
+        assert_eq!(updates.try_recv(), Ok(()));
+        assert_eq!(updates.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(state.snapshot().snapshot_generation, 101);
+        state.changed();
+        assert_eq!(updates.try_recv(), Ok(()));
     }
 }

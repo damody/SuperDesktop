@@ -193,6 +193,7 @@ pub struct TaskbarStateSnapshot {
 #[serde(rename_all = "snake_case")]
 pub enum TaskbarStateHostRequest {
     Snapshot,
+    Subscribe,
     Health,
     Shutdown,
 }

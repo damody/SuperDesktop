@@ -17,3 +17,9 @@ trip that the Start view previously spent waiting on the UI thread. They exclude
 the view's 50 ms debounce and rendering time. Taskbar counts cover the state
 provider, while the view's separate Windows window enumeration is outside the
 probe.
+
+After enabling taskbar subscriptions, the same hosts delivered the initial
+snapshot and zero further snapshots across five idle seconds. Run the probe
+with `--subscribed-taskbar` to check initial delivery, idle traffic and clean
+shutdown. A separate Windows test creates, renames and destroys a private hidden
+window while checking that the inventory changes between full reconciliations.

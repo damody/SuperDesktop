@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_UI_Accessibility"] }
 intel_tex_2.workspace = true
 shell-provider-protocol = { path = "../shell-provider-protocol" }
 settings-store = { path = "../settings-store" }

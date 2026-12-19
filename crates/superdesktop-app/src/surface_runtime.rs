@@ -29,7 +29,7 @@ use platform_win::common::{
     monitor_dpi_start::{MonitorRecord, enable_per_monitor_v2, snapshot_real_monitors},
     shell_hotkey::ShellHotkeyAction,
     taskbar::{
-        MinimizedWindowShelf, OwnedTaskWindow, configure_and_show_taskbar_window,
+        MinimizedWindowShelf, OwnedTaskWindow, TaskWindowInventory, configure_and_show_taskbar_window,
         move_owned_taskbar_client, owned_taskbar_resize_active, physical_cursor_position,
         post_owned_taskbar_reveal, promote_owned_popup_topmost, set_owned_taskbar_auto_hide_clip,
         snapshot_task_windows,
@@ -2189,120 +2189,117 @@ fn task_icon_source_edge(monitors: &[MonitorRecord]) -> u32 {
 }
 
 fn visible_tasks(
+    windows: Vec<OwnedTaskWindow>,
     pin_order: &[String],
     combine_groups: bool,
     icon_edge: u32,
     icon_cache: &mut BTreeMap<String, Option<IconData>>,
     attention_windows: &BTreeSet<(isize, u32)>,
     minimized_window_shelf: Option<&Rc<RefCell<MinimizedWindowShelf>>>,
-) -> Result<Vec<AccessibleTask>, &'static str> {
-    snapshot_task_windows()
-        .map_err(|_| "task-window-snapshot")
-        .map(|windows| {
-            let windows = if let Some(shelf) = minimized_window_shelf {
-                reconcile_minimized_window_shelf(shelf, &windows);
-                shelf.borrow().task_windows(windows)
-            } else {
+) -> Vec<AccessibleTask> {
+    let windows = if let Some(shelf) = minimized_window_shelf {
+        reconcile_minimized_window_shelf(shelf, &windows);
+        shelf.borrow().task_windows(windows)
+    } else {
+        windows
+    };
+    let mut grouped = BTreeMap::<String, Vec<_>>::new();
+    for window in windows.into_iter().filter(|window| {
+        window.visible && !window.tool_window && !window.cloaked && !window.owned_transient
+    }) {
+        grouped
+            .entry(window.application_identity.clone())
+            .or_default()
+            .push(window);
+    }
+    let mut groups = if combine_groups {
+        grouped.into_iter().collect::<Vec<_>>()
+    } else {
+        grouped
+            .into_iter()
+            .flat_map(|(application, windows)| {
                 windows
-            };
-            let mut grouped = BTreeMap::<String, Vec<_>>::new();
-            for window in windows.into_iter().filter(|window| {
-                window.visible && !window.tool_window && !window.cloaked && !window.owned_transient
-            }) {
-                grouped
-                    .entry(window.application_identity.clone())
-                    .or_default()
-                    .push(window);
-            }
-            let mut groups = if combine_groups {
-                grouped.into_iter().collect::<Vec<_>>()
-            } else {
-                grouped
                     .into_iter()
-                    .flat_map(|(application, windows)| {
-                        windows
-                            .into_iter()
-                            .map(move |window| (application.clone(), vec![window]))
-                    })
-                    .collect::<Vec<_>>()
+                    .map(move |window| (application.clone(), vec![window]))
+            })
+            .collect::<Vec<_>>()
+    };
+    groups.sort_by(|(left, _), (right, _)| {
+        let left_pin = pin_order.iter().position(|pin| pin == left);
+        let right_pin = pin_order.iter().position(|pin| pin == right);
+        left_pin
+            .unwrap_or(usize::MAX)
+            .cmp(&right_pin.unwrap_or(usize::MAX))
+            .then_with(|| left.cmp(right))
+    });
+    let tasks = groups
+        .into_iter()
+        .take(16)
+        .map(|(application, windows)| {
+            let group_size = windows.len();
+            let stable_id = if group_size == 1 {
+                windows[0].window_identity.clone()
+            } else {
+                format!(
+                    "task-group:{}",
+                    windows
+                        .iter()
+                        .map(|window| format!("{:X}", window.hwnd_identity as usize))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
             };
-            groups.sort_by(|(left, _), (right, _)| {
-                let left_pin = pin_order.iter().position(|pin| pin == left);
-                let right_pin = pin_order.iter().position(|pin| pin == right);
-                left_pin
-                    .unwrap_or(usize::MAX)
-                    .cmp(&right_pin.unwrap_or(usize::MAX))
-                    .then_with(|| left.cmp(right))
-            });
-            let tasks = groups
-                .into_iter()
-                .take(16)
-                .map(|(application, windows)| {
-                    let group_size = windows.len();
-                    let stable_id = if group_size == 1 {
-                        windows[0].window_identity.clone()
-                    } else {
-                        format!(
-                            "task-group:{}",
-                            windows
-                                .iter()
-                                .map(|window| format!("{:X}", window.hwnd_identity as usize))
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        )
-                    };
-                    let name = if group_size == 1 && !windows[0].title.is_empty() {
-                        windows[0].title.clone()
-                    } else {
+            let name = if group_size == 1 && !windows[0].title.is_empty() {
+                windows[0].title.clone()
+            } else {
+                Path::new(&application)
+                    .file_stem()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or(&application)
+                    .to_owned()
+            };
+            let icon = icon_cache
+                .entry(stable_id.clone())
+                .or_insert_with(|| {
+                    platform_win::common::icon::window_icon(
+                        windows[0].hwnd_identity,
                         Path::new(&application)
-                            .file_stem()
-                            .and_then(|value| value.to_str())
-                            .unwrap_or(&application)
-                            .to_owned()
-                    };
-                    let icon = icon_cache
-                        .entry(stable_id.clone())
-                        .or_insert_with(|| {
-                            platform_win::common::icon::window_icon(
-                                windows[0].hwnd_identity,
-                                Path::new(&application)
-                                    .is_file()
-                                    .then(|| Path::new(&application)),
-                                icon_edge,
-                            )
-                        })
-                        .clone();
-                    AccessibleTask {
-                        stable_id,
-                        name,
-                        icon,
-                        role: "button",
-                        active: windows.iter().any(|window| window.foreground),
-                        minimized: windows.iter().all(|window| window.minimized),
-                        attention: windows.iter().any(|window| {
-                            attention_windows.contains(&(window.hwnd_identity, window.process_id))
-                                && !window.foreground
-                        }),
-                        group_size,
-                        available: true,
-                        actions: vec![
-                            TaskAction::Focus,
-                            TaskAction::Select,
-                            TaskAction::Invoke,
-                            TaskAction::Minimize,
-                            TaskAction::Restore,
-                        ],
-                    }
+                            .is_file()
+                            .then(|| Path::new(&application)),
+                        icon_edge,
+                    )
                 })
-                .collect::<Vec<_>>();
-            let live = tasks
-                .iter()
-                .map(|task| task.stable_id.as_str())
-                .collect::<std::collections::BTreeSet<_>>();
-            let live = live.into_iter().map(str::to_owned).collect();
-            prune_icon_cache(icon_cache, &live);
-            tasks
+                .clone();
+            AccessibleTask {
+                stable_id,
+                name,
+                icon,
+                role: "button",
+                active: windows.iter().any(|window| window.foreground),
+                minimized: windows.iter().all(|window| window.minimized),
+                attention: windows.iter().any(|window| {
+                    attention_windows.contains(&(window.hwnd_identity, window.process_id))
+                        && !window.foreground
+                }),
+                group_size,
+                available: true,
+                actions: vec![
+                    TaskAction::Focus,
+                    TaskAction::Select,
+                    TaskAction::Invoke,
+                    TaskAction::Minimize,
+                    TaskAction::Restore,
+                ],
+            }
         })
+        .collect::<Vec<_>>();
+    let live = tasks
+        .iter()
+        .map(|task| task.stable_id.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    let live = live.into_iter().map(str::to_owned).collect();
+    prune_icon_cache(icon_cache, &live);
+    tasks
 }
 
 fn verification_state_tasks() -> Vec<AccessibleTask> {
@@ -3757,13 +3754,14 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
         verification_state_tasks()
     } else {
         visible_tasks(
+            snapshot_task_windows().map_err(|_| "task-window-snapshot")?,
             &persisted_settings.taskbar.pins,
             persisted_settings.taskbar.combine_groups,
             task_icon_edge.get(),
             &mut task_icon_cache.borrow_mut(),
             &BTreeSet::new(),
             shell.then_some(&minimized_window_shelf),
-        )?
+        )
     };
     let wallpaper = std::env::var_os("SUPERDESKTOP_WALLPAPER_PATH")
         .map(std::path::PathBuf::from)
@@ -3833,47 +3831,39 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 std::thread::Builder::new()
                     .name("superdesktop-provider-refresh".into())
                     .spawn(move || {
-                    let mut status = SystemStatusClient::adjacent().ok();
-                    let mut taskbar = TaskbarStateClient::adjacent(shell).ok();
-                    if let Some(taskbar) = taskbar.as_mut() {
-                        let _ = taskbar.ensure_started();
-                    }
-                    let mut tick = 0u8;
-                    while !provider_stop_for_worker.load(Ordering::Acquire) {
-                        tick = tick.wrapping_add(1);
-                        let status_result = tick.is_multiple_of(10).then(|| {
-                            status
+                        let mut status = SystemStatusClient::adjacent().ok();
+                        let mut taskbar =
+                            shell.then(TaskbarStateClient::adjacent).and_then(Result::ok);
+                        let mut tick = 0u8;
+                        while !provider_stop_for_worker.load(Ordering::Acquire) {
+                            tick = tick.wrapping_add(1);
+                            let status_result = tick.is_multiple_of(10).then(|| {
+                                status
+                                    .as_mut()
+                                    .ok_or_else(|| "status-refresh-unavailable".into())
+                                    .and_then(|client| {
+                                        client
+                                            .request(
+                                                &SystemStatusHostRequest::Snapshot,
+                                                Duration::from_millis(250),
+                                            )
+                                            .map_err(ToOwned::to_owned)
+                                    })
+                            });
+                            let taskbar_result = taskbar
                                 .as_mut()
-                                .ok_or_else(|| "status-refresh-unavailable".into())
-                                .and_then(|client| {
-                                    client
-                                        .request(
-                                            &SystemStatusHostRequest::Snapshot,
-                                            Duration::from_millis(250),
-                                        )
-                                        .map_err(ToOwned::to_owned)
-                                })
-                        });
-                        let taskbar_result = tick.is_multiple_of(2).then(|| {
-                            taskbar
-                                .as_mut()
-                                .ok_or_else(|| "taskbar-refresh-unavailable".into())
-                                .and_then(|client| {
-                                    client
-                                        .request_snapshot(Duration::from_millis(100))
-                                        .map_err(ToOwned::to_owned)
-                                })
-                        });
-                        if let Ok(mut batch) = provider_batch_for_worker.lock() {
-                            if let Some(result) = status_result {
-                                batch.status = Some(result);
+                                .and_then(TaskbarStateClient::take_update)
+                                .map(|result| result.map_err(ToOwned::to_owned));
+                            if let Ok(mut batch) = provider_batch_for_worker.lock() {
+                                if let Some(result) = status_result {
+                                    batch.status = Some(result);
+                                }
+                                if let Some(result) = taskbar_result {
+                                    batch.taskbar = Some(result);
+                                }
                             }
-                            if let Some(result) = taskbar_result {
-                                batch.taskbar = Some(result);
-                            }
+                            std::thread::sleep(Duration::from_millis(50));
                         }
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
                     })
                     .ok(),
             ));
@@ -5733,6 +5723,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let auto_hide_epoch = Instant::now();
                         let mut notification_tick = 0u8;
                         let mut pending_superexplorer_focus = None::<PendingSuperExplorerFocus>;
+                        let mut task_windows = TaskWindowInventory::subscribe();
+                        let mut task_inputs = None;
+                        let mut tasks = Vec::new();
                         let mut last_monitor_geometries =
                             vec![None::<TaskbarPhysicalGeometry>; refresh_handles.len()];
                         loop {
@@ -5856,16 +5849,35 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             }
                             let attention_windows = refresh_attention.borrow().active_windows();
                             let taskbar_settings = refresh_settings.borrow().taskbar.clone();
-                            let Ok(tasks) = visible_tasks(
+                            let window_change = match task_windows.refresh(now) {
+                                Ok(changed) => changed,
+                                Err(error) => {
+                                    report_error("taskbar:window-reconcile", error);
+                                    false
+                                }
+                            };
+                            let inputs = (
                                 &taskbar_settings.pins,
                                 taskbar_settings.combine_groups,
                                 refresh_task_icon_edge.get(),
-                                &mut refresh_task_icons.borrow_mut(),
                                 &attention_windows,
-                                shell.then_some(&refresh_minimized_window_shelf),
-                            ) else {
-                                continue;
-                            };
+                            );
+                            let previous_inputs = task_inputs
+                                .as_ref()
+                                .map(|(pins, combine, edge, attention)| (pins, *combine, *edge, attention));
+                            if window_change || previous_inputs != Some(inputs) {
+                                tasks = visible_tasks(
+                                    task_windows.windows(),
+                                    inputs.0,
+                                    inputs.1,
+                                    inputs.2,
+                                    &mut refresh_task_icons.borrow_mut(),
+                                    inputs.3,
+                                    shell.then_some(&refresh_minimized_window_shelf),
+                                );
+                                task_inputs =
+                                    Some((inputs.0.clone(), inputs.1, inputs.2, inputs.3.clone()));
+                            }
                             let (_, status_result, taskbar_result) =
                                 refresh_provider_batch.lock().map_or(
                                     (None, None, None),
@@ -5912,7 +5924,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                             .borrow_mut()
                                             .apply(snapshot);
                                     }
-                                    Err(reason) if reason == "taskbar-state-disabled" => {}
                                     Err(_) => {
                                         refresh_taskbar_state_reconciler
                                             .borrow_mut()

@@ -3,8 +3,8 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver},
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use shell_provider_protocol::{
@@ -14,15 +14,21 @@ use shell_provider_protocol::{
 
 pub struct TaskbarStateClient {
     executable: PathBuf,
-    enabled: bool,
     child: Option<Child>,
     input: Option<ChildStdin>,
-    responses: Option<Receiver<TaskbarStateHostResponse>>,
-    restart_attempts: u8,
+    stream: Option<Arc<Mutex<SnapshotStream>>>,
+    retry_at: Instant,
+    initial_deadline: Option<Instant>,
+}
+
+#[derive(Default)]
+struct SnapshotStream {
+    latest: Option<TaskbarStateSnapshot>,
+    closed: bool,
 }
 
 impl TaskbarStateClient {
-    pub fn adjacent(enabled: bool) -> Result<Self, &'static str> {
+    pub fn adjacent() -> Result<Self, &'static str> {
         let executable = std::env::current_exe()
             .map_err(|_| "taskbar-state-current-executable")?
             .parent()
@@ -30,67 +36,51 @@ impl TaskbarStateClient {
             .join("taskbar-state-host.exe");
         Ok(Self {
             executable,
-            enabled,
             child: None,
             input: None,
-            responses: None,
-            restart_attempts: 0,
+            stream: None,
+            retry_at: Instant::now(),
+            initial_deadline: None,
         })
     }
 
-    pub fn request_snapshot(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<TaskbarStateSnapshot, &'static str> {
-        if !self.enabled {
-            return Err("taskbar-state-disabled");
-        }
+    pub fn take_update(&mut self) -> Option<Result<TaskbarStateSnapshot, &'static str>> {
+        let now = Instant::now();
         if self.child.is_none() {
-            self.start()?;
-        }
-        let result = (|| {
-            let input = self.input.as_mut().ok_or("taskbar-state-input")?;
-            serde_json::to_writer(&mut *input, &TaskbarStateHostRequest::Snapshot)
-                .map_err(|_| "taskbar-state-request-serialize")?;
-            input
-                .write_all(b"\n")
-                .and_then(|()| input.flush())
-                .map_err(|_| "taskbar-state-request-write")?;
-            match self
-                .responses
-                .as_ref()
-                .ok_or("taskbar-state-response")?
-                .recv_timeout(timeout)
-                .map_err(|_| "taskbar-state-timeout")?
-            {
-                TaskbarStateHostResponse::Snapshot(snapshot) => {
-                    snapshot
-                        .validate()
-                        .map_err(|_| "taskbar-state-invalid-snapshot")?;
-                    self.restart_attempts = 0;
-                    Ok(snapshot)
-                }
-                _ => Err("taskbar-state-invalid-response"),
+            if now < self.retry_at {
+                return None;
             }
-        })();
-        if result.is_err() {
+            if let Err(error) = self.start() {
+                return Some(Err(error));
+            }
+            self.initial_deadline = Some(now + Duration::from_secs(2));
+        }
+        let (closed, snapshot) = self
+            .stream
+            .as_ref()
+            .and_then(|stream| {
+                let mut stream = stream.lock().ok()?;
+                Some((stream.closed, stream.latest.take()))
+            })
+            .unwrap_or((true, None));
+        if !closed && let Some(snapshot) = snapshot {
+            self.initial_deadline = None;
+            return Some(Ok(snapshot));
+        }
+        if closed
+            || self
+                .initial_deadline
+                .is_some_and(|deadline| now >= deadline)
+        {
             self.reset();
+            self.retry_at = now + Duration::from_secs(1);
+            return Some(Err("taskbar-state-stream-unavailable"));
         }
-        result
-    }
-
-    pub fn ensure_started(&mut self) -> Result<(), &'static str> {
-        if self.enabled && self.child.is_none() {
-            self.start()?;
-        }
-        Ok(())
+        None
     }
 
     fn start(&mut self) -> Result<(), &'static str> {
-        if self.restart_attempts >= 3 {
-            return Err("taskbar-state-restart-capacity-exhausted");
-        }
-        self.restart_attempts = self.restart_attempts.saturating_add(1);
+        self.retry_at = Instant::now() + Duration::from_secs(1);
         if !self.executable.is_file() {
             return Err("taskbar-state-executable-missing");
         }
@@ -100,29 +90,47 @@ impl TaskbarStateClient {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| "taskbar-state-spawn")?;
-        let Some(input) = child.stdin.take() else {
+        let Some(mut input) = child.stdin.take() else {
             let _ = child.kill();
+            let _ = child.wait();
             return Err("taskbar-state-stdin");
         };
         let Some(output) = child.stdout.take() else {
             let _ = child.kill();
+            let _ = child.wait();
             return Err("taskbar-state-stdout");
         };
-        let (sender, receiver) = mpsc::channel();
+        let stream = Arc::new(Mutex::new(SnapshotStream::default()));
+        let reader_stream = Arc::clone(&stream);
         std::thread::spawn(move || {
             for line in BufReader::new(output).lines() {
                 let Ok(line) = line else { break };
-                let Ok(response) = serde_json::from_str(&line) else {
+                let Ok(TaskbarStateHostResponse::Snapshot(snapshot)) = serde_json::from_str(&line)
+                else {
                     break;
                 };
-                if sender.send(response).is_err() {
+                if snapshot.validate().is_err() {
                     break;
                 }
+                let Ok(mut stream) = reader_stream.lock() else {
+                    break;
+                };
+                stream.latest = Some(snapshot);
+            }
+            if let Ok(mut stream) = reader_stream.lock() {
+                stream.closed = true;
             }
         });
+        if serde_json::to_writer(&mut input, &TaskbarStateHostRequest::Subscribe).is_err()
+            || input.write_all(b"\n").and_then(|()| input.flush()).is_err()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("taskbar-state-subscribe");
+        }
         self.child = Some(child);
         self.input = Some(input);
-        self.responses = Some(receiver);
+        self.stream = Some(stream);
         Ok(())
     }
 
@@ -131,7 +139,8 @@ impl TaskbarStateClient {
             let _ = serde_json::to_writer(&mut input, &TaskbarStateHostRequest::Shutdown);
             let _ = input.write_all(b"\n").and_then(|()| input.flush());
         }
-        self.responses.take();
+        self.stream.take();
+        self.initial_deadline = None;
         if let Some(mut child) = self.child.take() {
             for _ in 0..10 {
                 if child.try_wait().ok().flatten().is_some() {
@@ -238,10 +247,18 @@ mod tests {
     }
 
     #[test]
-    fn client_source_bounds_restart_and_requests_clean_shutdown() {
-        let source = include_str!("taskbar_state_client.rs");
-        assert!(source.contains("self.restart_attempts >= 3"));
-        assert!(source.contains("TaskbarStateHostRequest::Shutdown"));
-        assert!(source.contains("self.restart_attempts = 0"));
+    fn unavailable_host_retries_after_cooldown() {
+        let mut client = TaskbarStateClient::adjacent().unwrap();
+        client.executable.push("missing.exe");
+        assert_eq!(
+            client.take_update(),
+            Some(Err("taskbar-state-executable-missing"))
+        );
+        assert_eq!(client.take_update(), None);
+        client.retry_at = Instant::now();
+        assert_eq!(
+            client.take_update(),
+            Some(Err("taskbar-state-executable-missing"))
+        );
     }
 }

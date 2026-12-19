@@ -4,7 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 import statistics
 import subprocess
 import tempfile
@@ -75,6 +75,22 @@ def measure_taskbar(binary_directory, duration):
     }
 
 
+def measure_subscribed_taskbar(binary_directory, duration):
+    with Host(binary_directory / "taskbar-state-host.exe") as taskbar:
+        initial = taskbar.request("subscribe")
+        if initial["kind"] != "snapshot":
+            raise RuntimeError("Taskbar host rejected subscription")
+        try:
+            unexpected = taskbar.responses.get(timeout=duration)
+        except Empty:
+            pass
+        else:
+            raise RuntimeError(f"Unexpected idle update or host exit: {unexpected!r}")
+        if taskbar.request("shutdown")["kind"] != "shutdown":
+            raise RuntimeError("Taskbar host did not acknowledge shutdown")
+    return {"idle_seconds": duration, "subscription_requests": 1, "idle_updates": 0}
+
+
 def measure_search(binary_directory, samples):
     with tempfile.TemporaryDirectory(prefix="superdesktop-search-") as directory:
         root = Path(directory)
@@ -128,12 +144,14 @@ def main():
     parser.add_argument("binary_directory", type=Path, help="Directory with matching Windows hosts")
     parser.add_argument("--duration", default=5.0, type=float)
     parser.add_argument("--samples", default=7, type=int)
+    parser.add_argument("--subscribed-taskbar", action="store_true")
     args = parser.parse_args()
     if args.duration <= 0 or args.samples <= 0:
         parser.error("duration and samples must be positive")
     directory = args.binary_directory.resolve(strict=True)
+    measure = measure_subscribed_taskbar if args.subscribed_taskbar else measure_taskbar
     print(json.dumps({
-        "legacy_taskbar_loop": measure_taskbar(directory, args.duration),
+        "taskbar_state_provider": measure(directory, args.duration),
         "start_search_provider": measure_search(directory, args.samples),
     }, indent=2))
 
