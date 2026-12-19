@@ -802,6 +802,8 @@ impl Render for TaskbarView {
                             "attention".to_owned()
                         } else if task.group_size > 1 {
                             format!("group:{}", task.group_size)
+                        } else if task.group_size == 0 {
+                            "pinned".to_owned()
                         } else if task.active {
                             "active".to_owned()
                         } else if task.minimized {
@@ -939,17 +941,19 @@ impl Render for TaskbarView {
                                         .child(badge),
                                 )
                             })
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px((task_width - indicator_width) / 2.0))
-                                    .bottom_0()
-                                    .w(px(indicator_width))
-                                    .h(px(visual.indicator_height))
-                                    .rounded_full()
-                                    .bg(rgb(visual.indicator_color))
-                                    .opacity(visual.indicator_opacity),
-                            )
+                            .when(task.group_size != 0, |element| {
+                                element.child(
+                                    div()
+                                        .absolute()
+                                        .left(px((task_width - indicator_width) / 2.0))
+                                        .bottom_0()
+                                        .w(px(indicator_width))
+                                        .h(px(visual.indicator_height))
+                                        .rounded_full()
+                                        .bg(rgb(visual.indicator_color))
+                                        .opacity(visual.indicator_opacity),
+                                )
+                            })
                             .when(visual.second_indicator, |element| {
                                 element.child(
                                     div()

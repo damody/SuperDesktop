@@ -25,7 +25,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_BOTTOM, IsWindow,
-    SPI_GETDESKWALLPAPER, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
+    SHOW_WINDOW_CMD, SPI_GETDESKWALLPAPER, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
     SystemParametersInfoW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{GUID, PCWSTR, w};
@@ -271,6 +271,26 @@ pub enum AssociationAdmission {
 }
 
 pub fn launch_association(path: &Path) -> Result<AssociationAdmission, DesktopPlatformError> {
+    launch_association_with_show(path, SW_HIDE)
+}
+
+pub fn is_desktop_executable_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+        && !path.as_os_str().encode_wide().any(|unit| unit == 0)
+}
+
+pub fn launch_desktop_application(path: &Path) -> Result<AssociationAdmission, DesktopPlatformError> {
+    if !is_desktop_executable_path(path) {
+        return Ok(AssociationAdmission::ValidationFailed);
+    }
+    launch_association_with_show(path, SW_SHOWNORMAL)
+}
+
+fn launch_association_with_show(
+    path: &Path,
+    show: SHOW_WINDOW_CMD,
+) -> Result<AssociationAdmission, DesktopPlatformError> {
     if !path.is_file() {
         return Ok(AssociationAdmission::ValidationFailed);
     }
@@ -285,7 +305,7 @@ pub fn launch_association(path: &Path) -> Result<AssociationAdmission, DesktopPl
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOCLOSEPROCESS,
             lpFile: PCWSTR(wide.as_ptr()),
-            nShow: SW_HIDE.0,
+            nShow: show.0,
             ..Default::default()
         };
         if let Err(error) = ShellExecuteExW(&mut info) {

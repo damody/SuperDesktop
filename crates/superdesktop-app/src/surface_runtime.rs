@@ -85,6 +85,7 @@ const HSHELL_FLASH: u32 = 0x8006;
 const DEFAULT_FLASH_EDGES: u8 = 14;
 
 const MAX_QUEUED_STATUS_COMMANDS: usize = 32;
+const PINNED_TASK_PREFIX: &str = "task-pin:";
 
 struct StartShortcutVerification {
     query: String,
@@ -1289,6 +1290,24 @@ fn taskbar_local_commands(
     target_minimized: Option<bool>,
     application_window_count: usize,
 ) -> Vec<CommandDescriptor> {
+    if pinned && application_window_count == 0 {
+        return vec![
+            CommandDescriptor {
+                id: CommandId("local:taskbar-open".into()),
+                label: "Open".into(),
+                enabled: true,
+                risk: CommandRisk::Normal,
+                children: Vec::new(),
+            },
+            CommandDescriptor {
+                id: CommandId("local:taskbar-pin".into()),
+                label: "Unpin from taskbar".into(),
+                enabled: true,
+                risk: CommandRisk::Normal,
+                children: Vec::new(),
+            },
+        ];
+    }
     let mut commands = vec![
         CommandDescriptor {
             id: CommandId("local:taskbar-minimize".into()),
@@ -1619,6 +1638,40 @@ fn activate_task(
         Err(_) => "task:left-action-rejected",
     };
     trace_action(trace);
+}
+
+fn pinned_application(stable_id: &str) -> Option<&str> {
+    let application = stable_id.strip_prefix(PINNED_TASK_PREFIX)?;
+    platform_win::common::desktop::is_desktop_executable_path(Path::new(application))
+        .then_some(application)
+}
+
+fn open_pinned_application(application: &str, executor: &gpui::BackgroundExecutor) {
+    use platform_win::common::{
+        desktop::{AssociationAdmission, launch_desktop_application},
+        taskbar::{WindowAction, apply_switchable_window_action},
+    };
+
+    let application = application.to_owned();
+    executor.spawn(async move {
+        let existing = enumerate_task_windows().ok().and_then(|windows| {
+            windows.into_iter().find(|window| {
+                window.is_switchable() && window.application_identity.eq_ignore_ascii_case(&application)
+            })
+        });
+        let trace = if let Some(window) = existing {
+            if apply_switchable_window_action(&window.window_identity, WindowAction::RestoreAndActivate).is_ok() {
+                "task-pin:activated"
+            } else {
+                "task-pin:activation-rejected"
+            }
+        } else if matches!(launch_desktop_application(Path::new(&application)), Ok(AssociationAdmission::Launched)) {
+            "task-pin:launched"
+        } else {
+            "task-pin:launch-rejected"
+        };
+        trace_action(trace);
+    }).detach();
 }
 
 fn show_desktop_observation(
@@ -2343,8 +2396,8 @@ fn visible_tasks(
         }
         TaskbarTasks {
             shared: Vec::new(),
-            by_monitor: Some(windows_by_monitor.into_iter().map(|(monitor, windows)| {
-                (monitor, compose(windows))
+            by_monitor: Some(routing.displays.iter().map(|monitor| {
+                (monitor.clone(), compose(windows_by_monitor.remove(monitor).unwrap_or_default()))
             }).collect()),
         }
     } else {
@@ -2375,6 +2428,15 @@ fn group_task_windows(
             .or_default()
             .push(window);
     }
+    let mut present = grouped.keys().map(|application| application.to_ascii_lowercase()).collect::<BTreeSet<_>>();
+    let mut closed_pins = Vec::new();
+    for pin in pin_order {
+        if platform_win::common::desktop::is_desktop_executable_path(Path::new(pin))
+            && present.insert(pin.to_ascii_lowercase())
+        {
+            closed_pins.push((pin.clone(), Vec::new()));
+        }
+    }
     let mut groups = if combine_groups {
         grouped.into_iter().collect::<Vec<_>>()
     } else {
@@ -2387,9 +2449,10 @@ fn group_task_windows(
             })
             .collect::<Vec<_>>()
     };
+    groups.extend(closed_pins);
     groups.sort_by(|(left, _), (right, _)| {
-        let left_pin = pin_order.iter().position(|pin| pin == left);
-        let right_pin = pin_order.iter().position(|pin| pin == right);
+        let left_pin = pin_order.iter().position(|pin| pin.eq_ignore_ascii_case(left));
+        let right_pin = pin_order.iter().position(|pin| pin.eq_ignore_ascii_case(right));
         left_pin
             .unwrap_or(usize::MAX)
             .cmp(&right_pin.unwrap_or(usize::MAX))
@@ -2399,7 +2462,9 @@ fn group_task_windows(
         .take(16)
         .map(|(application, windows)| {
             let group_size = windows.len();
-            let stable_id = if group_size == 1 {
+            let stable_id = if group_size == 0 {
+                format!("{PINNED_TASK_PREFIX}{application}")
+            } else if group_size == 1 {
                 windows[0].window_identity.clone()
             } else {
                 format!(
@@ -2423,13 +2488,16 @@ fn group_task_windows(
             let icon = icon_cache
                 .entry(stable_id.clone())
                 .or_insert_with(|| {
-                    platform_win::common::icon::window_icon(
-                        windows[0].hwnd_identity,
-                        Path::new(&application)
-                            .is_file()
-                            .then(|| Path::new(&application)),
-                        icon_edge,
-                    )
+                    let path = Path::new(&application);
+                    if let Some(window) = windows.first() {
+                        platform_win::common::icon::window_icon(
+                            window.hwnd_identity,
+                            path.is_file().then_some(path),
+                            icon_edge,
+                        )
+                    } else {
+                        platform_win::common::icon::shell_icon_for_path(path, icon_edge)
+                    }
                 })
                 .clone();
             AccessibleTask {
@@ -2438,20 +2506,18 @@ fn group_task_windows(
                 icon,
                 role: "button",
                 active: windows.iter().any(|window| window.foreground),
-                minimized: windows.iter().all(|window| window.minimized),
+                minimized: group_size != 0 && windows.iter().all(|window| window.minimized),
                 attention: windows.iter().any(|window| {
                     attention_windows.contains(&(window.hwnd_identity, window.process_id))
                         && !window.foreground
                 }),
                 group_size,
                 available: true,
-                actions: vec![
-                    TaskAction::Focus,
-                    TaskAction::Select,
-                    TaskAction::Invoke,
-                    TaskAction::Minimize,
-                    TaskAction::Restore,
-                ],
+                actions: if group_size == 0 {
+                    vec![TaskAction::Focus, TaskAction::Invoke]
+                } else {
+                    vec![TaskAction::Focus, TaskAction::Select, TaskAction::Invoke, TaskAction::Minimize, TaskAction::Restore]
+                },
             }
         })
         .collect()
@@ -4894,6 +4960,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let show_desktop_session_for_context = Rc::clone(&show_desktop_session);
                 let minimized_shelf_for_taskbar = Rc::clone(&minimized_window_shelf);
                 let minimized_shelf_for_task = Rc::clone(&minimized_window_shelf);
+                let task_pins = Rc::clone(&persisted_settings);
                 let minimized_shelf_for_context = Rc::clone(&minimized_window_shelf);
                 let minimized_shelf_for_jump_list = Rc::clone(&minimized_window_shelf);
                 let start_search_for_taskbar = start_search.clone();
@@ -5498,6 +5565,14 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 }
                             }),
                             task: Rc::new(move |stable_id, _, _, app| {
+                                if let Some(application) = pinned_application(stable_id) {
+                                    if task_pins.borrow().taskbar.pins.iter().any(|pin| {
+                                        pin.eq_ignore_ascii_case(application)
+                                    }) {
+                                        open_pinned_application(application, app.background_executor());
+                                    }
+                                    return;
+                                }
                                 let group_ids = group_window_ids(stable_id);
                                 if group_ids.len() <= 1 {
                                     activate_task(stable_id, &minimized_shelf_for_task);
@@ -5522,7 +5597,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 );
                             }),
                             task_hover: Rc::new(move |stable_id, hovered, app| {
-                                if !previews_enabled_for_hover {
+                                if !previews_enabled_for_hover || pinned_application(stable_id).is_some() {
                                     return;
                                 }
                                 if hovered {
@@ -5585,8 +5660,14 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let Some(jump_list_monitor) = current_taskbar_monitor(&jump_list_monitor) else {
                                     return;
                                 };
-                                let Ok(windows) = snapshot_task_windows() else {
-                                    return;
+                                let pinned_path = pinned_application(stable_id);
+                                let windows = if pinned_path.is_some() {
+                                    Vec::new()
+                                } else {
+                                    let Ok(windows) = snapshot_task_windows() else {
+                                        return;
+                                    };
+                                    windows
                                 };
                                 let selected_ids = {
                                     let group = group_window_ids(stable_id);
@@ -5596,10 +5677,12 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         group
                                     }
                                 };
-                                let Some(application_id) = windows
-                                    .iter()
-                                    .find(|window| selected_ids.contains(&window.hwnd_identity))
-                                    .map(|window| window.application_identity.clone())
+                                let Some(application_id) = pinned_path.map(str::to_owned).or_else(|| {
+                                    windows
+                                        .iter()
+                                        .find(|window| selected_ids.contains(&window.hwnd_identity))
+                                        .map(|window| window.application_identity.clone())
+                                })
                                 else {
                                     return;
                                 };
@@ -5622,12 +5705,19 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     .borrow()
                                     .taskbar
                                     .pins
-                                    .contains(&application_id);
-                                let local = taskbar_local_commands(
+                                    .iter()
+                                    .any(|pin| pin.eq_ignore_ascii_case(&application_id));
+                                if pinned_path.is_some() && !pinned {
+                                    return;
+                                }
+                                let mut local = taskbar_local_commands(
                                     pinned,
                                     target_window.as_ref().map(|window| window.minimized),
                                     application_windows.len(),
                                 );
+                                if !pinned && !platform_win::common::desktop::is_desktop_executable_path(Path::new(&application_id)) {
+                                    local.retain(|command| command.id.0 != "local:taskbar-pin");
+                                }
                                 let model = query_jump_list(&jump_list_provider, &application_id, local);
                                 let jump_entry_count = model.entries().len();
                                 let jump_group_count = model
@@ -5643,6 +5733,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let invoke_target = Rc::clone(&jump_settings_target);
                                 let invoke_settings = Rc::clone(&jump_persisted_settings);
                                 let invoke_application = application_id.clone();
+                                let launch_executor = app.background_executor().clone();
                                 let jump_topmost = Rc::new(Cell::new(false));
                                 let jump_topmost_for_open = Rc::clone(&jump_topmost);
                                 let popup_edge = jump_persisted_settings.borrow().taskbar.edge;
@@ -5691,12 +5782,19 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                         "local:taskbar-close-window" => apply_target(
                                                             platform_win::common::taskbar::WindowAction::Close,
                                                         ),
+                                                        "local:taskbar-open" => {
+                                                            open_pinned_application(&invoke_application, &launch_executor);
+                                                            true
+                                                        }
                                                         "local:taskbar-pin" => {
                                                             let mut settings = invoke_settings.borrow().clone();
+                                                            let pins = &mut settings.taskbar.pins;
                                                             if pinned {
-                                                                settings.taskbar.pins.retain(|pin| pin != &invoke_application);
-                                                            } else if !settings.taskbar.pins.contains(&invoke_application) {
-                                                                settings.taskbar.pins.push(invoke_application.clone());
+                                                                pins.retain(|pin| !pin.eq_ignore_ascii_case(&invoke_application));
+                                                            } else if !platform_win::common::desktop::is_desktop_executable_path(Path::new(&invoke_application)) {
+                                                                return;
+                                                            } else if !pins.iter().any(|pin| pin.eq_ignore_ascii_case(&invoke_application)) {
+                                                                pins.push(invoke_application.clone());
                                                             }
                                                             match invoke_store.borrow_mut().save(&invoke_target, &settings) {
                                                                 Ok(saved) => {
@@ -7782,6 +7880,63 @@ mod live_parity_tests {
     }
 
     #[test]
+    fn closed_desktop_pins_keep_their_order_even_on_displays_without_windows() {
+        let closed = r"C:\Apps\Closed.exe";
+        let running = r"C:\Apps\Running.exe";
+        let windows = vec![super::OwnedTaskWindow {
+            hwnd_identity: 1,
+            process_id: 2,
+            window_identity: "win:2:1".into(),
+            application_identity: running.to_ascii_lowercase(),
+            title: "Running".into(),
+            visible: true,
+            tool_window: false,
+            cloaked: false,
+            owned_transient: false,
+            minimized: false,
+            foreground: true,
+        }];
+        let pins = vec![
+            closed.into(),
+            running.into(),
+            closed.to_ascii_lowercase(),
+            "relative.exe".into(),
+        ];
+        let routing = super::TaskbarWindowRouting {
+            displays: BTreeSet::from(["primary".into(), "second".into()]),
+            primary: "primary".into(),
+        };
+        let closed_id = format!("task-pin:{closed}");
+        let running_pin_id = format!("task-pin:{running}");
+        let mut icons = BTreeMap::from([
+            (closed_id.clone(), None),
+            (running_pin_id.clone(), None),
+            ("win:2:1".into(), None),
+        ]);
+        let tasks = super::visible_tasks(
+            windows,
+            &pins,
+            true,
+            32,
+            &mut icons,
+            &BTreeSet::new(),
+            None,
+            Some(&routing),
+            |_| Some("primary".into()),
+        );
+        let primary = tasks.for_monitor("primary");
+        assert_eq!(primary.len(), 2);
+        assert_eq!(primary[0].stable_id, closed_id);
+        assert_eq!(primary[0].group_size, 0);
+        assert!(!primary[0].minimized);
+        assert_eq!(primary[1].stable_id, "win:2:1");
+        let second = tasks.for_monitor("second");
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0].stable_id, closed_id);
+        assert_eq!(second[1].stable_id, running_pin_id);
+    }
+
+    #[test]
     fn task_view_discovers_other_desktops_from_cloaked_windows() {
         use super::{OwnedTaskWindow, VirtualDesktopMembership, task_view_observes_membership};
 
@@ -8323,7 +8478,7 @@ mod live_parity_tests {
         assert!(reconcile < grouping);
         for required in [
             "window.visible && !window.tool_window && !window.cloaked && !window.owned_transient",
-            "minimized: windows.iter().all(|window| window.minimized)",
+            "minimized: group_size != 0 && windows.iter().all(|window| window.minimized)",
             "shell.then_some(&minimized_window_shelf)",
             "shell.then_some(&refresh_minimized_window_shelf)",
             "task:minimized-shelved",
@@ -9283,6 +9438,12 @@ mod live_parity_tests {
 
     #[test]
     fn explorer_aligned_local_commands_have_one_pin_and_one_final_close() {
+        let dormant = super::taskbar_local_commands(true, None, 0);
+        assert_eq!(
+            dormant.iter().map(|command| command.id.0.as_str()).collect::<Vec<_>>(),
+            ["local:taskbar-open", "local:taskbar-pin"]
+        );
+
         let single = super::taskbar_local_commands(false, Some(false), 1);
         let single_labels = single
             .iter()
