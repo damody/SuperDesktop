@@ -12,6 +12,7 @@ mod notification_area;
 mod notification_overflow;
 mod show_desktop;
 mod start;
+mod start_search;
 mod status;
 mod surface;
 mod system_control_context;
@@ -52,6 +53,7 @@ pub use start::{
     StartFailure, StartModel, StartPage, StartPowerAction, StartResizeLimits, StartSnapshot,
     StartSource, StartView,
 };
+pub use start_search::StartSearch;
 pub use status::{
     CoreStatus, ProviderState, StatusRegion, SystemFlyoutKind, SystemStatusAction, TestClock,
 };

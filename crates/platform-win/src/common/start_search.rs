@@ -1,11 +1,12 @@
 //! Bounded local providers for the owned SuperDesktop Start surface.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use shell_provider_protocol::{
-    CommandDescriptor, CommandId, CommandRisk, SearchCategory, SearchResult,
+    CommandDescriptor, CommandId, CommandRisk, SearchCategory, SearchProvider, SearchQuery,
+    SearchResult, rank_search_results,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,6 +31,15 @@ pub fn discover_applications(roots: &[PathBuf], limit: usize) -> Vec<SearchResul
 }
 
 pub fn search_applications(query: &str, roots: &[PathBuf], limit: usize) -> Vec<SearchResult> {
+    search_applications_while(query, roots, limit, || true)
+}
+
+fn search_applications_while(
+    query: &str,
+    roots: &[PathBuf],
+    limit: usize,
+    continue_search: impl FnMut() -> bool,
+) -> Vec<SearchResult> {
     let extensions = ["lnk", "url", "appref-ms", "exe"];
     bounded_paths(
         query,
@@ -38,7 +48,7 @@ pub fn search_applications(query: &str, roots: &[PathBuf], limit: usize) -> Vec<
             max_results: limit,
             ..SearchLimits::default()
         },
-        || true,
+        continue_search,
     )
     .into_iter()
     .filter(|path| {
@@ -60,6 +70,44 @@ pub fn search_files(
         .into_iter()
         .map(|path| result_for_path(path, SearchCategory::File))
         .collect()
+}
+
+pub fn search_provider(
+    query: &SearchQuery,
+    provider: SearchProvider,
+    mut continue_search: impl FnMut() -> bool,
+) -> Vec<SearchResult> {
+    if !continue_search() {
+        return Vec::new();
+    }
+    let mut results = match provider {
+        SearchProvider::Applications => search_applications_while(
+            &query.text,
+            &default_application_roots(),
+            query.max_results,
+            &mut continue_search,
+        ),
+        SearchProvider::Settings => settings_catalog(),
+        SearchProvider::Files => search_files(
+            &query.text,
+            &default_file_roots(),
+            SearchLimits {
+                max_results: query.max_results,
+                ..SearchLimits::default()
+            },
+            &mut continue_search,
+        ),
+    };
+    if !continue_search() {
+        return Vec::new();
+    }
+    if !query.text.trim().is_empty() {
+        let needle = query.text.to_lowercase();
+        results.retain(|result| result.title.to_lowercase().contains(&needle));
+    }
+    rank_search_results(&query.text, &mut results, &BTreeMap::new());
+    results.truncate(query.max_results);
+    results
 }
 
 pub fn settings_catalog() -> Vec<SearchResult> {
@@ -151,6 +199,9 @@ fn bounded_paths(
     let query = query.to_lowercase();
     let mut queue = VecDeque::new();
     for root in roots {
+        if !continue_search() {
+            return Vec::new();
+        }
         if let Ok(root) = root.canonicalize() {
             queue.push_back((root, 0usize));
         }
@@ -182,6 +233,9 @@ fn bounded_paths(
                 break;
             }
         }
+    }
+    if !continue_search() {
+        return Vec::new();
     }
     output.sort_by(|left, right| {
         left.to_string_lossy()

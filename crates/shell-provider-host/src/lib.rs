@@ -5,16 +5,12 @@ compile_error!("shell-provider-host is supported only on Windows targets.");
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use platform_win::common::start_search::{
-    SearchLimits, default_application_roots, default_file_roots, search_applications, search_files,
-    settings_catalog,
-};
+use platform_win::common::start_search::search_provider;
 use shell_provider_protocol::{
     CURRENT_PROTOCOL, CommandDescriptor, CommandId, CommandRisk, Envelope, Handshake, HostHealth,
     MAX_FRAME_BYTES, MenuContext, MenuEnumeration, MenuInvocation, MenuInvocationResult,
     ProviderCapability, ProviderRequest, ProviderResponse, ResponseBody, SearchBatch,
-    SearchProvider, SearchProviderState, SearchQuery, TerminalKind, ValidationError,
-    rank_search_results,
+    SearchProviderState, SearchQuery, TerminalKind, ValidationError,
 };
 
 pub const DEFAULT_MAX_ACTIVE_REQUESTS: usize = 32;
@@ -247,37 +243,16 @@ impl Dispatcher {
 }
 
 fn dispatch_search(query: &SearchQuery) -> Vec<SearchBatch> {
-    let mut batches = Vec::new();
-    for provider in &query.providers {
-        let mut results = match provider {
-            SearchProvider::Applications => {
-                search_applications(&query.text, &default_application_roots(), query.max_results)
-            }
-            SearchProvider::Settings => settings_catalog(),
-            SearchProvider::Files => search_files(
-                &query.text,
-                &default_file_roots(),
-                SearchLimits {
-                    max_results: query.max_results,
-                    ..SearchLimits::default()
-                },
-                || true,
-            ),
-        };
-        if !query.text.trim().is_empty() {
-            let needle = query.text.to_lowercase();
-            results.retain(|result| result.title.to_lowercase().contains(&needle));
-        }
-        rank_search_results(&query.text, &mut results, &BTreeMap::new());
-        results.truncate(query.max_results);
-        batches.push(SearchBatch {
+    query
+        .providers
+        .iter()
+        .map(|&provider| SearchBatch {
             generation: query.generation,
-            provider: *provider,
+            provider,
             state: SearchProviderState::Complete,
-            results,
-        });
-    }
-    batches
+            results: search_provider(query, provider, || true),
+        })
+        .collect()
 }
 
 fn response(
@@ -416,7 +391,7 @@ mod tests {
                     generation: 9,
                     text: "display".into(),
                     max_results: 10,
-                    providers: vec![SearchProvider::Settings],
+                    providers: vec![shell_provider_protocol::SearchProvider::Settings],
                 }),
             ),
             1_000,

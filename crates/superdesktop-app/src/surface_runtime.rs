@@ -43,7 +43,7 @@ use shell_provider_protocol::{
     CURRENT_PROTOCOL, CommandDescriptor, CommandId, CommandRisk, Envelope, IconData, IconKey,
     JumpListRequest, MenuContext, MenuEnumeration, MenuInvocation, NotificationEvent,
     NotificationEventKind, NotificationHostResponse, NotificationMutation, ProviderRequest,
-    ResponseBody, SearchBatch, SearchQuery, StatusAvailability, SystemStatusCommand,
+    ResponseBody, StatusAvailability, SystemStatusCommand,
     SystemStatusCommandRequest, SystemStatusHostRequest, SystemStatusHostResponse,
     SystemStatusSnapshot, SystemStatusTerminalKind, TaskbarProgressKind, TaskbarStateSnapshot,
     TaskbarWindowState, TerminalKind, reduce_group_progress,
@@ -1156,23 +1156,6 @@ fn provider_request(payload: ProviderRequest, deadline_ms: u64) -> Envelope<Prov
         deadline_unix_ms: Some(unix_time_ms().saturating_add(deadline_ms)),
         payload,
     }
-}
-
-fn search_start(provider: &Rc<RefCell<ProviderClient>>, query: SearchQuery) -> Vec<SearchBatch> {
-    let request = provider_request(ProviderRequest::Search(query), 2_000);
-    provider
-        .borrow_mut()
-        .request(&request, Duration::from_secs(2))
-        .ok()
-        .and_then(|response| {
-            (response.terminal == TerminalKind::Success)
-                .then_some(response.body)
-                .and_then(|body| match body {
-                    ResponseBody::Search(batches) => Some(batches),
-                    _ => None,
-                })
-        })
-        .unwrap_or_default()
 }
 
 fn query_jump_list(
@@ -3773,6 +3756,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     let desktop_operations = Rc::new(RefCell::new(DesktopOperationController::default()));
     let desktop_transfers = ProductionTransferRuntime::default();
     let provider_client = Rc::new(RefCell::new(ProviderClient::adjacent()?));
+    let start_search = taskbar_ui::StartSearch::default();
     let verification_notifyicon_compatibility = verification_surface.as_deref() == Some("taskbar")
         && std::env::var("SUPERDESKTOP_VERIFICATION_NOTIFYICON_COMPAT")
             .is_ok_and(|value| value == "1");
@@ -4167,7 +4151,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let minimized_shelf_for_task = Rc::clone(&minimized_window_shelf);
                 let minimized_shelf_for_context = Rc::clone(&minimized_window_shelf);
                 let minimized_shelf_for_jump_list = Rc::clone(&minimized_window_shelf);
-                let start_provider_for_taskbar = Rc::clone(&provider_client);
+                let start_search_for_taskbar = start_search.clone();
                 let start_settings_store = Rc::clone(&settings_store);
                 let start_settings_target = Rc::clone(&settings_target);
                 let start_persisted_settings = Rc::clone(&persisted_settings);
@@ -4513,7 +4497,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     &platform_win::common::start_search::default_application_roots(),
                                     80,
                                 ));
-                                let search_provider = Rc::clone(&start_provider_for_taskbar);
+                                let search = start_search_for_taskbar.clone();
                                 let dismiss_slot = Rc::clone(&start_window_for_taskbar);
                                 let snapshot = {
                                     let settings = start_persisted_settings.borrow();
@@ -4568,14 +4552,13 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     start_height,
                                 ), move |window, cx| {
                                     window.activate_window();
-                                    let provider = Rc::clone(&search_provider);
                                     let dismiss_slot = Rc::clone(&dismiss_slot);
                                     cx.new(move |cx| {
                                         let mut view = StartView::new(
                                             catalog,
                                             snapshot,
                                             StartActions {
-                                                search: Rc::new(move |query| search_start(&provider, query)),
+                                                search,
                                                 activate: Rc::new(activate_start_command),
                                                 dismiss: Rc::new(move |window, _| {
                                                     window.remove_window();

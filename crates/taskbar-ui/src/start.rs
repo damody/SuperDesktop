@@ -7,21 +7,28 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 
+use futures::future::join_all;
 use gpui::{
     AppContext, Bounds, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
     InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels, Render, RenderImage,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, UTF16Selection, Window, canvas,
-    div, img, prelude::FluentBuilder as _, px, rgb,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, UTF16Selection, Window,
+    canvas, div, img, prelude::FluentBuilder as _, px, rgb,
 };
 use shell_provider_protocol::{IconData, SearchCategory};
 
 use explorer_i18n::{AppLocale, Catalog};
 
-use crate::taskbar_settings::live_desktop_catalog;
 use crate::view::icon_render_image;
+use crate::{
+    start_search::{SEARCH_DEBOUNCE, SEARCH_TIMEOUT, StartSearch},
+    taskbar_settings::live_desktop_catalog,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StartFailure {
@@ -155,8 +162,7 @@ pub struct StartModel {
     all_apps: Vec<SearchResult>,
     batches: BTreeMap<SearchProvider, Vec<SearchResult>>,
     states: BTreeMap<SearchProvider, SearchProviderState>,
-    cancelled_generations: BTreeSet<u64>,
-    pending_query: Option<(u64, String)>,
+    pending_query: Option<(Instant, SearchQuery)>,
 }
 
 impl StartModel {
@@ -172,6 +178,7 @@ impl StartModel {
         self.composition.clear();
         self.power_open = false;
         self.focused_result = None;
+        self.pending_query = None;
     }
 
     pub fn show_home(&mut self) {
@@ -209,24 +216,23 @@ impl StartModel {
         self.composition = value.into();
     }
 
-    pub fn commit_text(&mut self, value: impl Into<String>, now_ms: u64) {
-        self.composition.clear();
-        self.pending_query = Some((now_ms.saturating_add(50), value.into()));
+    pub fn commit_text(&mut self, value: impl Into<String>, now: Instant) {
+        let query = self.commit_query(value);
+        if !query.text.trim().is_empty() {
+            self.pending_query = Some((now + SEARCH_DEBOUNCE, query));
+        }
     }
 
-    pub fn take_debounced_query(&mut self, now_ms: u64) -> Option<SearchQuery> {
+    pub fn take_debounced_query(&mut self, now: Instant) -> Option<SearchQuery> {
         let (due, _) = self.pending_query.as_ref()?;
-        if now_ms < *due {
+        if now < *due {
             return None;
         }
-        let (_, value) = self.pending_query.take()?;
-        Some(self.commit_query(value))
+        self.pending_query.take().map(|(_, query)| query)
     }
 
     pub fn commit_query(&mut self, value: impl Into<String>) -> SearchQuery {
-        if self.generation > 0 {
-            self.cancelled_generations.insert(self.generation);
-        }
+        self.pending_query = None;
         self.generation = self.generation.saturating_add(1);
         self.query = value.into();
         self.composition.clear();
@@ -252,20 +258,20 @@ impl StartModel {
     }
 
     pub fn accept_batch(&mut self, mut batch: SearchBatch) -> bool {
-        if batch.generation != self.generation
-            || self.cancelled_generations.contains(&batch.generation)
-        {
+        if !self.open || batch.generation != self.generation {
             return false;
         }
+        let focused_id = self.focused_result().map(|result| result.id);
         rank_search_results(&self.query, &mut batch.results, &BTreeMap::new());
         self.states.insert(batch.provider, batch.state);
         self.batches
             .entry(batch.provider)
             .or_default()
             .extend(batch.results);
-        if self.focused_result.is_none() && !self.results().is_empty() {
-            self.focused_result = Some(0);
-        }
+        let results = self.results();
+        self.focused_result = focused_id
+            .and_then(|id| results.iter().position(|result| result.id == id))
+            .or_else(|| (!results.is_empty()).then_some(0));
         true
     }
 
@@ -412,7 +418,6 @@ impl StartModel {
     }
 }
 
-pub type SearchAction = Rc<dyn Fn(SearchQuery) -> Vec<SearchBatch>>;
 pub type ActivationAction = Rc<dyn Fn(&CommandDescriptor)>;
 pub type DismissAction = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
 pub type PersistStartAction = Rc<dyn Fn(&StartSnapshot)>;
@@ -435,6 +440,9 @@ struct StartStrings {
     recent_empty: String,
     back_to_pinned: String,
     search_results: String,
+    searching: String,
+    search_partial: String,
+    search_error: String,
     account_prefix: String,
     settings: String,
     power: String,
@@ -457,6 +465,9 @@ impl StartStrings {
             recent_empty: catalog.t("desktop-start-recent-empty"),
             back_to_pinned: catalog.t("desktop-start-back-to-pinned"),
             search_results: catalog.t("desktop-start-search-results"),
+            searching: catalog.t("busy-searching"),
+            search_partial: catalog.t("status-search-partial"),
+            search_error: catalog.t("status-search-error"),
             account_prefix: catalog.t("desktop-start-account"),
             settings: catalog.t("desktop-start-settings"),
             power: catalog.t("desktop-start-power"),
@@ -525,7 +536,7 @@ impl StartVisualTokens {
 }
 
 pub struct StartActions {
-    pub search: SearchAction,
+    pub search: StartSearch,
     pub activate: ActivationAction,
     pub dismiss: DismissAction,
     pub persist: PersistStartAction,
@@ -590,7 +601,8 @@ impl StartResizePersistence {
 
 pub struct StartView {
     pub model: StartModel,
-    search: SearchAction,
+    search: StartSearch,
+    active_search: Option<ActiveSearch>,
     activate: ActivationAction,
     dismiss: DismissAction,
     persist: PersistStartAction,
@@ -602,6 +614,17 @@ pub struct StartView {
     resize_state: StartResizePersistence,
     resize_subscription: Option<Subscription>,
     activation_subscription: Option<Subscription>,
+}
+
+struct ActiveSearch {
+    cancelled: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+
+impl Drop for ActiveSearch {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 impl StartView {
@@ -639,6 +662,7 @@ impl StartView {
         Self {
             model,
             search: actions.search,
+            active_search: None,
             activate: actions.activate,
             dismiss: actions.dismiss,
             persist: actions.persist,
@@ -717,29 +741,57 @@ impl StartView {
             }));
     }
 
-    fn dispatch_search(&mut self, query: SearchQuery) {
-        for batch in (self.search)(query) {
-            self.model.accept_batch(batch);
-        }
+    fn close(&mut self) {
+        self.active_search = None;
+        self.model.close();
     }
 
     fn schedule_search(&mut self, cx: &mut Context<Self>) {
+        self.active_search = None;
         self.model
-            .commit_text(self.model.query.clone(), unix_time_ms());
-        cx.spawn(async move |this, cx| {
-            cx.background_spawn(async {
-                std::thread::sleep(Duration::from_millis(50));
-            })
-            .await;
-            this.update(cx, |this, cx| {
-                if let Some(query) = this.model.take_debounced_query(unix_time_ms()) {
-                    this.dispatch_search(query);
-                    cx.notify();
+            .commit_text(self.model.query.clone(), Instant::now());
+        let Some((due, _)) = self.model.pending_query else {
+            return;
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let task_cancelled = Arc::clone(&cancelled);
+        let search = self.search.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let background = cx.background_executor().clone();
+            background
+                .timer(due.saturating_duration_since(Instant::now()))
+                .await;
+            let Ok(Some(query)) = this.update(cx, |this, _| this.model.take_debounced_query(due))
+            else {
+                return;
+            };
+            let query = Arc::new(query);
+            let deadline = Instant::now() + SEARCH_TIMEOUT;
+            join_all(query.providers.iter().copied().map(|provider| {
+                let query = Arc::clone(&query);
+                let cancelled = Arc::clone(&task_cancelled);
+                let search = &search;
+                let background = &background;
+                let this = this.clone();
+                let mut cx = cx.clone();
+                async move {
+                    let batch = search
+                        .run(query, provider, cancelled, deadline, background)
+                        .await;
+                    this.update(&mut cx, |this, cx| {
+                        if this.model.accept_batch(batch) {
+                            cx.notify();
+                        }
+                    })
+                    .ok();
                 }
-            })
-            .ok();
-        })
-        .detach();
+            }))
+            .await;
+        });
+        self.active_search = Some(ActiveSearch {
+            cancelled,
+            _task: task,
+        });
     }
 
     fn activate_result(&mut self, result: SearchResult) {
@@ -832,6 +884,33 @@ impl StartView {
         let restart = self.power.clone();
         let shut_down = self.power.clone();
         let strings = StartStrings::current();
+        let search_status = if query_active {
+            let mut states = self.model.states.values();
+            if states
+                .clone()
+                .any(|state| *state == SearchProviderState::Pending)
+            {
+                Some(strings.searching.clone())
+            } else if states.any(|state| {
+                matches!(
+                    state,
+                    SearchProviderState::TimedOut
+                        | SearchProviderState::Failed
+                        | SearchProviderState::Unavailable
+                )
+            }) {
+                let message = if list_results.is_empty() {
+                    &strings.search_error
+                } else {
+                    &strings.search_partial
+                };
+                Some(message.trim_end_matches([' ', '·']).to_owned())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let high_contrast = std::env::var("SUPERDESKTOP_THEME")
             .is_ok_and(|value| value.eq_ignore_ascii_case("high-contrast"));
         let tokens = StartVisualTokens::new(high_contrast);
@@ -862,7 +941,7 @@ impl StartView {
                     match event.keystroke.key.as_str() {
                         "escape" => {
                             if !this.model.dismiss_power() {
-                                this.model.close();
+                                this.close();
                                 this.flush_window_size(window);
                                 dismiss_for_key(window, cx);
                             }
@@ -872,7 +951,7 @@ impl StartView {
                         "enter" => {
                             if let Some(result) = this.model.focused_result() {
                                 this.activate_result(result);
-                                this.model.close();
+                                this.close();
                                 this.flush_window_size(window);
                                 dismiss_for_key(window, cx);
                             }
@@ -1006,7 +1085,7 @@ impl StartView {
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.activate_result(activate_result.clone());
-                                            this.model.close();
+                                            this.close();
                                             this.flush_window_size(window);
                                             dismiss(window, cx);
                                         }))
@@ -1063,7 +1142,7 @@ impl StartView {
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.activate_result(activate_result.clone());
-                                            this.model.close();
+                                            this.close();
                                             this.flush_window_size(window);
                                             dismiss(window, cx);
                                         }))
@@ -1136,6 +1215,16 @@ impl StartView {
                                     strings.all_apps.clone()
                                 })),
                         )
+                        .when_some(search_status, |element, status| {
+                            element.child(
+                                div()
+                                    .id("start-search-status")
+                                    .role(gpui::Role::Status)
+                                    .text_size(px(12.))
+                                    .text_color(rgb(tokens.secondary_text))
+                                    .child(status),
+                            )
+                        })
                         .child(
                             div()
                                 .id("start-mode-results")
@@ -1176,7 +1265,7 @@ impl StartView {
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.activate_result(activate_result.clone());
-                                            this.model.close();
+                                            this.close();
                                             this.flush_window_size(window);
                                             dismiss(window, cx);
                                         }))
@@ -1216,7 +1305,10 @@ impl StartView {
                         div()
                             .id("start-account")
                             .role(gpui::Role::Button)
-                            .aria_label(format!("{} {account_name}", strings.account_prefix.clone()))
+                            .aria_label(format!(
+                                "{} {account_name}",
+                                strings.account_prefix.clone()
+                            ))
                             .tab_index(0)
                             .px_3()
                             .py_2()
@@ -1405,15 +1497,6 @@ fn settings_command(uri: &str, label: &str) -> CommandDescriptor {
         risk: shell_provider_protocol::CommandRisk::Normal,
         children: Vec::new(),
     }
-}
-
-fn unix_time_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX)
 }
 
 fn utf16_to_byte(text: &str, offset: usize) -> usize {
@@ -1642,9 +1725,14 @@ mod tests {
         start.open();
         start.composition_changed("設");
         assert_eq!(start.generation, 0);
-        start.commit_text("pending", 100);
-        assert!(start.take_debounced_query(149).is_none());
-        assert!(start.take_debounced_query(150).is_some());
+        let now = Instant::now();
+        start.commit_text("pending", now);
+        assert!(
+            start
+                .take_debounced_query(now + Duration::from_millis(49))
+                .is_none()
+        );
+        assert!(start.take_debounced_query(now + SEARCH_DEBOUNCE).is_some());
         let first = start.commit_query("term");
         let second = start.commit_query("terminal");
         assert!(second.generation > first.generation);
@@ -1672,6 +1760,36 @@ mod tests {
         assert_eq!(snapshot.recent_ids, vec!["terminal"]);
         start.close();
         assert!(!start.open);
+    }
+
+    #[test]
+    fn incremental_search_keeps_the_focused_result_when_new_matches_rank_higher() {
+        let mut start = StartModel::default();
+        start.open();
+        let query = start.commit_query("net");
+        start.accept_batch(SearchBatch {
+            generation: query.generation,
+            provider: SearchProvider::Settings,
+            state: SearchProviderState::Complete,
+            results: vec![result("settings", "Manage Network")],
+        });
+        start.accept_batch(SearchBatch {
+            generation: query.generation,
+            provider: SearchProvider::Files,
+            state: SearchProviderState::Complete,
+            results: vec![result("file", "Net")],
+        });
+        assert_eq!(start.results()[0].id, "file");
+        assert_eq!(start.focused_result().unwrap().id, "settings");
+        let now = Instant::now();
+        start.commit_text("other", now);
+        assert!(!start.accept_batch(SearchBatch {
+            generation: query.generation,
+            provider: SearchProvider::Applications,
+            state: SearchProviderState::Complete,
+            results: vec![result("stale", "Network")],
+        }));
+        assert!(start.results().is_empty());
     }
 
     #[test]

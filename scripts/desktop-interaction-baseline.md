@@ -23,3 +23,10 @@ snapshot and zero further snapshots across five idle seconds. Run the probe
 with `--subscribed-taskbar` to check initial delivery, idle traffic and clean
 shutdown. A separate Windows test creates, renames and destroys a private hidden
 window while checking that the inventory changes between full reconciliations.
+
+The Start search worker test holds the file provider busy for its entire
+two-second deadline. The settings batch was available after 1.77 ms on one
+Windows run and remained usable after the file provider timed out. That timing
+starts at background dispatch and excludes the 50 ms input debounce, icon
+loading and rendering. Run the test with
+`cargo test -p taskbar-ui --lib settings_arrive_while_files_wait -- --nocapture`.
