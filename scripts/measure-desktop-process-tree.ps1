@@ -109,6 +109,7 @@ $previousMs = $clock.Elapsed.TotalMilliseconds
 $startedUtc = [DateTime]::UtcNow
 $series = [Collections.Generic.List[object]]::new()
 $observedNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$peakProcessesByName = @{}
 for ($iteration = 0; $iteration -lt $Samples; $iteration++) {
     Start-Sleep -Milliseconds $IntervalMs
     $current = Get-TreeSample $roots
@@ -117,14 +118,19 @@ for ($iteration = 0; $iteration -lt $Samples; $iteration++) {
     $cpuMs = 0.0
     $privateBytes = 0L
     $workingSetBytes = 0L
+    $processesByName = @{}
     foreach ($id in $current.Keys) {
         $row = $current[$id]
         [void]$observedNames.Add($row.name)
+        $processesByName[$row.name] += 1
         if ($previous.ContainsKey($id) -and $previous[$id].startTicks -eq $row.startTicks) {
             $cpuMs += [Math]::Max(0, $row.cpuMs - $previous[$id].cpuMs)
         }
         $privateBytes += $row.privateBytes
         $workingSetBytes += $row.workingSetBytes
+    }
+    foreach ($name in $processesByName.Keys) {
+        $peakProcessesByName[$name] = [Math]::Max([int]$peakProcessesByName[$name], $processesByName[$name])
     }
     $series.Add([pscustomobject]@{
         intervalMs = [Math]::Round($elapsedMs, 2)
@@ -153,5 +159,6 @@ for ($iteration = 0; $iteration -lt $Samples; $iteration++) {
     p95PrivateBytes = Get-P95 $series.privateBytes
     p95WorkingSetBytes = Get-P95 $series.workingSetBytes
     peakProcessCount = ($series.processCount | Measure-Object -Maximum).Maximum
+    peakProcessesByName = $peakProcessesByName
     samples = $series.ToArray()
 } | ConvertTo-Json -Depth 5

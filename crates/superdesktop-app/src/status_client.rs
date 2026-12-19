@@ -49,8 +49,11 @@ impl SystemStatusClient {
         request: &SystemStatusHostRequest,
         timeout: Duration,
     ) -> Result<SystemStatusHostResponse, &'static str> {
-        if self.child.is_none() {
-            self.start(timeout)?;
+        if self.child.is_none()
+            && let Err(error) = self.start(timeout)
+        {
+            self.reset();
+            return Err(error);
         }
         let result = self.send(request, timeout);
         if result.is_err() {
@@ -230,6 +233,32 @@ mod tests {
         AudioStatus, ClockCalendarStatus, InputProfile, InputProfileKind, InputStatus,
         NetworkStatus, PowerStatus, StatusAvailability, SystemStatusTerminalKind,
     };
+
+    #[test]
+    #[ignore = "runs the native system status host as a private child"]
+    fn real_status_host_restarts_after_disconnect() {
+        let executable = std::env::var_os("SUPERDESKTOP_TEST_STATUS_HOST")
+            .map(PathBuf::from)
+            .expect("path to system-status-host.exe");
+        let mut client = SystemStatusClient::with_executable(executable);
+        let request = SystemStatusHostRequest::Snapshot;
+        let timeout = Duration::from_secs(3);
+        assert!(matches!(
+            client.request(&request, timeout),
+            Ok(SystemStatusHostResponse::Snapshot(_))
+        ));
+        let child = client.child.as_mut().expect("the live fixture host");
+        let retired = child.id();
+        child.kill().expect("terminate the fixture host");
+        child.wait().expect("collect the fixture host");
+        assert!(client.request(&request, timeout).is_err());
+        assert!(client.child.is_none());
+        assert!(matches!(
+            client.request(&request, timeout),
+            Ok(SystemStatusHostResponse::Snapshot(_))
+        ));
+        assert_ne!(client.child.as_ref().unwrap().id(), retired);
+    }
 
     fn snapshot(host: u64, generation: u64) -> SystemStatusSnapshot {
         SystemStatusSnapshot {

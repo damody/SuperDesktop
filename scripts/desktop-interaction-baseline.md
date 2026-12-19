@@ -151,3 +151,24 @@ before checking how the preview exits. The idle measurement is one series per
 build, with 13.48 and 14.62 seconds of samples respectively. Repeat the pair
 before attributing the CPU difference to a particular change. Reports and
 executable hashes are under `target/matched-perf-9d81ead2f6d04cd9bf6ecd3b8a7eae60`.
+
+### Shared system status host on 2026-12-20
+
+Two full release previews on the same Windows installation used identical
+provider binaries, the light theme, and separate fresh settings directories.
+Both exited cleanly after five seconds of warmup and 18 samples at 500 ms
+intervals. CPU percentages are relative to one logical core.
+
+| Idle measurement | `7bd0e437` | Shared status provider |
+| --- | ---: | ---: |
+| Peak system status processes | 2 | 1 |
+| Peak observed processes | 5 | 4 |
+| CPU mean | 30.44% | 14.71% |
+| CPU P95 | 54.62% | 26.34% |
+| P95 private memory | 565.8 MiB | 529.0 MiB |
+| P95 summed working set | 234.4 MiB | 218.9 MiB |
+
+Sample JSON is under `target/status-worker-perf-0eab9f6c81d34bfabdfa9dfe43552f46`.
+The Windows integration test `real_status_host_restarts_after_disconnect`
+also verified a fresh snapshot from a replacement process after terminating
+the host owned by the test.

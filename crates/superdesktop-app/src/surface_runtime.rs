@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -81,95 +81,36 @@ const HSHELL_RUDEAPPACTIVATED: u32 = 0x8004;
 const HSHELL_FLASH: u32 = 0x8006;
 const DEFAULT_FLASH_EDGES: u8 = 14;
 
+const MAX_QUEUED_STATUS_COMMANDS: usize = 32;
+
 #[derive(Clone)]
-struct VolumeCommandCoordinator {
-    desired: Arc<std::sync::atomic::AtomicU8>,
-    pending: Arc<AtomicBool>,
+struct SystemStatusCommands {
+    pending: Arc<Mutex<VecDeque<SystemStatusCommand>>>,
     wake: SyncSender<()>,
 }
 
-impl VolumeCommandCoordinator {
-    fn start() -> Result<Self, &'static str> {
-        let desired = Arc::new(std::sync::atomic::AtomicU8::new(0));
-        let pending = Arc::new(AtomicBool::new(false));
+impl SystemStatusCommands {
+    fn channel() -> (Self, mpsc::Receiver<()>) {
         let (wake, receiver) = mpsc::sync_channel(1);
-        let worker_desired = Arc::clone(&desired);
-        let worker_pending = Arc::clone(&pending);
-        std::thread::Builder::new()
-            .name("superdesktop-volume-command".into())
-            .spawn(move || {
-                let mut client = match SystemStatusClient::adjacent() {
-                    Ok(client) => client,
-                    Err(error) => {
-                        report_error("status:volume-worker", error);
-                        return;
-                    }
-                };
-                let mut reconciler = StatusReconciler::default();
-                while receiver.recv().is_ok() {
-                    loop {
-                        let volume_percent = worker_desired.load(Ordering::Acquire).min(100);
-                        if reconciler.snapshot().is_none() {
-                            match client.request(
-                                &SystemStatusHostRequest::Snapshot,
-                                Duration::from_millis(750),
-                            ) {
-                                Ok(snapshot) => {
-                                    reconciler.apply(snapshot);
-                                }
-                                Err(error) => {
-                                    report_error("status:volume-snapshot", error);
-                                }
-                            }
-                        }
-                        let result = execute_system_status_command(
-                            SystemStatusCommand::SetVolume { volume_percent },
-                            Duration::from_millis(1_000),
-                            &mut reconciler,
-                            |request, timeout| client.request(request, timeout),
-                            unix_time_ms,
-                        );
-                        if let Err(error) = result {
-                            report_error("status:volume-command", error.message());
-                            if error.provider_failed() {
-                                reconciler.provider_unavailable();
-                            }
-                        }
-                        worker_pending.store(false, Ordering::Release);
-                        let latest = worker_desired.load(Ordering::Acquire).min(100);
-                        if latest == volume_percent
-                            || worker_pending
-                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                                .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-            })
-            .map_err(|_| "status-volume-worker-spawn")?;
-        Ok(Self {
-            desired,
-            pending,
-            wake,
-        })
+        let pending = Arc::new(Mutex::new(VecDeque::new()));
+        (Self { pending, wake }, receiver)
     }
 
-    fn submit(&self, volume_percent: u8) {
-        self.desired
-            .store(volume_percent.min(100), Ordering::Release);
-        if self
-            .pending
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+    fn submit(&self, command: SystemStatusCommand) -> Result<(), &'static str> {
+        let mut pending = self.pending.lock().map_err(|_| "status-command-queue-poisoned")?;
+        if let (SystemStatusCommand::SetVolume { .. }, Some(last @ SystemStatusCommand::SetVolume { .. })) =
+            (&command, pending.back_mut())
         {
-            match self.wake.try_send(()) {
-                Ok(()) | Err(TrySendError::Full(())) => {}
-                Err(TrySendError::Disconnected(())) => {
-                    self.pending.store(false, Ordering::Release);
-                    report_error("status:volume-command", "volume worker is unavailable");
-                }
+            *last = command;
+        } else {
+            if pending.len() >= MAX_QUEUED_STATUS_COMMANDS {
+                return Err("status-command-queue-full");
             }
+            pending.push_back(command);
+        }
+        match self.wake.try_send(()) {
+            Ok(()) | Err(TrySendError::Full(())) => Ok(()),
+            Err(TrySendError::Disconnected(())) => Err("status-command-worker-unavailable"),
         }
     }
 }
@@ -3661,8 +3602,7 @@ where
 fn apply_system_status_action(
     action: SystemStatusAction,
     app: &mut App,
-    client: &Rc<RefCell<SystemStatusClient>>,
-    reconciler: &Rc<RefCell<StatusReconciler>>,
+    commands: &SystemStatusCommands,
     start_window: &Rc<RefCell<Option<gpui::WindowHandle<StartView>>>>,
 ) {
     if let SystemStatusAction::ActivateInputProfile(profile_id) = &action {
@@ -3682,24 +3622,31 @@ fn apply_system_status_action(
         }
         return;
     }
-    let restore_start_focus = matches!(&action, SystemStatusAction::ActivateInputProfile(_));
-    let command_timeout = if restore_start_focus {
-        Duration::from_millis(5_000)
-    } else {
-        Duration::from_millis(1_000)
-    };
-    let command = system_status_command(action);
-    let execution = {
-        let mut client = client.borrow_mut();
-        let mut reconciler = reconciler.borrow_mut();
-        execute_system_status_command(
-            command,
-            command_timeout,
-            &mut reconciler,
-            |request, timeout| client.request(request, timeout),
-            unix_time_ms,
-        )
-    };
+    let volume = matches!(action, SystemStatusAction::SetVolume(_));
+    match commands.submit(system_status_command(action)) {
+        Ok(()) if volume => trace_action("status:volume-coalesced"),
+        Ok(()) => {}
+        Err(error) => report_error("status:command-queue", error),
+    }
+}
+
+fn run_status_command(
+    command: SystemStatusCommand,
+    client: &mut SystemStatusClient,
+    reconciler: &mut StatusReconciler,
+) {
+    if reconciler.snapshot().is_none()
+        && let Ok(snapshot) = client.request(&SystemStatusHostRequest::Snapshot, Duration::from_millis(500))
+    {
+        reconciler.apply(snapshot);
+    }
+    let execution = execute_system_status_command(
+        command,
+        Duration::from_millis(1_000),
+        reconciler,
+        |request, timeout| client.request(request, timeout),
+        unix_time_ms,
+    );
     match execution {
         Ok(execution) => {
             if let SystemStatusHostResponse::Terminal(terminal) = &execution.response
@@ -3724,35 +3671,12 @@ fn apply_system_status_action(
         Err(failure) => {
             report_error("status:command", failure.message());
             if failure.provider_failed() {
-                reconciler.borrow_mut().provider_unavailable();
+                reconciler.provider_unavailable();
                 trace_action("status:command-provider-failed");
             } else {
                 trace_action("status:command-rejected");
             }
         }
-    }
-    if restore_start_focus && let Some(start) = *start_window.borrow() {
-        let _ = start.update(app, |_, window, cx| {
-            window.activate_window();
-            cx.notify();
-        });
-        trace_action("start:ime-focus-restored");
-    }
-}
-
-fn apply_system_status_action_or_queue_volume(
-    action: SystemStatusAction,
-    app: &mut App,
-    client: &Rc<RefCell<SystemStatusClient>>,
-    reconciler: &Rc<RefCell<StatusReconciler>>,
-    start_window: &Rc<RefCell<Option<gpui::WindowHandle<StartView>>>>,
-    volume: &VolumeCommandCoordinator,
-) {
-    if let SystemStatusAction::SetVolume(volume_percent) = action {
-        volume.submit(volume_percent);
-        trace_action("status:volume-coalesced");
-    } else {
-        apply_system_status_action(action, app, client, reconciler, start_window);
     }
 }
 
@@ -3913,16 +3837,17 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     };
     let notification_client = Rc::new(RefCell::new(initial_notification_client));
     let notification_snapshot = Rc::new(RefCell::new(initial_notification_snapshot));
-    let status_client = Rc::new(RefCell::new(SystemStatusClient::adjacent()?));
-    let volume_commands = VolumeCommandCoordinator::start()?;
+    let mut status_client = SystemStatusClient::adjacent()?;
+    let (status_commands, status_wake) = SystemStatusCommands::channel();
     let taskbar_state_reconciler = Rc::new(RefCell::new(TaskbarStateReconciler::default()));
     let status_reconciler = Rc::new(RefCell::new(StatusReconciler::default()));
-    if let Ok(response) = status_client.borrow_mut().request(
+    if let Ok(response) = status_client.request(
         &SystemStatusHostRequest::Snapshot,
         Duration::from_millis(750),
     ) {
         status_reconciler.borrow_mut().apply(response);
     }
+    let mut worker_status = status_reconciler.borrow().clone();
     let settings_store = Rc::new(RefCell::new(settings_store));
     let settings_target = Rc::new(settings_target);
     let persisted_settings = Rc::new(RefCell::new(persisted_settings));
@@ -3950,42 +3875,83 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             let provider_refresh_stop = Arc::new(AtomicBool::new(false));
             let provider_batch_for_worker = Arc::clone(&provider_refresh_batch);
             let provider_stop_for_worker = Arc::clone(&provider_refresh_stop);
+            let commands_for_worker = Arc::clone(&status_commands.pending);
             let provider_refresh_worker = Rc::new(RefCell::new(
                 std::thread::Builder::new()
                     .name("superdesktop-provider-refresh".into())
                     .spawn(move || {
-                        let mut status = SystemStatusClient::adjacent().ok();
-                        let mut taskbar =
-                            shell.then(TaskbarStateClient::adjacent).and_then(Result::ok);
-                        let mut tick = 0u8;
+                        // Taskbar updates must remain available while a status command waits
+                        // for Windows to apply a network or audio operation.
+                        let taskbar_worker = if shell {
+                            let batch = Arc::clone(&provider_batch_for_worker);
+                            let stop = Arc::clone(&provider_stop_for_worker);
+                            std::thread::Builder::new()
+                                .name("superdesktop-taskbar-provider".into())
+                                .spawn(move || {
+                                    let Ok(mut client) = TaskbarStateClient::adjacent() else {
+                                        return;
+                                    };
+                                    while !stop.load(Ordering::Acquire) {
+                                        if let Some(result) = client.take_update()
+                                            && let Ok(mut batch) = batch.lock()
+                                        {
+                                            batch.taskbar = Some(result.map_err(ToOwned::to_owned));
+                                        }
+                                        std::thread::sleep(Duration::from_millis(50));
+                                    }
+                                })
+                                .ok()
+                        } else {
+                            None
+                        };
+                        let interval = Duration::from_millis(500);
+                        let mut next_status = Instant::now() + interval;
                         while !provider_stop_for_worker.load(Ordering::Acquire) {
-                            tick = tick.wrapping_add(1);
-                            let status_result = tick.is_multiple_of(10).then(|| {
-                                status
-                                    .as_mut()
-                                    .ok_or_else(|| "status-refresh-unavailable".into())
-                                    .and_then(|client| {
-                                        client
-                                            .request(
-                                                &SystemStatusHostRequest::Snapshot,
-                                                Duration::from_millis(250),
-                                            )
-                                            .map_err(ToOwned::to_owned)
-                                    })
-                            });
-                            let taskbar_result = taskbar
-                                .as_mut()
-                                .and_then(TaskbarStateClient::take_update)
-                                .map(|result| result.map_err(ToOwned::to_owned));
-                            if let Ok(mut batch) = provider_batch_for_worker.lock() {
-                                if let Some(result) = status_result {
-                                    batch.status = Some(result);
+                            let command = commands_for_worker
+                                .lock()
+                                .ok()
+                                .and_then(|mut queue| queue.pop_front());
+                            let handled_command = command.is_some();
+                            let status_result = if let Some(command) = command {
+                                run_status_command(command, &mut status_client, &mut worker_status);
+                                next_status = Instant::now() + interval;
+                                Some(
+                                    worker_status.snapshot().cloned()
+                                        .map(SystemStatusHostResponse::Snapshot)
+                                        .ok_or_else(|| "status-command-provider-unavailable".into()),
+                                )
+                            } else if Instant::now() >= next_status {
+                                let result = status_client.request(
+                                    &SystemStatusHostRequest::Snapshot,
+                                    Duration::from_millis(250),
+                                );
+                                next_status = Instant::now() + interval;
+                                match &result {
+                                    Ok(response) => {
+                                        worker_status.apply(response.clone());
+                                    }
+                                    Err(_) => {
+                                        worker_status.provider_unavailable();
+                                    }
                                 }
-                                if let Some(result) = taskbar_result {
-                                    batch.taskbar = Some(result);
-                                }
+                                Some(result.map_err(ToOwned::to_owned))
+                            } else {
+                                None
+                            };
+                            if let Some(result) = status_result
+                                && let Ok(mut batch) = provider_batch_for_worker.lock()
+                            {
+                                batch.status = Some(result);
                             }
-                            std::thread::sleep(Duration::from_millis(50));
+                            if !handled_command
+                                && matches!(status_wake.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Disconnected))
+                            {
+                                break;
+                            }
+                        }
+                        provider_stop_for_worker.store(true, Ordering::Release);
+                        if let Some(worker) = taskbar_worker {
+                            let _ = worker.join();
                         }
                     })
                     .ok(),
@@ -4330,9 +4296,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     Rc::clone(&notification_overflow_window);
                 let notification_overflow_monitor = taskbar_monitor.clone();
                 let status_for_taskbar = Rc::clone(&status_reconciler);
-                let status_client_for_taskbar = Rc::clone(&status_client);
-                let status_commands_for_taskbar = Rc::clone(&status_reconciler);
-                let volume_commands_for_taskbar = volume_commands.clone();
+                let status_commands_for_taskbar = status_commands.clone();
                 let system_flyout_window = Rc::new(RefCell::new(None::<(
                     SystemFlyoutKind,
                     gpui::WindowHandle<SystemFlyoutView>,
@@ -4343,8 +4307,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let system_flyout_monitor = taskbar_monitor.clone();
                 let system_flyout_settings = Rc::clone(&persisted_settings);
                 let system_flyout_status = Rc::clone(&status_reconciler);
-                let system_flyout_client = Rc::clone(&status_client);
-                let system_flyout_volume = volume_commands.clone();
+                let system_flyout_commands = status_commands.clone();
                 let system_flyout_start = Rc::clone(&start_window);
                 let system_context_window = Rc::new(RefCell::new(None::<(
                     SystemControlContextKind,
@@ -4357,8 +4320,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let system_context_generation_for_taskbar = Rc::clone(&system_context_generation);
                 let system_context_monitor = taskbar_monitor.clone();
                 let system_context_settings = Rc::clone(&persisted_settings);
-                let system_context_status_client = Rc::clone(&status_client);
-                let system_context_status = Rc::clone(&status_reconciler);
+                let system_context_commands = status_commands.clone();
                 let system_context_start = Rc::clone(&start_window);
                 let context_window_for_taskbar = Rc::clone(&taskbar_context_window);
                 let settings_window_for_context = Rc::clone(&taskbar_settings_window);
@@ -5456,13 +5418,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 }
                             }),
                             system_status: Rc::new(move |action, app| {
-                                apply_system_status_action_or_queue_volume(
+                                apply_system_status_action(
                                     action,
                                     app,
-                                    &status_client_for_taskbar,
                                     &status_commands_for_taskbar,
                                     &start_window_for_status,
-                                    &volume_commands_for_taskbar,
                                 );
                             }),
                             system_flyout: Rc::new(move |kind, app| {
@@ -5487,8 +5447,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     apply_system_status_action(
                                         SystemStatusAction::RefreshWifi,
                                         app,
-                                        &system_flyout_client,
-                                        &system_flyout_status,
+                                        &system_flyout_commands,
                                         &system_flyout_start,
                                     );
                                 }
@@ -5505,10 +5464,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         _ => None,
                                     })
                                     .unwrap_or(1);
-                                let action_client = Rc::clone(&system_flyout_client);
-                                let action_status = Rc::clone(&system_flyout_status);
+                                let action_commands = system_flyout_commands.clone();
                                 let action_start = Rc::clone(&system_flyout_start);
-                                let action_volume = system_flyout_volume.clone();
                                 let center_client = Rc::clone(&notification_client_for_center);
                                 let center_snapshot = Rc::clone(&notification_snapshot_for_center);
                                 let dismiss_slot =
@@ -5538,13 +5495,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 notifications,
                                                 presentation,
                                                 Rc::new(move |action, app| {
-                                                    apply_system_status_action_or_queue_volume(
+                                                    apply_system_status_action(
                                                         action,
                                                         app,
-                                                        &action_client,
-                                                        &action_status,
+                                                        &action_commands,
                                                         &action_start,
-                                                        &action_volume,
                                                     );
                                                 }),
                                                 Rc::new(move |action, _| {
@@ -5622,8 +5577,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     .saturating_add(1);
                                 system_context_generation_for_taskbar.set(generation);
                                 let dismiss_slot = Rc::clone(&system_context_window_for_taskbar);
-                                let action_client = Rc::clone(&system_context_status_client);
-                                let action_status = Rc::clone(&system_context_status);
+                                let action_commands = system_context_commands.clone();
                                 let action_start = Rc::clone(&system_context_start);
                                 let system_context_topmost = Rc::new(Cell::new(false));
                                 let system_context_topmost_for_open =
@@ -5653,8 +5607,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                         apply_system_status_action(
                                                             SystemStatusAction::OpenLanguagePreferences,
                                                             app,
-                                                            &action_client,
-                                                            &action_status,
+                                                            &action_commands,
                                                             &action_start,
                                                         );
                                                         trace_action("status:input-context-language-preferences");
@@ -5921,7 +5874,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let refresh_foreground = cx.foreground_executor().clone();
                 let refresh_app = cx.to_async();
                 let refresh_status_reconciler = Rc::clone(&status_reconciler);
-                let refresh_status_client = Rc::clone(&status_client);
+                let refresh_status_commands = status_commands.clone();
                 let refresh_hotkey_start_window =
                     Rc::new(RefCell::new(None::<gpui::WindowHandle<StartView>>));
                 let refresh_taskbar_state_reconciler = Rc::clone(&taskbar_state_reconciler);
@@ -6193,8 +6146,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                         profile_id,
                                                     ),
                                                     app,
-                                                    &refresh_status_client,
-                                                    &refresh_status_reconciler,
+                                                    &refresh_status_commands,
                                                     &refresh_hotkey_start_window,
                                                 );
                                                 trace_action("shell-hotkey:cycle-input");
@@ -7592,9 +7544,9 @@ mod live_parity_tests {
         let production = source.split("#[cfg(test)]").next().unwrap_or(source);
         assert_eq!(
             production.matches("SystemStatusClient::adjacent()").count(),
-            3
+            1
         );
-        assert!(production.contains("superdesktop-volume-command"));
+        assert!(production.contains("run_status_command(command, &mut status_client"));
         assert!(production.contains("status:volume-coalesced"));
         assert!(production.contains("superdesktop-provider-refresh"));
         assert!(production.contains("status:restart-capacity-exhausted"));
@@ -7605,6 +7557,30 @@ mod live_parity_tests {
             .and_then(|tail| tail.split("rendered: Rc::new").next())
             .expect("owned system flyout callback");
         assert!(!callback.contains("if shell"));
+    }
+
+    #[test]
+    fn status_queue_coalesces_volume_without_reordering_other_commands() {
+        use super::{MAX_QUEUED_STATUS_COMMANDS, SystemStatusCommands};
+
+        let (commands, wake) = SystemStatusCommands::channel();
+        commands.submit(SystemStatusCommand::SetVolume { volume_percent: 10 }).unwrap();
+        commands.submit(SystemStatusCommand::SetVolume { volume_percent: 20 }).unwrap();
+        commands.submit(SystemStatusCommand::SetMute { muted: true }).unwrap();
+        commands.submit(SystemStatusCommand::SetVolume { volume_percent: 30 }).unwrap();
+        assert!(wake.try_recv().is_ok());
+        assert!(wake.try_recv().is_err());
+        let mut pending = commands.pending.lock().unwrap();
+        assert_eq!(pending.drain(..).collect::<Vec<_>>(), vec![
+            SystemStatusCommand::SetVolume { volume_percent: 20 },
+            SystemStatusCommand::SetMute { muted: true },
+            SystemStatusCommand::SetVolume { volume_percent: 30 },
+        ]);
+        drop(pending);
+        for _ in 0..MAX_QUEUED_STATUS_COMMANDS {
+            commands.submit(SystemStatusCommand::RefreshWifi).unwrap();
+        }
+        assert_eq!(commands.submit(SystemStatusCommand::SetVolume { volume_percent: 100 }), Err("status-command-queue-full"));
     }
 
     #[test]
@@ -8860,7 +8836,7 @@ mod live_parity_tests {
             "taskbar_context: Rc::new",
             "TaskbarContextView::new",
             "TaskbarSettingsView::new",
-            "current.revision != base_revision",
+            "effect.apply_to(&mut updated)?",
             "save_store.borrow_mut().save",
             "taskbar:settings-saved",
             "launch_task_manager()",
