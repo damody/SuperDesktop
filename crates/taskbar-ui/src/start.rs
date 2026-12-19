@@ -16,10 +16,11 @@ use std::time::{Duration, Instant};
 
 use futures::future::join_all;
 use gpui::{
-    AppContext, Bounds, Context, DispatchPhase, ElementInputHandler, EntityInputHandler,
+    AppContext, Bounds, ContentMask, Context, DispatchPhase, ElementInputHandler, EntityInputHandler,
     FocusHandle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ObjectFit, ParentElement, Pixels, Render, RenderImage, ScrollHandle,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, UTF16Selection, Window,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, TextAlign, UTF16Selection,
+    Window,
     canvas, div, fill, img, point, prelude::FluentBuilder as _, px, rgb, size,
 };
 use shell_provider_protocol::SearchCategory;
@@ -660,6 +661,9 @@ struct StartVisualTokens {
     focus: u32,
 }
 
+const START_PANEL_PADDING: f32 = 16.0;
+const START_BACK_HEADER_HEIGHT: f32 = 40.0;
+
 impl StartVisualTokens {
     const fn new(high_contrast: bool) -> Self {
         if high_contrast {
@@ -867,6 +871,8 @@ pub struct StartView {
     resize: Rc<dyn Fn(u16, u16) -> bool>,
     resize_limits: StartResizeLimits,
     focus: FocusHandle,
+    search_caret: Rc<Cell<Option<Bounds<Pixels>>>>,
+    composition_cursor: Option<usize>,
     home_scroll: ScrollHandle,
     results_scroll: ScrollHandle,
     scrollbar_drag: Rc<Cell<Option<Pixels>>>,
@@ -911,6 +917,8 @@ impl StartView {
             resize: actions.resize,
             resize_limits: actions.resize_limits,
             focus: cx.focus_handle(),
+            search_caret: Rc::default(),
+            composition_cursor: None,
             home_scroll: ScrollHandle::new(),
             results_scroll: ScrollHandle::new(),
             scrollbar_drag: Rc::default(),
@@ -1031,6 +1039,77 @@ impl StartView {
         cx.notify();
     }
 
+    fn back_to_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.show_home();
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn search_cursor_utf16(&self) -> usize {
+        let committed = self.model.query.encode_utf16().count();
+        let marked = self.model.composition.encode_utf16().count();
+        committed + self.composition_cursor.unwrap_or(marked).min(marked)
+    }
+
+    fn render_search_text(
+        &self,
+        placeholder: String,
+        tokens: StartVisualTokens,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let text =
+            format!("{}{}", self.model.query, self.model.composition).replace(['\r', '\n'], " ");
+        let empty = text.is_empty();
+        let caret_index = utf16_to_byte(&text, self.search_cursor_utf16());
+        let display = if empty { placeholder } else { text };
+        let input_entity = cx.entity();
+        let input_focus = self.focus.clone();
+        let caret_bounds = self.search_caret.clone();
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                let text_style = window.text_style();
+                let font_size = text_style.font_size.to_pixels(window.rem_size());
+                let run = text_style.to_run(display.len());
+                let line = window
+                    .text_system()
+                    .shape_line(display.into(), font_size, &[run], None);
+                let line_height = window.line_height().min(bounds.size.height);
+                let y = bounds.top() + (bounds.size.height - line_height) / 2.0;
+                let width = px(1.5).min(bounds.size.width);
+                let caret_x = if empty {
+                    px(0.0)
+                } else {
+                    line.x_for_index(caret_index)
+                };
+                let available_width = bounds.size.width - width;
+                let scroll_x = (caret_x - available_width).max(px(0.0));
+                let caret = Bounds {
+                    origin: point(bounds.left() + caret_x - scroll_x, y),
+                    size: size(width, line_height),
+                };
+                caret_bounds.set(Some(caret));
+                window.handle_input(
+                    &input_focus,
+                    ElementInputHandler::new(bounds, input_entity),
+                    cx,
+                );
+                let draw_caret = input_focus.is_focused(window) && window.is_window_active();
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    let placeholder_gap = if empty && draw_caret { px(3.0) } else { px(0.0) };
+                    let origin = point(bounds.left() - scroll_x + placeholder_gap, y);
+                    let _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
+                    if draw_caret {
+                        window.paint_quad(fill(caret, rgb(tokens.text)));
+                    }
+                });
+            },
+        )
+        .flex_1()
+        .min_w_0()
+        .h_full()
+    }
+
     pub fn with_categories(mut self, show_categories: bool) -> Self {
         self.show_categories = show_categories;
         self
@@ -1067,10 +1146,11 @@ impl StartView {
             .detach();
         }));
         self.activation_subscription =
-            Some(cx.observe_window_activation(window, |this, window, _| {
+            Some(cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
                     this.flush_window_size(window);
                 }
+                cx.notify();
             }));
     }
 
@@ -1222,7 +1302,6 @@ impl StartView {
             window.focus(&self.focus, cx);
         }
         let query = self.model.query.clone();
-        let composition = self.model.composition.clone();
         let query_active = !query.trim().is_empty();
         let home_active = !query_active && self.model.page == StartPage::Home;
         let all_apps_active = !query_active && !home_active;
@@ -1277,8 +1356,6 @@ impl StartView {
         let list_icons = icons;
         let focused_id = self.model.focused_result().map(|result| result.id);
         let dismiss_for_key = self.dismiss.clone();
-        let input_entity = cx.entity();
-        let input_focus = self.focus.clone();
         let account_activate = self.activate.clone();
         let power_open = self.model.power_open;
         let sign_out = self.power.clone();
@@ -1323,10 +1400,8 @@ impl StartView {
             .id("windows11-start-surface")
             .role(gpui::Role::Dialog)
             .aria_label(strings.start)
-            .tab_index(0)
-            .track_focus(&self.focus)
             .size_full()
-            .p_4()
+            .p(px(START_PANEL_PADDING))
             .flex()
             .flex_col()
             .gap_3()
@@ -1388,6 +1463,8 @@ impl StartView {
                     .id("start-search-input")
                     .role(gpui::Role::TextInput)
                     .aria_label(strings.search_placeholder.clone())
+                    .track_focus(&self.focus)
+                    .tab_index(0)
                     .h(px(44.))
                     .px_3()
                     .flex_none()
@@ -1404,26 +1481,8 @@ impl StartView {
                     .on_click(cx.listener(|this, _, window, cx| {
                         window.focus(&this.focus, cx);
                     }))
-                    .child(div().mr_2().text_size(px(16.)).child("⌕"))
-                    .child(
-                        canvas(
-                            |bounds, _, _| bounds,
-                            move |bounds, _, window, cx| {
-                                window.handle_input(
-                                    &input_focus,
-                                    ElementInputHandler::new(bounds, input_entity),
-                                    cx,
-                                );
-                            },
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
-                    .child(if query.is_empty() && composition.is_empty() {
-                        strings.search_placeholder.to_owned()
-                    } else {
-                        format!("{query}{composition}")
-                    }),
+                    .child(div().mr_2().flex_none().text_size(px(16.)).child("⌕"))
+                    .child(self.render_search_text(strings.search_placeholder, tokens, cx)),
             )
             .when(home_active, |root| {
                 root.child(
@@ -1624,6 +1683,14 @@ impl StartView {
                 )
             })
             .when(!home_active, |root| {
+                let title = if query_active {
+                    strings.search_results.clone()
+                } else if let StartPage::Category(category) = self.model.page {
+                    category.label(catalog)
+                } else {
+                    strings.all_apps.clone()
+                };
+                let edge = px(START_PANEL_PADDING + 1.0);
                 root.child(
                     div()
                         .id(if query_active {
@@ -1636,42 +1703,57 @@ impl StartView {
                         .flex()
                         .flex_col()
                         .gap_2()
+                        .relative()
                         .child(
                             div()
+                                .id(if all_apps_active {
+                                    "start-back-home"
+                                } else {
+                                    "start-results-title"
+                                })
                                 .flex()
+                                .flex_none()
                                 .items_center()
                                 .gap_2()
-                                .when(all_apps_active, |element| {
-                                    element.child(
-                                        div()
-                                            .id("start-back-home")
-                                            .role(gpui::Role::Button)
-                                            .aria_label(strings.back_to_pinned)
-                                            .tab_index(0)
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .bg(rgb(tokens.subtle_surface))
-                                            .cursor_pointer()
-                                            .hover(move |style| style.bg(rgb(tokens.hover)))
-                                            .active(move |style| style.bg(rgb(tokens.pressed)))
-                                            .focus_visible(move |style| {
-                                                style.border_2().border_color(rgb(tokens.focus))
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.model.show_home();
-                                                cx.notify();
-                                            }))
-                                            .child("‹"),
-                                    )
+                                .when(all_apps_active, |header| {
+                                    header
+                                        .role(gpui::Role::Button)
+                                        .aria_label(strings.back_to_pinned)
+                                        .tab_index(0)
+                                        .mx(-edge)
+                                        .px(edge)
+                                        .h(px(START_BACK_HEADER_HEIGHT))
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .hover(move |style| style.bg(rgb(tokens.hover)))
+                                        .active(move |style| style.bg(rgb(tokens.pressed)))
+                                        .focus_visible(move |style| {
+                                            style.border_2().border_color(rgb(tokens.focus))
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.back_to_home(window, cx);
+                                        }))
+                                        .on_key_down(cx.listener(
+                                            |this, event: &gpui::KeyDownEvent, window, cx| {
+                                                if matches!(
+                                                    event.keystroke.key.as_str(),
+                                                    "enter" | "space"
+                                                ) {
+                                                    this.back_to_home(window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_md()
+                                                .bg(rgb(tokens.subtle_surface))
+                                                .child("‹"),
+                                        )
                                 })
-                                .child(div().text_size(px(18.)).child(if query_active {
-                                    strings.search_results.clone()
-                                } else if let StartPage::Category(category) = self.model.page {
-                                    category.label(catalog)
-                                } else {
-                                    strings.all_apps.clone()
-                                })),
+                                .child(div().text_size(px(18.)).child(title)),
                         )
                         .when_some(search_status, |element, status| {
                             element.child(
@@ -1750,7 +1832,23 @@ impl StartView {
                                         tokens,
                                     )
                                 }),
-                        ),
+                        )
+                        .when(all_apps_active, |element| {
+                            element.child(
+                                div()
+                                    .id("start-back-home-edge")
+                                    .absolute()
+                                    .top(px(START_BACK_HEADER_HEIGHT))
+                                    .bottom_0()
+                                    .left(-edge)
+                                    .w(edge)
+                                    .cursor_pointer()
+                                    .hover(move |style| style.bg(rgb(tokens.subtle_surface)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.back_to_home(window, cx);
+                                    })),
+                            )
+                        }),
                 )
             })
             .child(
@@ -2016,8 +2114,7 @@ impl EntityInputHandler for StartView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let cursor =
-            self.model.query.encode_utf16().count() + self.model.composition.encode_utf16().count();
+        let cursor = self.search_cursor_utf16();
         Some(UTF16Selection {
             range: cursor..cursor,
             reversed: false,
@@ -2038,6 +2135,7 @@ impl EntityInputHandler for StartView {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.composition_cursor = None;
         if !self.model.composition.is_empty() {
             self.model
                 .query
@@ -2054,6 +2152,7 @@ impl EntityInputHandler for StartView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.composition_cursor = None;
         self.model.composition.clear();
         let maximum = self.model.query.encode_utf16().count();
         replace_utf16(
@@ -2069,7 +2168,7 @@ impl EntityInputHandler for StartView {
         &mut self,
         range: Option<Range<usize>>,
         new_text: &str,
-        _new_selected_range: Option<Range<usize>>,
+        new_selected_range: Option<Range<usize>>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2083,6 +2182,7 @@ impl EntityInputHandler for StartView {
                 );
             }
         }
+        self.composition_cursor = new_selected_range.map(|range| range.end);
         self.model.composition_changed(new_text);
         cx.notify();
     }
@@ -2094,7 +2194,7 @@ impl EntityInputHandler for StartView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        Some(element_bounds)
+        self.search_caret.get().or(Some(element_bounds))
     }
 
     fn character_index_for_point(

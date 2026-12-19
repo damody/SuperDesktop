@@ -7368,7 +7368,13 @@ mod live_parity_tests {
         assert!(source.contains("SystemStatusAction::ActivateInputProfile"));
         assert!(source.contains("let _ = start.update(app"));
         assert!(source.contains("window.activate_window();"));
-        assert!(start.contains("let composition = self.model.composition.clone();"));
+        let search_text = start
+            .split("fn render_search_text")
+            .nth(1)
+            .and_then(|tail| tail.split("pub fn with_categories").next())
+            .expect("Start search text rendering");
+        assert!(search_text.contains("self.model.composition"));
+        assert!(search_text.contains("self.search_cursor_utf16()"));
         let status_callback = source
             .split("system_status: Rc::new")
             .nth(1)
