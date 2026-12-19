@@ -255,6 +255,7 @@ const fn setting_glyph(id: TaskbarSettingId) -> &'static str {
         TaskbarSettingId::Search => "⌕",
         TaskbarSettingId::TaskView => "▣",
         TaskbarSettingId::StartCategories => "▦",
+        TaskbarSettingId::LauncherShortcut => "⌨",
         TaskbarSettingId::Widgets => "▦",
         TaskbarSettingId::PenMenu => "✎",
         TaskbarSettingId::TouchKeyboard => "⌨",
@@ -525,6 +526,7 @@ pub enum TaskbarSettingsSection {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TaskbarSettingId {
     Search,
+    LauncherShortcut,
     TaskView,
     StartCategories,
     Widgets,
@@ -661,6 +663,15 @@ impl TaskbarSettingsModel {
                 "Start app categories",
                 "Show application groups on the Start home page",
                 on_off(s.start_categories),
+                true,
+                None,
+            ),
+            row(
+                TaskbarSettingId::LauncherShortcut,
+                TaskbarSettingsSection::Items,
+                "Launcher shortcut",
+                "Press Ctrl+Alt+Space to focus Start search while SuperDesktop is the Windows shell",
+                on_off(s.launcher_shortcut_enabled),
                 true,
                 None,
             ),
@@ -821,6 +832,9 @@ impl TaskbarSettingsModel {
             TaskbarSettingId::StartCategories => {
                 candidate.start_categories = !candidate.start_categories;
             }
+            TaskbarSettingId::LauncherShortcut => {
+                candidate.launcher_shortcut_enabled = !candidate.launcher_shortcut_enabled;
+            }
             TaskbarSettingId::Labels => candidate.show_labels = !candidate.show_labels,
             TaskbarSettingId::CombineGroups => candidate.combine_groups = !candidate.combine_groups,
             TaskbarSettingId::Previews => candidate.previews_enabled = !candidate.previews_enabled,
@@ -890,6 +904,7 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
         TaskbarSettingId::Search => catalog.t("desktop-setting-search"),
         TaskbarSettingId::TaskView => catalog.t("desktop-setting-task-view"),
         TaskbarSettingId::StartCategories => catalog.t("desktop-setting-start-categories"),
+        TaskbarSettingId::LauncherShortcut => catalog.t("desktop-setting-launcher-shortcut"),
         TaskbarSettingId::Widgets => catalog.t("desktop-setting-widgets"),
         TaskbarSettingId::PenMenu => catalog.t("desktop-setting-pen-menu"),
         TaskbarSettingId::TouchKeyboard => catalog.t("desktop-setting-touch-keyboard"),
@@ -909,6 +924,7 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
         TaskbarSettingId::Search => catalog.t("desktop-setting-search-help"),
         TaskbarSettingId::TaskView => catalog.t("desktop-setting-task-view-help"),
         TaskbarSettingId::StartCategories => catalog.t("desktop-setting-start-categories-help"),
+        TaskbarSettingId::LauncherShortcut => catalog.t("desktop-setting-launcher-shortcut-help"),
         TaskbarSettingId::Widgets => catalog.t("desktop-setting-widgets-help"),
         TaskbarSettingId::PenMenu => catalog.t("desktop-setting-pen-menu-help"),
         TaskbarSettingId::TouchKeyboard => catalog.t("desktop-setting-touch-keyboard-help"),
@@ -1578,6 +1594,30 @@ mod tests {
                 .unwrap()
                 .value,
             "Off"
+        );
+    }
+
+    #[test]
+    fn launcher_shortcut_is_saved_as_an_opt_in() {
+        let mut model = TaskbarSettingsModel::new(TaskbarSettings::default(), 1);
+        let Some(TaskbarSettingsEffect::Save {
+            candidate,
+            base_revision,
+        }) = model.activate(TaskbarSettingId::LauncherShortcut)
+        else {
+            panic!("expected a save effect");
+        };
+        assert_eq!(base_revision, 1);
+        assert!(candidate.launcher_shortcut_enabled);
+        model.apply_saved(candidate, 2);
+        assert_eq!(
+            model
+                .rows()
+                .into_iter()
+                .find(|row| row.id == TaskbarSettingId::LauncherShortcut)
+                .unwrap()
+                .value,
+            "On"
         );
     }
 

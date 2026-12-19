@@ -3795,6 +3795,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
         .load(&settings_target)
         .map_err(|_| "settings-store-load")?
         .settings;
+    if let Some(hotkeys) = shell_hotkeys.as_ref() {
+        hotkeys.set_launcher_shortcut_enabled(persisted_settings.taskbar.launcher_shortcut_enabled);
+    }
     let active_locale = resolve_desktop_locale(
         std::env::var("SUPERDESKTOP_LOCALE").ok().as_deref(),
         persisted_settings.locale,
@@ -5906,6 +5909,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let mut next_monitor_refresh = Instant::now();
                         loop {
                             refresh_background.timer(Duration::from_millis(50)).await;
+                            if let Some(hotkeys) = refresh_shell_hotkeys.as_ref() {
+                                hotkeys.set_launcher_shortcut_enabled(
+                                    refresh_settings.borrow().taskbar.launcher_shortcut_enabled,
+                                );
+                            }
                             let shell_hotkey_action = refresh_shell_hotkeys
                                 .as_ref()
                                 .as_ref()

@@ -23,7 +23,7 @@ use windows::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LSHIFT, VK_LWIN, VK_MENU,
-            VK_RSHIFT, VK_RWIN, VK_SHIFT,
+            VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
         },
         Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, ShellExecuteExW},
         WindowsAndMessaging::{
@@ -176,6 +176,7 @@ impl ShellHotkeyAction {
 }
 
 static ACTIVE_KEY: AtomicU32 = AtomicU32::new(0);
+static LAUNCHER_SHORTCUT_ENABLED: AtomicBool = AtomicBool::new(false);
 static WINDOWS_KEY_GESTURE: AtomicU32 = AtomicU32::new(0);
 static TRACKED_MODIFIERS: AtomicU32 = AtomicU32::new(0);
 static REQUESTED: AtomicU32 = AtomicU32::new(0);
@@ -371,15 +372,27 @@ fn reduce_shell_hotkey(
     alt: bool,
     shift: bool,
     active_key: u32,
+    launcher_shortcut_enabled: bool,
 ) -> (bool, Option<ShellHotkeyAction>, u32) {
-    if key_down
-        && windows_down
-        && let Some(action) = action_for_key(vk_code, control, alt, shift)
-    {
-        return (true, (active_key != vk_code).then_some(action), vk_code);
+    if active_key == vk_code && active_key != 0 {
+        if key_up {
+            return (true, None, 0);
+        }
+        if key_down {
+            return (true, None, active_key);
+        }
     }
-    if key_up && active_key == vk_code {
-        return (true, None, 0);
+    if key_down {
+        let action = if windows_down {
+            action_for_key(vk_code, control, alt, shift)
+        } else if launcher_shortcut_enabled && vk_code == VK_SPACE && control && alt && !shift {
+            Some(ShellHotkeyAction::OpenSearch)
+        } else {
+            None
+        };
+        if let Some(action) = action {
+            return (true, Some(action), vk_code);
+        }
     }
     (false, None, active_key)
 }
@@ -540,6 +553,10 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             alt,
             shift,
             active_key,
+            LAUNCHER_SHORTCUT_ENABLED.load(Ordering::Acquire)
+                && event.vkCode == VK_SPACE
+                // AltGr can appear as Ctrl+Right Alt on some keyboard layouts.
+                && unsafe { GetAsyncKeyState(i32::from(VK_RMENU.0)) } >= 0,
         );
         ACTIVE_KEY.store(next_key, Ordering::Release);
         if let Some(request) = windows_request.or(chord_request) {
@@ -562,6 +579,7 @@ impl ShellHotkeys {
     pub fn start() -> Result<Self, String> {
         REQUESTED.store(0, Ordering::Release);
         ACTIVE_KEY.store(0, Ordering::Release);
+        LAUNCHER_SHORTCUT_ENABLED.store(false, Ordering::Release);
         WINDOWS_KEY_GESTURE.store(WINDOWS_GESTURE_IDLE, Ordering::Release);
         TRACKED_MODIFIERS.store(0, Ordering::Release);
         ALT_TAB_ACTIVE.store(false, Ordering::Release);
@@ -610,6 +628,10 @@ impl ShellHotkeys {
             thread_id,
             worker: Some(worker),
         })
+    }
+
+    pub fn set_launcher_shortcut_enabled(&self, enabled: bool) {
+        LAUNCHER_SHORTCUT_ENABLED.store(enabled, Ordering::Release);
     }
 
     pub fn take_requested(&self) -> Option<ShellHotkeyAction> {
@@ -681,15 +703,15 @@ mod tests {
     #[test]
     fn reducer_routes_supported_shell_keys_once_and_passes_unsupported_chords() {
         assert_eq!(
-            reduce_shell_hotkey(VK_E, true, false, true, false, false, false, 0),
+            reduce_shell_hotkey(VK_E, true, false, true, false, false, false, 0, false),
             (true, Some(ShellHotkeyAction::OpenExplorer), VK_E)
         );
         assert_eq!(
-            reduce_shell_hotkey(VK_E, true, false, true, false, false, false, VK_E),
+            reduce_shell_hotkey(VK_E, true, false, true, false, false, false, VK_E, false),
             (true, None, VK_E)
         );
         assert_eq!(
-            reduce_shell_hotkey(VK_E, false, true, false, false, false, false, VK_E),
+            reduce_shell_hotkey(VK_E, false, true, false, false, false, false, VK_E, false),
             (true, None, 0)
         );
         for (key, action) in [
@@ -701,40 +723,40 @@ mod tests {
             (VK_N, ShellHotkeyAction::OpenNotifications),
         ] {
             assert_eq!(
-                reduce_shell_hotkey(key, true, false, true, false, false, false, 0),
+                reduce_shell_hotkey(key, true, false, true, false, false, false, 0, false),
                 (true, Some(action), key)
             );
         }
         assert_eq!(
-            reduce_shell_hotkey(VK_SPACE, true, false, true, false, false, true, 0),
+            reduce_shell_hotkey(VK_SPACE, true, false, true, false, false, true, 0, false),
             (true, Some(ShellHotkeyAction::CycleInputPrevious), VK_SPACE)
         );
         assert_eq!(
-            reduce_shell_hotkey(VK_S, true, false, true, false, false, true, 0),
+            reduce_shell_hotkey(VK_S, true, false, true, false, false, true, 0, false),
             (true, Some(ShellHotkeyAction::OpenScreenSnip), VK_S)
         );
         assert_eq!(
-            reduce_shell_hotkey(VK_S, true, false, true, false, false, true, VK_S),
+            reduce_shell_hotkey(VK_S, true, false, true, false, false, true, VK_S, false),
             (true, None, VK_S)
         );
         assert_eq!(
-            reduce_shell_hotkey(VK_S, false, true, false, false, false, false, VK_S),
+            reduce_shell_hotkey(VK_S, false, true, false, false, false, false, VK_S, false),
             (true, None, 0)
         );
         assert_eq!(
-            reduce_shell_hotkey(VK_S, true, false, true, true, false, true, 0),
+            reduce_shell_hotkey(VK_S, true, false, true, true, false, true, 0, false),
             (false, None, 0)
         );
         assert_eq!(
-            reduce_shell_hotkey(VK_S, true, false, true, false, true, true, 0),
+            reduce_shell_hotkey(VK_S, true, false, true, false, true, true, 0, false),
             (false, None, 0)
         );
         assert_eq!(
-            reduce_shell_hotkey(VK_D, true, false, true, true, false, false, 0),
+            reduce_shell_hotkey(VK_D, true, false, true, true, false, false, 0, false),
             (false, None, 0)
         );
         assert_eq!(
-            reduce_shell_hotkey(0x46, true, false, true, false, false, false, 0),
+            reduce_shell_hotkey(0x46, true, false, true, false, false, false, 0, false),
             (false, None, 0)
         );
     }
@@ -756,13 +778,40 @@ mod tests {
                 false,
                 false,
                 state & TRACKED_RSHIFT != 0,
-                0
+                0,
+                false,
             ),
             (true, Some(ShellHotkeyAction::OpenScreenSnip), VK_S)
         );
         state = update_tracked_modifiers(state, rshift, false, true);
         state = update_tracked_modifiers(state, lwin, false, true);
         assert_eq!(state, 0);
+    }
+
+    #[test]
+    fn launcher_shortcut_is_opt_in_and_consumes_only_the_captured_space_gesture() {
+        let press = |windows, control, alt, shift, enabled| {
+            reduce_shell_hotkey(VK_SPACE, true, false, windows, control, alt, shift, 0, enabled)
+        };
+        assert_eq!(press(false, true, true, false, false), (false, None, 0));
+        assert_eq!(
+            press(false, true, true, false, true),
+            (true, Some(ShellHotkeyAction::OpenSearch), VK_SPACE)
+        );
+        assert_eq!(press(false, false, true, false, true), (false, None, 0));
+        assert_eq!(press(false, true, true, true, true), (false, None, 0));
+        assert_eq!(
+            press(true, false, false, false, true),
+            (true, Some(ShellHotkeyAction::CycleInput), VK_SPACE)
+        );
+        assert_eq!(
+            reduce_shell_hotkey(VK_SPACE, true, false, false, false, false, false, VK_SPACE, false),
+            (true, None, VK_SPACE)
+        );
+        assert_eq!(
+            reduce_shell_hotkey(VK_SPACE, false, true, false, false, false, false, VK_SPACE, false),
+            (true, None, 0)
+        );
     }
 
     #[test]
@@ -801,7 +850,7 @@ mod tests {
         assert_eq!((consume, action), (false, None));
         assert_eq!(cancelled, WINDOWS_GESTURE_CANCELLED_LWIN);
         assert_eq!(
-            reduce_shell_hotkey(VK_E, true, false, true, false, false, false, 0),
+            reduce_shell_hotkey(VK_E, true, false, true, false, false, false, 0, false),
             (true, Some(ShellHotkeyAction::OpenExplorer), VK_E)
         );
         assert_eq!(
@@ -813,7 +862,7 @@ mod tests {
             reduce_standalone_windows_key(0x46, true, false, false, WINDOWS_GESTURE_CANDIDATE_LWIN);
         assert_eq!(unsupported, (false, None, WINDOWS_GESTURE_CANCELLED_LWIN));
         assert_eq!(
-            reduce_shell_hotkey(0x46, true, false, true, false, false, false, 0),
+            reduce_shell_hotkey(0x46, true, false, true, false, false, false, 0, false),
             (false, None, 0)
         );
     }
