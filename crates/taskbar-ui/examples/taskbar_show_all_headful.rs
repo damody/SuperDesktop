@@ -1,7 +1,11 @@
 #![windows_subsystem = "windows"]
 
-use std::{cell::RefCell, process::ExitCode, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell, fmt, fs::OpenOptions, io::Write as _, path::PathBuf, process::ExitCode, rc::Rc,
+    time::Duration,
+};
 
+use explorer_i18n::{AppLocale, Catalog};
 use gpui::{
     App, AppContext, Bounds, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
     point, px, size,
@@ -10,27 +14,41 @@ use settings_store::{TaskbarAlignment, TaskbarSearchMode};
 use shell_provider_protocol::{
     IconData, IconKey, NotificationIcon, NotificationSnapshot, RegisteredIcon,
 };
-use explorer_i18n::{AppLocale, Catalog};
 use taskbar_ui::{
     CoreStatus, NotificationAreaModel, NotificationOverflowView, ProviderState, StatusRegion,
     TaskbarCallbacks, TaskbarLayout, TaskbarView, TestClock,
 };
 
-fn options(width: f32, height: f32, left: f32, top: f32, focus: bool) -> WindowOptions {
+fn options(width: f32, height: f32, left: f32, top: f32, keyboard_fixture: bool) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: point(px(left), px(top)),
             size: size(px(width), px(height)),
         })),
         titlebar: None,
-        focus,
+        focus: true,
         show: true,
-        kind: WindowKind::PopUp,
+        kind: if keyboard_fixture {
+            WindowKind::Normal
+        } else {
+            WindowKind::PopUp
+        },
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
         window_background: WindowBackgroundAppearance::Opaque,
         ..Default::default()
+    }
+}
+
+fn trace(log: &Option<PathBuf>, event: fmt::Arguments<'_>) {
+    if let Some(path) = log {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(file, "{event}").unwrap();
     }
 }
 
@@ -88,6 +106,11 @@ fn main() -> ExitCode {
         .nth(1)
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(30_000);
+    let event_log = std::env::args_os()
+        .skip_while(|argument| argument != "--event-log")
+        .nth(1)
+        .map(PathBuf::from);
+    let keyboard_fixture = event_log.is_some();
     let terminal = Rc::new(RefCell::new(false));
     let terminal_for_app = Rc::clone(&terminal);
     let platform = match gpui_windows::WindowsPlatform::new(false) {
@@ -112,20 +135,27 @@ fn main() -> ExitCode {
                 resize_rows: Rc::new(|_, _, _| false),
                 notification: Rc::new(|_, _| {}),
                 notification_overflow: Rc::new(move |nodes, app| {
+                    trace(&event_log, format_args!("overflow {}", nodes.len()));
                     if let Some(open) = popup_for_callback.borrow_mut().take() {
                         let _ = open.update(app, |_, window, _| window.remove_window());
                         return;
                     }
                     let dismiss_slot = Rc::clone(&popup_for_callback);
+                    let log = event_log.clone();
                     let opened = app.open_window(
-                        options(344.0, 72.0, 520.0, 380.0, true),
+                        options(344.0, 72.0, 520.0, 380.0, keyboard_fixture),
                         move |window, cx| {
+                            if keyboard_fixture {
+                                window.set_window_title("SuperDesktop Tray Icons Fixture");
+                            }
                             window.activate_window();
                             let dismiss_slot = Rc::clone(&dismiss_slot);
                             cx.new(move |cx| {
                                 NotificationOverflowView::new(
                                     nodes,
-                                    Rc::new(|_, _| {}),
+                                    Rc::new(move |key, kind| {
+                                        trace(&log, format_args!("icon {} {kind:?}", key.icon_id));
+                                    }),
                                     Rc::new(move |window, _| {
                                         window.remove_window();
                                         *dismiss_slot.borrow_mut() = None;
@@ -160,26 +190,32 @@ fn main() -> ExitCode {
                 },
                 1,
             );
-            let opened = cx.open_window(options(900.0, 80.0, 200.0, 700.0, true), move |_, cx| {
-                cx.new(move |_| TaskbarView {
-                    accessible_root_name: "Show all tray icons fixture".into(),
-                    layout: TaskbarLayout::calculate(1, 96, 900.0, &[], &[]),
-                    tasks: Vec::new(),
-                    status: status(),
-                    system_snapshot: None,
-                    system_flyout: None,
-                    notification_area,
-                    overlays: Default::default(),
-                    show_labels: false,
-                    search_mode: TaskbarSearchMode::Hidden,
-                    show_task_view: false,
-                    alignment: TaskbarAlignment::Left,
-                    locked: true,
-                    callbacks: Some(callbacks),
-                    keyboard_focus: None,
-                    resize_subscription: None,
-                })
-            });
+            let opened = cx.open_window(
+                options(900.0, 80.0, 200.0, 700.0, keyboard_fixture),
+                move |window, cx| {
+                    if keyboard_fixture {
+                        window.set_window_title("SuperDesktop Notification Area Fixture");
+                    }
+                    cx.new(move |_| TaskbarView {
+                        accessible_root_name: "Show all tray icons fixture".into(),
+                        layout: TaskbarLayout::calculate(1, 96, 900.0, &[], &[]),
+                        tasks: Vec::new(),
+                        status: status(),
+                        system_snapshot: None,
+                        system_flyout: None,
+                        notification_area,
+                        overlays: Default::default(),
+                        show_labels: false,
+                        search_mode: TaskbarSearchMode::Hidden,
+                        show_task_view: false,
+                        alignment: TaskbarAlignment::Left,
+                        locked: true,
+                        callbacks: Some(callbacks),
+                        keyboard_focus: None,
+                        resize_subscription: None,
+                    })
+                },
+            );
             let Ok(handle) = opened else {
                 cx.quit();
                 return;

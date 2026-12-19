@@ -53,7 +53,9 @@ impl NotificationOverflowView {
 
 impl Render for NotificationOverflowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        window.focus(&self.focus, cx);
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
         let high_contrast = std::env::var("SUPERDESKTOP_THEME")
             .is_ok_and(|value| value.eq_ignore_ascii_case("high-contrast"));
         let panel_background = if high_contrast { 0x000000 } else { 0xf3f3f3 };
@@ -68,7 +70,7 @@ impl Render for NotificationOverflowView {
             .id("owned-notification-overflow")
             .role(gpui::Role::Dialog)
             .aria_label(catalog.t("desktop-tray-icons"))
-            .tab_index(0)
+            .tab_group()
             .track_focus(&self.focus)
             .size_full()
             .p(px(WindowsGuiMetrics::NOTIFICATION_OVERFLOW_PADDING))
@@ -82,10 +84,19 @@ impl Render for NotificationOverflowView {
             .content_start()
             .on_key_down(
                 cx.listener(move |_, event: &gpui::KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" {
-                        dismiss(window, cx);
-                        cx.stop_propagation();
+                    let modifiers = event.keystroke.modifiers;
+                    match event.keystroke.key.as_str() {
+                        "escape" => dismiss(window, cx),
+                        "tab" if !(modifiers.alt || modifiers.control || modifiers.platform) => {
+                            if modifiers.shift {
+                                window.focus_prev(cx);
+                            } else {
+                                window.focus_next(cx);
+                            }
+                        }
+                        _ => return,
                     }
+                    cx.stop_propagation();
                 }),
             )
             .when(empty, |panel| {
@@ -99,11 +110,9 @@ impl Render for NotificationOverflowView {
             })
             .children(self.nodes.iter().cloned().map(move |node| {
                 let click_action = action.clone();
-                let key_action = action.clone();
                 let key_context_action = action.clone();
                 let context_action = action.clone();
                 let click_key = node.key.clone();
-                let key_key = node.key.clone();
                 let key_context_key = node.key.clone();
                 let context_key = node.key.clone();
                 let icon = node.icon.as_ref().and_then(icon_render_image);
@@ -134,11 +143,10 @@ impl Render for NotificationOverflowView {
                         context_action(&context_key, NotificationEventKind::Context);
                         cx.stop_propagation();
                     })
-                    .on_key_down(move |event, _, _| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            key_action(&key_key, NotificationEventKind::Activate);
-                        } else if event.keystroke.key == "f10" && event.keystroke.modifiers.shift {
+                    .on_key_down(move |event, _, cx| {
+                        if event.keystroke.key == "f10" && event.keystroke.modifiers.shift {
                             key_context_action(&key_context_key, NotificationEventKind::Context);
+                            cx.stop_propagation();
                         }
                     })
                     .when_some(icon, |entry, icon| {
@@ -165,7 +173,7 @@ mod tests {
             "desktop-no-tray-icons",
             "desktop-no-tray-icons-registered",
             "observe_window_activation",
-            "event.keystroke.key == \"escape\"",
+            "\"escape\" => dismiss(window, cx)",
             "NotificationEventKind::Activate",
             "NotificationEventKind::Context",
             ".on_mouse_up(gpui::MouseButton::Right",
@@ -192,5 +200,15 @@ mod tests {
             .map(|offset| up + offset)
             .unwrap();
         assert!(down < up && up < context);
+        assert_eq!(
+            source
+                .split("#[cfg(test)]")
+                .next()
+                .unwrap()
+                .matches("NotificationEventKind::Activate")
+                .count(),
+            1,
+            "GPUI click dispatch handles pointer and keyboard activation together"
+        );
     }
 }

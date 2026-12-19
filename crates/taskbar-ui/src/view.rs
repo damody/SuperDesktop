@@ -372,7 +372,6 @@ impl Render for TaskbarView {
             .callbacks
             .as_ref()
             .map(|value| Rc::clone(&value.notification_overflow));
-        let notification_overflow_key_callback = notification_overflow_callback.clone();
         let system_status_callback = self
             .callbacks
             .as_ref()
@@ -610,14 +609,6 @@ impl Render for TaskbarView {
                                         callback(this.notification_area.accessible_nodes(), cx);
                                     }
                                     cx.notify();
-                                }))
-                                .on_key_down(_cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                    if activates_button(&event.keystroke.key)
-                                        && let Some(callback) = &notification_overflow_key_callback
-                                    {
-                                        callback(this.notification_area.accessible_nodes(), cx);
-                                        cx.notify();
-                                    }
                                 }))
                                 .child(
                                     svg()
@@ -1774,7 +1765,6 @@ mod tests {
             ".aria_label(catalog.t(\"desktop-show-all-tray-icons\"))",
             "callback(this.notification_area.accessible_nodes(), cx)",
             ".text_color(rgb(tokens.text))",
-            "activates_button(&event.keystroke.key)",
         ] {
             assert!(production.contains(required), "missing {required}");
         }
@@ -1786,13 +1776,14 @@ mod tests {
         }
         assert!(!production.contains("when(has_overflow"));
         assert!(!control.contains("NotificationPlacement::Overflow"));
+        assert!(!control.contains(".on_key_down"));
         assert!(production.contains(".on_mouse_up(gpui::MouseButton::Right"));
         assert_eq!(
             control
                 .matches("callback(this.notification_area.accessible_nodes(), cx)")
                 .count(),
-            2,
-            "pointer and keyboard routes must both forward complete fresh snapshots"
+            1,
+            "GPUI click dispatch handles pointer and keyboard activation together"
         );
     }
 
