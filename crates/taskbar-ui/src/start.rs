@@ -1244,6 +1244,18 @@ impl StartView {
                 let this = this.clone();
                 let mut cx = cx.clone();
                 async move {
+                    if provider == SearchProvider::Files
+                        && let Some(shortcut) = search
+                            .run_known_folder(&query, &cancelled, deadline, background)
+                            .await
+                    {
+                        this.update(&mut cx, |this, cx| {
+                            if this.model.accept_batch(shortcut) {
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    }
                     let mut batch = search
                         .run(
                             Arc::clone(&query),

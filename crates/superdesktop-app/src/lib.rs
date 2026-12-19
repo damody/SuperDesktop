@@ -66,6 +66,7 @@ pub fn run_product_for(
         match std::env::var("SUPERDESKTOP_VERIFICATION_SURFACE").as_deref() {
             Ok("desktop-idle") => return Err("desktop-idle-requires-bounded-preview"),
             Ok("taskbar-idle") => return Err("taskbar-idle-requires-bounded-preview"),
+            Ok("start-known-folder") => return Err("start-known-folder-requires-bounded-preview"),
             Ok("start-latency" | "start-placement") => return Err("start-latency-requires-bounded-preview"),
             Ok("system-performance") => return Err("system-performance-requires-bounded-preview"),
             _ => {}

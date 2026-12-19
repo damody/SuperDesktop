@@ -232,14 +232,36 @@ pub fn default_application_roots() -> Vec<PathBuf> {
 }
 
 pub fn default_file_roots() -> Vec<PathBuf> {
-    let profile = search_profile();
-    let use_known_folders = profile.as_deref().is_none_or(|profile| {
-        super::desktop::known_folder(&FOLDERID_Profile)
-            .is_ok_and(|actual| profile == actual || same_search_root(profile, &actual))
-    });
+    let (profile, use_known_folders) = file_root_profile();
     preferred_file_roots(profile.as_deref(), use_known_folders, |id| {
         super::desktop::known_folder(id).ok()
     })
+}
+
+/// Resolves one of the named file-search roots as a folder launcher result.
+pub fn known_launcher_folder(name: &str) -> Option<SearchResult> {
+    let (id, name) = FILE_ROOTS.iter().find(|(_, folder)| *folder == name)?;
+    let (profile, use_known_folders) = file_root_profile();
+    let root = preferred_file_root(profile.as_deref(), use_known_folders, |id| {
+        super::desktop::known_folder(id).ok()
+    }, id, name)?;
+    launcher_folder_result(&root)
+}
+
+fn launcher_folder_result(root: &Path) -> Option<SearchResult> {
+    let root = root.canonicalize().ok()?;
+    root.to_str()?;
+    root.is_dir()
+        .then(|| result_for_path(&root, SearchCategory::File, true))
+}
+
+fn file_root_profile() -> (Option<PathBuf>, bool) {
+    let profile = search_profile();
+    let use_known_folders = profile.as_deref().is_none_or(|profile| {
+        super::desktop::known_folder(&FOLDERID_Profile)
+            .is_ok_and(|actual| same_search_root(profile, &actual))
+    });
+    (profile, use_known_folders)
 }
 
 fn search_profile() -> Option<PathBuf> {
@@ -259,18 +281,28 @@ fn preferred_file_roots(
 ) -> Vec<PathBuf> {
     let mut roots = Vec::<PathBuf>::with_capacity(FILE_ROOTS.len());
     for (id, name) in FILE_ROOTS {
-        // Retain the USERPROFILE roots only when the caller uses a separate profile,
-        // or as the fallback for an individual unavailable known folder.
-        let known = use_known_folders.then(|| known_folder(&id)).flatten();
-        if let Some(root) = known
-            .filter(|path| path.is_absolute())
-            .or_else(|| profile.map(|path| path.join(name)))
+        if let Some(root) = preferred_file_root(profile, use_known_folders, &mut known_folder, &id, name)
             && !roots.iter().any(|previous| same_search_root(previous, &root))
         {
             roots.push(root);
         }
     }
     roots
+}
+
+fn preferred_file_root(
+    profile: Option<&Path>,
+    use_known_folders: bool,
+    mut known_folder: impl FnMut(&GUID) -> Option<PathBuf>,
+    id: &GUID,
+    name: &str,
+) -> Option<PathBuf> {
+    // A distinct USERPROFILE stays isolated from the user's Windows folders.
+    use_known_folders
+        .then(|| known_folder(id))
+        .flatten()
+        .filter(|path| path.is_absolute())
+        .or_else(|| profile.map(|path| path.join(name)))
 }
 
 fn legacy_file_roots(profile: &Path) -> impl Iterator<Item = PathBuf> + '_ {
@@ -429,6 +461,11 @@ mod tests {
         };
         let roots = preferred_file_roots(Some(&override_profile), true, known_folder);
         assert_eq!(roots, vec![override_profile.join("Desktop"), redirected.clone()]);
+        let shortcut = launcher_folder_result(&roots[1]).unwrap();
+        assert_eq!(
+            shortcut.activation.id.0,
+            format!("folder:{}", redirected.canonicalize().unwrap().display()),
+        );
         let result = search_files("會議", &roots, SearchLimits::default(), || true);
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].activation.id.0, format!("open:{}", file.canonicalize().unwrap().display()));

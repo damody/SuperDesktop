@@ -84,13 +84,20 @@ const DEFAULT_FLASH_EDGES: u8 = 14;
 
 const MAX_QUEUED_STATUS_COMMANDS: usize = 32;
 
-fn run_indexed_search_verification(
+fn run_start_search_verification(
     cx: &App,
     start_slot: Rc<RefCell<Option<gpui::WindowHandle<StartView>>>>,
     taskbar: gpui::WindowHandle<TaskbarView>,
+    expected_folder: Option<String>,
 ) {
-    let query = "notepad.exe";
-    let expect_index = std::env::var_os("SUPERDESKTOP_VERIFICATION_NO_INDEX").is_none();
+    let query = if expected_folder.is_some() { "下載" } else { "notepad.exe" };
+    let expect_index = expected_folder.is_none()
+        && std::env::var_os("SUPERDESKTOP_VERIFICATION_NO_INDEX").is_none();
+    let diagnostic = if expected_folder.is_some() {
+        "start:known-folder-verification"
+    } else {
+        "start:indexed-search-verification"
+    };
     let application = cx.to_async();
     let background = cx.background_executor().clone();
     cx.foreground_executor()
@@ -113,7 +120,7 @@ fn run_indexed_search_verification(
                 Some(start)
             });
             let Ok(Some(start)) = opened else {
-                report_error("start:indexed-search-verification", "could not enter query");
+                report_error(diagnostic, "could not enter query");
                 return;
             };
             let started = Instant::now();
@@ -123,6 +130,12 @@ fn run_indexed_search_verification(
                 let result = application.try_update(|app| {
                     start.update(app, |view, _, _| {
                         let results = view.search_results();
+                        if let Some(expected) = &expected_folder {
+                            let found = results.iter().any(|result| {
+                                result.title == query && result.activation.id.0 == *expected
+                            });
+                            return (found, false);
+                        }
                         let mut files = results.iter().filter(|result| {
                             result.category == shell_provider_protocol::SearchCategory::File
                         });
@@ -135,7 +148,7 @@ fn run_indexed_search_verification(
                     .ok()
                 });
                 let Ok(Some((local, indexed))) = result else {
-                    report_error("start:indexed-search-verification", "could not read results");
+                    report_error(diagnostic, "could not read results");
                     return;
                 };
                 if indexed {
@@ -147,13 +160,20 @@ fn run_indexed_search_verification(
                         trace_action("start:indexed-search-verification-complete");
                     } else {
                         report_error(
-                            "start:indexed-search-verification",
+                            diagnostic,
                             "unexpected indexed result or delivery order",
                         );
                     }
                     return;
                 }
                 if local && !local_seen {
+                    if expected_folder.is_some() {
+                        trace_action(&format!(
+                            "start:known-folder-result-ms:{}",
+                            started.elapsed().as_millis()
+                        ));
+                        return;
+                    }
                     local_seen = true;
                     trace_action(&format!(
                         "start:local-result-ms:{}",
@@ -165,7 +185,7 @@ fn run_indexed_search_verification(
             if !expect_index && local_seen {
                 trace_action("start:indexed-search-verification-complete");
             } else {
-                report_error("start:indexed-search-verification", "expected results did not arrive");
+                report_error(diagnostic, "expected results did not arrive");
             }
         })
         .detach();
@@ -4288,10 +4308,13 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
         || verification_surface.as_deref() == Some("start-latency");
     let indexed_search_verification =
         verification_surface.as_deref() == Some("start-indexed-search");
+    let known_folder_verification =
+        verification_surface.as_deref() == Some("start-known-folder");
     let monitor_discovery_verification = verification_surface.as_deref() == Some("taskbar-hotplug");
     let performance_verification = verification_surface.as_deref() == Some("system-performance");
     let hidden_start_verification = start_latency_verification
         || indexed_search_verification
+        || known_folder_verification
         || monitor_discovery_verification
         || performance_verification;
     let interactive = verification_surface.is_some()
@@ -6485,8 +6508,20 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 }
             }
 
-            if indexed_search_verification && let Some(surface) = live_taskbars.borrow().first() {
-                run_indexed_search_verification(cx, Rc::clone(&surface.start), surface.handle);
+            if (indexed_search_verification || known_folder_verification)
+                && let Some(surface) = live_taskbars.borrow().first()
+            {
+                let expected_folder = known_folder_verification
+                    .then(|| std::env::var_os("USERPROFILE"))
+                    .flatten()
+                    .and_then(|profile| PathBuf::from(profile).join("Downloads").canonicalize().ok())
+                    .and_then(|path| path.into_os_string().into_string().ok())
+                    .map(|path| format!("folder:{path}"));
+                if known_folder_verification && expected_folder.is_none() {
+                    report_error("start:known-folder-verification", "fixture Downloads directory is missing");
+                } else {
+                    run_start_search_verification(cx, Rc::clone(&surface.start), surface.handle, expected_folder);
+                }
             }
             if monitor_discovery_verification
                 && let Some(primary) = snapshot.monitors.iter().find(|monitor| monitor.primary)

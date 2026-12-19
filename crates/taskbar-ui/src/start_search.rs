@@ -13,7 +13,7 @@ use futures::{
 };
 use gpui::BackgroundExecutor;
 use platform_win::common::start_search::{
-    default_application_roots, discover_applications, indexed_launcher_result,
+    default_application_roots, discover_applications, indexed_launcher_result, known_launcher_folder,
     resolve_launcher_path, search_provider, settings_catalog,
 };
 use shell_provider_protocol::{
@@ -23,6 +23,7 @@ use shell_provider_protocol::{
 
 pub(crate) const SEARCH_DEBOUNCE: Duration = Duration::from_millis(50);
 pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(2);
+const KNOWN_FOLDER_TIMEOUT: Duration = Duration::from_millis(150);
 
 type IndexedPaths = dyn Fn(&str, Instant, &AtomicBool) -> Vec<std::path::PathBuf> + Send + Sync;
 
@@ -30,6 +31,7 @@ type IndexedPaths = dyn Fn(&str, Instant, &AtomicBool) -> Vec<std::path::PathBuf
 pub struct StartSearch {
     applications: Arc<Mutex<()>>,
     files: Arc<Mutex<()>>,
+    known_folders: Arc<Mutex<()>>,
     catalog: Arc<Mutex<Option<(Instant, Vec<SearchResult>)>>>,
     settings_locale: Option<Catalog>,
     indexed_paths: Option<Arc<IndexedPaths>>,
@@ -65,6 +67,44 @@ impl StartSearch {
             && text.chars().take(2).count() == 2
             && !text.contains(['/', '\\', ':', '"'])
             && !text.chars().any(char::is_control)
+    }
+
+    pub(crate) async fn run_known_folder(
+        &self,
+        query: &SearchQuery,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+        background: &BackgroundExecutor,
+    ) -> Option<SearchBatch> {
+        let catalog = self.settings_locale.unwrap_or(Catalog::new(AppLocale::En));
+        let (name, title) = known_folder_title(&query.text, catalog)?;
+        if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return None;
+        }
+        let gate = Arc::clone(&self.known_folders);
+        let work = background.spawn(async move {
+            // A slow redirected folder must not block the normal file provider
+            // or allow overlapping shortcut lookups.
+            let _scan = gate.try_lock()?;
+            let mut result = known_launcher_folder(name)?;
+            result.title = title;
+            Some(result)
+        });
+        let deadline = deadline.min(Instant::now() + KNOWN_FOLDER_TIMEOUT);
+        let Either::Left((Some(result), _)) =
+            select(work, background.timer(deadline.saturating_duration_since(Instant::now()))).await
+        else {
+            return None;
+        };
+        if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return None;
+        }
+        Some(SearchBatch {
+            generation: query.generation,
+            provider: SearchProvider::Files,
+            state: SearchProviderState::Streaming,
+            results: vec![result],
+        })
     }
 
     pub(crate) async fn run_indexed_files(
@@ -201,6 +241,26 @@ impl StartSearch {
     }
 }
 
+fn known_folder_title(query: &str, catalog: Catalog) -> Option<(&'static str, String)> {
+    let query = query.trim();
+    [
+        ("Desktop", "desktop-start-folder-desktop"),
+        ("Documents", "desktop-start-folder-documents"),
+        ("Downloads", "desktop-start-folder-downloads"),
+    ]
+    .into_iter()
+    .find_map(|(name, key)| {
+        let localized = catalog.t(key);
+        if query == localized {
+            Some((name, localized))
+        } else if query.eq_ignore_ascii_case(name) {
+            Some((name, name.to_owned()))
+        } else {
+            None
+        }
+    })
+}
+
 fn localized_settings(query: &str, catalog: Catalog) -> Vec<SearchResult> {
     let query = query.trim().to_lowercase();
     let subtitle = catalog.t("desktop-start-settings");
@@ -235,6 +295,16 @@ mod tests {
     use super::*;
     use futures::{executor::block_on, pin_mut};
     use gpui::Platform;
+
+    #[test]
+    fn known_folder_aliases_are_exact_and_use_the_search_language() {
+        let zh = Catalog::new(AppLocale::ZhTw);
+        assert_eq!(known_folder_title(" 下載 ", zh), Some(("Downloads", "下載".into())));
+        assert_eq!(known_folder_title("DOWNLOADS", zh), Some(("Downloads", "Downloads".into())));
+        assert_eq!(known_folder_title("文件", zh), Some(("Documents", "文件".into())));
+        assert_eq!(known_folder_title("桌面", zh), Some(("Desktop", "桌面".into())));
+        assert!(known_folder_title("下載報告", zh).is_none());
+    }
 
     #[test]
     fn indexed_results_use_the_launcher_folder_route_and_skip_cancelled_queries() {
