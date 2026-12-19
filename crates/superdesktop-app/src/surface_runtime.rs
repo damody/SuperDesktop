@@ -32,14 +32,14 @@ use platform_win::common::{
         MinimizedWindowShelf, OwnedTaskWindow, TaskWindowInventory, configure_and_show_taskbar_window,
         move_owned_taskbar_client, owned_taskbar_resize_active, physical_cursor_position,
         post_owned_taskbar_reveal, promote_owned_popup_topmost, reconcile_owned_taskbar_visibility,
-        set_owned_taskbar_auto_hide_clip,
+        set_owned_taskbar_auto_hide_clip, set_owned_taskbar_dock, set_owned_taskbar_edge_clip,
         snapshot_task_windows, take_owned_taskbar_display_events, task_window_monitor_name,
     },
     virtual_desktop::VirtualDesktopMembership,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use settings_store::{
-    DesktopSortDirection, DesktopSortKey, TaskbarAlignment, TaskbarSearchMode, TaskbarSettings,
+    DesktopSortDirection, DesktopSortKey, TaskbarAlignment, TaskbarEdge, TaskbarSearchMode, TaskbarSettings,
 };
 use shell_provider_protocol::{
     CURRENT_PROTOCOL, CommandDescriptor, CommandId, CommandRisk, Envelope, IconData, IconKey,
@@ -63,7 +63,7 @@ use taskbar_ui::{
     SystemStatusAction, TaskAction, TaskFlyoutView, TaskViewEffect, TaskViewModel, TaskViewSurface,
     TaskbarCallbacks, TaskbarContextCommand, TaskbarContextView, TaskbarLayout, TaskbarSettingId,
     TaskbarSettingsEffect, TaskbarSettingsView, TaskbarView, TestClock, WindowsGuiMetrics,
-    auto_hide_endpoints, live_desktop_catalog, reduce_auto_hide, resolve_desktop_locale,
+    auto_hide_endpoints_for_edge, live_desktop_catalog, reduce_auto_hide, resolve_desktop_locale,
 };
 
 use crate::{
@@ -2067,6 +2067,7 @@ fn open_task_preview(
     active_popup: Rc<Cell<isize>>,
     owned_shell: bool,
     taskbar_rows: u8,
+    edge: TaskbarEdge,
     source: PreviewOpenSource,
 ) {
     let cards = preview_cards(stable_id, previews_enabled, monitor);
@@ -2085,14 +2086,14 @@ fn open_task_preview(
     let topmost_for_open = Rc::clone(&topmost_established);
     let anchor_physical_x = physical_cursor_position().ok().map(|(x, _)| x);
     let opened = app.open_window(
-        task_flyout_options(
+        options_at_taskbar_edge(monitor, edge, |monitor| task_flyout_options(
             monitor,
             &cards,
             anchor_physical_x,
             owned_shell,
             taskbar_rows,
             source,
-        ),
+        )),
         move |window, cx| {
             if source.activates_window() {
                 window.activate_window();
@@ -2175,6 +2176,7 @@ fn schedule_preview_open(
     active_popup: Rc<Cell<isize>>,
     owned_shell: bool,
     taskbar_rows: u8,
+    top_edge: Arc<AtomicBool>,
     token: u64,
 ) {
     let background = app.background_executor().clone();
@@ -2198,6 +2200,7 @@ fn schedule_preview_open(
                         Rc::clone(&active_popup),
                         owned_shell,
                         taskbar_rows,
+                        TaskbarEdge::from_top(top_edge.load(Ordering::Acquire)),
                         PreviewOpenSource::Hover,
                     );
                 }
@@ -2554,6 +2557,7 @@ struct TaskbarAutoHideRuntime {
     fast_hidden: Arc<AtomicBool>,
     fast_enabled: Arc<AtomicBool>,
     fast_rows: Arc<AtomicU64>,
+    top_edge: Arc<AtomicBool>,
     stop_reveal_worker: Arc<AtomicBool>,
     reveal_worker: Rc<RefCell<Option<std::thread::JoinHandle<()>>>>,
     restore_appbar: Rc<Cell<bool>>,
@@ -2698,18 +2702,9 @@ fn reconcile_taskbar_auto_hide(
     let Some(monitor) = runtime.current_monitor() else {
         return;
     };
-    let taskbar_height = taskbar_physical_geometry(&monitor, shell, taskbar_settings.rows).height;
-    let anchor_bottom = if shell {
-        monitor.bounds.bottom
-    } else {
-        monitor.work_area.bottom
-    };
-    let Some(endpoints) = auto_hide_endpoints(
-        monitor.bounds.left,
-        monitor.bounds.right,
-        anchor_bottom,
-        taskbar_height,
-    ) else {
+    let edge = TaskbarEdge::from_top(runtime.top_edge.load(Ordering::Acquire));
+    let taskbar_height = taskbar_physical_geometry_at(&monitor, shell, taskbar_settings.rows, edge).height;
+    let Some(endpoints) = taskbar_auto_hide_endpoints(&monitor, shell, taskbar_height, edge) else {
         return;
     };
     let cursor = physical_cursor_position()
@@ -2769,7 +2764,7 @@ fn reconcile_taskbar_auto_hide(
                 .is_ok()
         }),
         AutoHideEffect::Hide => {
-            hwnd(window).is_ok_and(|raw| set_owned_taskbar_auto_hide_clip(raw, true).is_ok())
+            hwnd(window).is_ok_and(|raw| set_owned_taskbar_edge_clip(raw, true, edge).is_ok())
         }
         AutoHideEffect::NoChange => true,
     };
@@ -2816,7 +2811,7 @@ fn reconcile_taskbar_auto_hide(
                         }
                         Ok(())
                             if lease
-                                .reserve_bottom(
+                                .reserve_taskbar_edge(
                                     ScreenRect {
                                         left: monitor.bounds.left,
                                         top: monitor.bounds.top,
@@ -2824,6 +2819,7 @@ fn reconcile_taskbar_auto_hide(
                                         bottom: monitor.bounds.bottom,
                                     },
                                     taskbar_height,
+                                    edge,
                                 )
                                 .is_ok() =>
                         {
@@ -2849,24 +2845,48 @@ fn reconcile_taskbar_auto_hide(
     }
 }
 
-fn taskbar_physical_geometry(
+fn taskbar_screen_edge(monitor: &MonitorRecord, shell: bool, edge: TaskbarEdge) -> i32 {
+    let area = if shell { &monitor.bounds } else { &monitor.work_area };
+    match edge {
+        TaskbarEdge::Bottom => area.bottom,
+        TaskbarEdge::Top => area.top,
+    }
+}
+
+fn taskbar_auto_hide_endpoints(
+    monitor: &MonitorRecord,
+    shell: bool,
+    height: i32,
+    edge: TaskbarEdge,
+) -> Option<taskbar_ui::AutoHideEndpoints> {
+    auto_hide_endpoints_for_edge(
+        monitor.bounds.left,
+        monitor.bounds.right,
+        taskbar_screen_edge(monitor, shell, edge),
+        height,
+        edge,
+    )
+}
+
+fn taskbar_physical_geometry_at(
     monitor: &MonitorRecord,
     shell: bool,
     rows: u8,
+    edge: TaskbarEdge,
 ) -> TaskbarPhysicalGeometry {
     let scale = monitor.dpi_x as f32 / 96.0;
     let height = (WindowsGuiMetrics::taskbar_height(rows) * scale).round() as i32;
-    let bottom = if shell {
-        monitor.bounds.bottom
-    } else {
-        monitor.work_area.bottom
+    let anchor = taskbar_screen_edge(monitor, shell, edge);
+    let top = match edge {
+        TaskbarEdge::Bottom => anchor - height,
+        TaskbarEdge::Top => anchor,
     };
     TaskbarPhysicalGeometry {
         left: monitor.bounds.left,
-        top: bottom - height,
+        top,
         width: monitor.bounds.right - monitor.bounds.left,
         height,
-        bottom,
+        bottom: top + height,
     }
 }
 
@@ -2874,6 +2894,7 @@ fn taskbar_physical_geometry(
 struct AttachedTaskbarMonitor {
     monitor: MonitorRecord,
     placement: Option<TaskbarPhysicalGeometry>,
+    edge: TaskbarEdge,
 }
 
 fn taskbar_geometry_updates(
@@ -2882,6 +2903,7 @@ fn taskbar_geometry_updates(
     applied_geometries: &mut [Option<TaskbarPhysicalGeometry>],
     shell: bool,
     rows: u8,
+    edge: TaskbarEdge,
 ) -> Vec<Option<AttachedTaskbarMonitor>> {
     taskbar_monitors
         .iter()
@@ -2894,10 +2916,11 @@ fn taskbar_geometry_updates(
                 *applied = None;
                 return None;
             };
-            let geometry = taskbar_physical_geometry(monitor, shell, rows);
+            let geometry = taskbar_physical_geometry_at(monitor, shell, rows, edge);
             Some(AttachedTaskbarMonitor {
                 monitor: monitor.clone(),
                 placement: (Some(geometry) != *applied).then_some(geometry),
+                edge,
             })
         })
         .collect()
@@ -2909,7 +2932,7 @@ fn apply_taskbar_monitor_update(
     attached: Option<&AttachedTaskbarMonitor>,
     applied: &mut Option<TaskbarPhysicalGeometry>,
     leases: &mut [ControlledShellCapability],
-    auto_hide_enabled: bool,
+    settings: &TaskbarSettings,
 ) -> Result<(), String> {
     let Some(attached) = attached else {
         *runtime.monitor.lock().map_err(|_| "taskbar-monitor-lock")? = None;
@@ -2930,19 +2953,23 @@ fn apply_taskbar_monitor_update(
             geometry.width,
             geometry.height,
         )?;
-        if runtime.current_monitor().is_none() {
+        let top = attached.edge == TaskbarEdge::Top;
+        let edge_changed = top != runtime.top_edge.load(Ordering::Acquire);
+        if runtime.current_monitor().is_none() || edge_changed {
+            set_owned_taskbar_dock(raw, !settings.locked, attached.edge)?;
             set_owned_taskbar_auto_hide_clip(raw, false)?;
             *runtime.state.borrow_mut() = AutoHideState::Visible;
             runtime.fast_hidden.store(false, Ordering::Release);
-            if runtime.restore_appbar.replace(false)
-                && !auto_hide_enabled
+            let resume_appbar = runtime.restore_appbar.replace(false);
+            if !settings.auto_hide
                 && let Some(lease) = leases.iter_mut().find(|lease| lease.owns_window(raw))
+                && (resume_appbar || lease.appbar_registered())
             {
                 let bounds = &attached.monitor.bounds;
                 if lease
                     .register_appbar()
                     .and_then(|()| {
-                        lease.reserve_bottom(
+                        lease.reserve_taskbar_edge(
                             ScreenRect {
                                 left: bounds.left,
                                 top: bounds.top,
@@ -2950,6 +2977,7 @@ fn apply_taskbar_monitor_update(
                                 bottom: bounds.bottom,
                             },
                             geometry.height,
+                            attached.edge,
                         )
                     })
                     .is_err()
@@ -2958,6 +2986,7 @@ fn apply_taskbar_monitor_update(
                     trace_action("taskbar:reattached-appbar-unavailable");
                 }
             }
+            runtime.top_edge.store(top, Ordering::Release);
         }
         *applied = Some(geometry);
         if moved {
@@ -2994,6 +3023,31 @@ struct StartWindowSizeLimits {
 
 const START_MIN_WIDTH: f32 = 420.0;
 const START_MIN_HEIGHT: f32 = 360.0;
+
+fn reflect_monitor_for_top_edge(monitor: &MonitorRecord) -> MonitorRecord {
+    let mut reflected = monitor.clone();
+    for area in [&mut reflected.bounds, &mut reflected.work_area] {
+        (area.top, area.bottom) = (-area.bottom, -area.top);
+    }
+    reflected
+}
+
+// Use the existing bottom-edge layout in reflected screen coordinates, then
+// reflect the window back. Horizontal placement and DPI stay unchanged.
+fn options_at_taskbar_edge(
+    monitor: &MonitorRecord,
+    edge: TaskbarEdge,
+    options: impl FnOnce(&MonitorRecord) -> WindowOptions,
+) -> WindowOptions {
+    if edge == TaskbarEdge::Bottom {
+        return options(monitor);
+    }
+    let mut placed = options(&reflect_monitor_for_top_edge(monitor));
+    if let Some(WindowBounds::Windowed(bounds)) = &mut placed.window_bounds {
+        bounds.origin.y = px(-bounds.origin.y.as_f32() - bounds.size.height.as_f32());
+    }
+    placed
+}
 
 fn start_window_size_limits(
     monitor: &MonitorRecord,
@@ -4634,6 +4688,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let auto_hide_fast_rows = Arc::new(AtomicU64::new(u64::from(
                     persisted_settings.borrow().taskbar.rows,
                 )));
+                let auto_hide_top_edge = Arc::new(AtomicBool::new(
+                    persisted_settings.borrow().taskbar.edge == TaskbarEdge::Top,
+                ));
                 let auto_hide_worker_stop = Arc::new(AtomicBool::new(false));
                 let auto_hide_worker_handle =
                     Rc::new(RefCell::new(None::<std::thread::JoinHandle<()>>));
@@ -4730,6 +4787,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let worker_hidden = Arc::clone(&auto_hide_fast_hidden);
                 let worker_enabled = Arc::clone(&auto_hide_fast_enabled);
                 let worker_rows = Arc::clone(&auto_hide_fast_rows);
+                let worker_top_edge = Arc::clone(&auto_hide_top_edge);
+                let preview_top_edge_for_click = Arc::clone(&auto_hide_top_edge);
+                let preview_top_edge_for_hover = Arc::clone(&auto_hide_top_edge);
                 let worker_stop = Arc::clone(&auto_hide_worker_stop);
                 let worker_handle_slot = Rc::clone(&auto_hide_worker_handle);
                 let flyout_window_for_context_seed = Rc::clone(&flyout_window);
@@ -4750,12 +4810,13 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let shell = taskbar_bounds_mode;
                 let taskbar_for_settings = Rc::new(RefCell::new(None::<gpui::WindowHandle<TaskbarView>>));
                 let settings_owner = Rc::clone(&taskbar_for_settings);
-                let mut taskbar_options = options(
+                let mut taskbar_options = options_at_taskbar_edge(
                     &monitor,
-                    true,
-                    interactive,
-                    taskbar_bounds_mode,
-                    production_taskbar_settings.rows,
+                    production_taskbar_settings.edge,
+                    |monitor| options(
+                        monitor, true, interactive, taskbar_bounds_mode,
+                        production_taskbar_settings.rows,
+                    ),
                 );
                 if hidden_start_verification {
                     taskbar_options.show = false;
@@ -4770,10 +4831,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     if interactive {
                         window.activate_window();
                     }
-                    let geometry = taskbar_physical_geometry(
+                    let geometry = taskbar_physical_geometry_at(
                         &taskbar_monitor,
                         taskbar_bounds_mode,
                         production_taskbar_settings.rows,
+                        production_taskbar_settings.edge,
                     );
                     let width = geometry.width;
                     let height = geometry.height;
@@ -4791,10 +4853,12 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         if let Ok(raw) = hwnd(window)
                             && let Some(monitor) = close_monitor.lock().ok().and_then(|monitor| monitor.clone())
                         {
-                            let close_geometry = taskbar_physical_geometry(
+                            let settings = close_settings.borrow();
+                            let close_geometry = taskbar_physical_geometry_at(
                                 &monitor,
                                 shell,
-                                close_settings.borrow().taskbar.rows,
+                                settings.taskbar.rows,
+                                settings.taskbar.edge,
                             );
                             let _ = move_owned_taskbar_client(
                                 raw,
@@ -4832,9 +4896,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         } else {
                             trace_action("taskbar:preview-shell-hook-owned");
                         }
-                        platform_win::common::taskbar::set_owned_taskbar_resizable(
+                        set_owned_taskbar_dock(
                             value,
                             !production_taskbar_settings.locked,
+                            production_taskbar_settings.edge,
                         )
                         .map_err(|_| "taskbar-resize-style-configure")?;
                         configure_and_show_taskbar_window(
@@ -4853,29 +4918,23 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         && worker_hidden.load(Ordering::Acquire)
                                         && let Some(monitor) = worker_monitor.lock().ok().and_then(|monitor| monitor.clone())
                                     {
-                                        let worker_anchor_bottom = if shell {
-                                            monitor.bounds.bottom
-                                        } else {
-                                            monitor.work_area.bottom
-                                        };
+                                        let edge = TaskbarEdge::from_top(worker_top_edge.load(Ordering::Acquire));
+                                        let anchor = taskbar_screen_edge(&monitor, shell, edge);
                                         let rows = worker_rows.load(Ordering::Acquire).clamp(1, 3)
                                             as u8;
-                                        let height = taskbar_physical_geometry(
+                                        let height = taskbar_physical_geometry_at(
                                             &monitor,
                                             shell,
                                             rows,
+                                            edge,
                                         )
                                         .height;
-                                        if let Some(endpoints) = auto_hide_endpoints(
-                                            monitor.bounds.left,
-                                            monitor.bounds.right,
-                                            worker_anchor_bottom,
-                                            height,
-                                        ) && let Ok((x, y)) = physical_cursor_position()
+                                        if let Some(endpoints) = taskbar_auto_hide_endpoints(&monitor, shell, height, edge)
+                                            && let Ok((x, y)) = physical_cursor_position()
                                         {
-                                            if y >= worker_anchor_bottom.saturating_sub(4) {
+                                            if y.abs_diff(anchor) <= 4 {
                                                 trace_action(&format!(
-                                                    "taskbar:auto-hide-fast-cursor:{x}:{y}:{worker_anchor_bottom}"
+                                                    "taskbar:auto-hide-fast-cursor:{x}:{y}:{anchor}"
                                                 ));
                                             }
                                             if endpoints
@@ -4886,6 +4945,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 endpoints.visible.left,
                                                 endpoints.visible.top,
                                                 endpoints.visible.height(),
+                                                edge,
                                             )
                                             .is_ok()
                                             {
@@ -4901,7 +4961,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         *worker_handle_slot.borrow_mut() = Some(reveal_worker);
                         if lease.appbar_registered() && !production_taskbar_settings.auto_hide {
                             lease
-                                .reserve_bottom(
+                                .reserve_taskbar_edge(
                                     ScreenRect {
                                         left: taskbar_monitor.bounds.left,
                                         top: taskbar_monitor.bounds.top,
@@ -4909,6 +4969,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         bottom: taskbar_monitor.bounds.bottom,
                                     },
                                     height,
+                                    production_taskbar_settings.edge,
                                     )
                                 .map_err(|_| "taskbar-work-area-reserve")?;
                         }
@@ -5031,9 +5092,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let resize_store = Rc::clone(&start_settings_store);
                                 let resize_target = Rc::clone(&start_settings_target);
                                 let resize_settings = Rc::clone(&start_persisted_settings);
-                                let resize_monitor = start_monitor.clone();
                                 let (start_alignment, start_categories, start_taskbar_rows,
-                                     start_width, start_height) = {
+                                     start_width, start_height, edge) = {
                                     let settings = start_persisted_settings.borrow();
                                     (
                                         settings.taskbar.alignment,
@@ -5041,10 +5101,16 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         settings.taskbar.rows,
                                         settings.start.width_dip,
                                         settings.start.height_dip,
+                                        settings.taskbar.edge,
                                     )
                                 };
+                                let resize_monitor = if edge == TaskbarEdge::Top {
+                                    reflect_monitor_for_top_edge(&start_monitor)
+                                } else {
+                                    start_monitor.clone()
+                                };
                                 let start_limits = start_window_size_limits(
-                                    &start_monitor,
+                                    &resize_monitor,
                                     shell,
                                     start_taskbar_rows,
                                 );
@@ -5054,14 +5120,14 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     maximum_width: start_limits.maximum.width.round() as u16,
                                     maximum_height: start_limits.maximum.height.round() as u16,
                                 };
-                                let mut options = start_options(
-                                    &start_monitor,
+                                let mut options = options_at_taskbar_edge(&start_monitor, edge, |monitor| start_options(
+                                    monitor,
                                     shell,
                                     start_taskbar_rows,
                                     start_alignment,
                                     start_width,
                                     start_height,
-                                );
+                                ));
                                 if hidden_start_verification {
                                     options.show = false;
                                     options.focus = false;
@@ -5245,6 +5311,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     Rc::clone(&active_preview_for_click),
                                     preview_owned_shell_for_click,
                                     preview_taskbar_rows_for_click,
+                                    TaskbarEdge::from_top(preview_top_edge_for_click.load(Ordering::Acquire)),
                                     PreviewOpenSource::Click,
                                 );
                             }),
@@ -5271,6 +5338,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         Rc::clone(&active_preview_for_hover),
                                         preview_owned_shell_for_hover,
                                         preview_taskbar_rows_for_hover,
+                                        Arc::clone(&preview_top_edge_for_hover),
                                         token,
                                     );
                                 } else {
@@ -5371,15 +5439,18 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let invoke_application = application_id.clone();
                                 let jump_topmost = Rc::new(Cell::new(false));
                                 let jump_topmost_for_open = Rc::clone(&jump_topmost);
+                                let popup_edge = jump_persisted_settings.borrow().taskbar.edge;
                                 let opened = app.open_window(
-                                    jump_list_options(
-                                        &jump_list_monitor,
-                                        shell,
-                                        jump_list_taskbar_rows,
-                                        jump_anchor_x,
-                                        jump_entry_count,
-                                        jump_group_count,
-                                    ),
+                                    options_at_taskbar_edge(&jump_list_monitor, popup_edge, |monitor| {
+                                        jump_list_options(
+                                            monitor,
+                                            shell,
+                                            jump_list_taskbar_rows,
+                                            jump_anchor_x,
+                                            jump_entry_count,
+                                            jump_group_count,
+                                        )
+                                    }),
                                     move |window, cx| {
                                         window.activate_window();
                                         jump_topmost_for_open.set(promote_owned_context_popup(
@@ -5493,13 +5564,16 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let context_rows = live_settings.borrow().taskbar.rows;
                                 let context_topmost = Rc::new(Cell::new(false));
                                 let context_topmost_for_open = Rc::clone(&context_topmost);
+                                let popup_edge = live_settings.borrow().taskbar.edge;
                                 let opened = app.open_window(
-                                    taskbar_context_options(
-                                        &context_monitor,
-                                        shell,
-                                        context_rows,
-                                        anchor,
-                                    ),
+                                    options_at_taskbar_edge(&context_monitor, popup_edge, |monitor| {
+                                        taskbar_context_options(
+                                            monitor,
+                                            shell,
+                                            context_rows,
+                                            anchor,
+                                        )
+                                    }),
                                     move |window, cx| {
                                         window.activate_window();
                                         context_topmost_for_open.set(promote_owned_context_popup(
@@ -5726,10 +5800,12 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 {
                                     return false;
                                 }
-                                let geometry = taskbar_physical_geometry(
+                                let edge = taskbar_resize_settings.borrow().taskbar.edge;
+                                let geometry = taskbar_physical_geometry_at(
                                     &taskbar_resize_monitor,
                                     shell,
                                     rows,
+                                    edge,
                                 );
                                 let Ok(raw) = hwnd(window) else {
                                     trace_action("taskbar:resize-hwnd-rejected");
@@ -5757,7 +5833,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     };
                                     if lease.appbar_registered() {
                                         if lease
-                                            .reserve_bottom(
+                                            .reserve_taskbar_edge(
                                             ScreenRect {
                                                 left: taskbar_resize_monitor.bounds.left,
                                                 top: taskbar_resize_monitor.bounds.top,
@@ -5765,6 +5841,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 bottom: taskbar_resize_monitor.bounds.bottom,
                                             },
                                             geometry.height,
+                                            edge,
                                         )
                                             .is_err()
                                         {
@@ -5802,13 +5879,16 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let dismiss_slot =
                                     Rc::clone(&notification_overflow_window_for_taskbar);
                                 let event_client = Rc::clone(&notification_client_for_overflow);
+                                let popup_edge = notification_overflow_settings.borrow().taskbar.edge;
                                 let opened = app.open_window(
-                                    notification_overflow_options(
-                                        &notification_overflow_monitor,
-                                        shell,
-                                        nodes.len(),
-                                        notification_overflow_settings.borrow().taskbar.rows,
-                                    ),
+                                    options_at_taskbar_edge(&notification_overflow_monitor, popup_edge, |monitor| {
+                                        notification_overflow_options(
+                                            monitor,
+                                            shell,
+                                            nodes.len(),
+                                            notification_overflow_settings.borrow().taskbar.rows,
+                                        )
+                                    }),
                                     move |window, cx| {
                                         window.activate_window();
                                         let dismiss_slot = Rc::clone(&dismiss_slot);
@@ -5900,17 +5980,20 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let presentation = system_flyout_presentation(active_catalog, app.window_appearance());
                                 let taskbar_rows =
                                     system_flyout_settings.borrow().taskbar.rows;
+                                let popup_edge = system_flyout_settings.borrow().taskbar.edge;
                                 let opened = app.open_window(
-                                    system_flyout_options(
-                                        &system_flyout_monitor,
-                                        shell,
-                                        kind,
-                                        input_profile_count,
-                                        notifications
-                                            .as_ref()
-                                            .map_or(0, |snapshot| snapshot.notifications.len()),
-                                        taskbar_rows,
-                                    ),
+                                    options_at_taskbar_edge(&system_flyout_monitor, popup_edge, |monitor| {
+                                        system_flyout_options(
+                                            monitor,
+                                            shell,
+                                            kind,
+                                            input_profile_count,
+                                            notifications
+                                                .as_ref()
+                                                .map_or(0, |snapshot| snapshot.notifications.len()),
+                                            taskbar_rows,
+                                        )
+                                    }),
                                     move |window, cx| {
                                         window.activate_window();
                                         let dismiss_slot = Rc::clone(&dismiss_slot);
@@ -6012,14 +6095,17 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let system_context_topmost = Rc::new(Cell::new(false));
                                 let system_context_topmost_for_open =
                                     Rc::clone(&system_context_topmost);
+                                let popup_edge = system_context_settings.borrow().taskbar.edge;
                                 let opened = app.open_window(
-                                    system_control_context_options(
-                                        &system_context_monitor,
-                                        shell,
-                                        system_context_settings.borrow().taskbar.rows,
-                                        anchor,
-                                        kind,
-                                    ),
+                                    options_at_taskbar_edge(&system_context_monitor, popup_edge, |monitor| {
+                                        system_control_context_options(
+                                            monitor,
+                                            shell,
+                                            system_context_settings.borrow().taskbar.rows,
+                                            anchor,
+                                            kind,
+                                        )
+                                    }),
                                     move |window, cx| {
                                         window.activate_window();
                                         system_context_topmost_for_open.set(
@@ -6133,6 +6219,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     fast_hidden: auto_hide_fast_hidden,
                     fast_enabled: auto_hide_fast_enabled,
                     fast_rows: auto_hide_fast_rows,
+                    top_edge: auto_hide_top_edge,
                     stop_reveal_worker: auto_hide_worker_stop,
                     reveal_worker: auto_hide_worker_handle,
                     restore_appbar: Rc::new(Cell::new(false)),
@@ -6369,6 +6456,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let mut applied_taskbar_visibility = vec![None; count];
                         let mut next_monitor_refresh = Instant::now();
                         let mut all_monitors = refresh_settings.borrow().taskbar.all_monitors;
+                        let mut edge = refresh_settings.borrow().taskbar.edge;
                         loop {
                             refresh_background.timer(Duration::from_millis(50)).await;
                             if let Some(hotkeys) = refresh_shell_hotkeys.as_ref() {
@@ -6414,6 +6502,12 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             let show_all_monitors = refresh_settings.borrow().taskbar.all_monitors;
                             if show_all_monitors != all_monitors {
                                 all_monitors = show_all_monitors;
+                                next_monitor_refresh = now;
+                            }
+                            let requested_edge = refresh_settings.borrow().taskbar.edge;
+                            if requested_edge != edge {
+                                edge = requested_edge;
+                                last_monitor_geometries.fill(None);
                                 next_monitor_refresh = now;
                             }
                             let display_events = take_owned_taskbar_display_events();
@@ -6484,6 +6578,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                             &mut last_monitor_geometries,
                                             taskbar_bounds_mode,
                                             refresh_settings.borrow().taskbar.rows,
+                                            edge,
                                         )
                                     }
                                     Err(error) => {
@@ -6797,7 +6892,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                         update.as_ref(),
                                                         &mut last_monitor_geometries[index],
                                                         &mut refresh_taskbar_leases.borrow_mut(),
-                                                        taskbar_settings.auto_hide,
+                                                        &taskbar_settings,
                                                     )
                                                 {
                                                     next_monitor_refresh = next_monitor_refresh
@@ -6853,9 +6948,12 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 view.locked = taskbar_settings.locked;
                                                 if let Ok(raw) = hwnd(window) {
                                                     trace_action(
-                                                        if platform_win::common::taskbar::set_owned_taskbar_resizable(
+                                                        if set_owned_taskbar_dock(
                                                             raw,
                                                             !taskbar_settings.locked,
+                                                            surface.auto_hide.as_ref().map_or(edge, |runtime| {
+                                                                TaskbarEdge::from_top(runtime.top_edge.load(Ordering::Acquire))
+                                                            }),
                                                         )
                                                         .is_ok()
                                                         {
@@ -7079,7 +7177,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let Some(monitor) = runtime.current_monitor() else {
                                     continue;
                                 };
-                                let geometry = taskbar_physical_geometry(&monitor, shell, rows);
+                                let edge = TaskbarEdge::from_top(runtime.top_edge.load(Ordering::Acquire));
+                                let geometry = taskbar_physical_geometry_at(&monitor, shell, rows, edge);
                                 let _ = surface.handle.update(app, |_, window, _| {
                                     if let Ok(raw) = hwnd(window)
                                         && move_owned_taskbar_client(
@@ -7143,7 +7242,8 @@ mod live_parity_tests {
         ICON_CACHE_LIMIT, MonitorRecord, SystemStatusCommandFailure, apply_taskbar_context_setting,
         execute_system_status_command, normalized_start_window_size, prune_icon_cache,
         reconcile_desktop_item_positions, start_window_geometry, start_window_geometry_with_size,
-        start_window_size_limits, taskbar_physical_geometry,
+        start_options, start_window_size_limits, options_at_taskbar_edge, taskbar_physical_geometry_at,
+        TaskbarPhysicalGeometry, TaskbarEdge,
     };
     use crate::status_client::StatusReconciler;
     use desktop_ui::AccessibleNode;
@@ -7159,6 +7259,39 @@ mod live_parity_tests {
     };
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::path::Path;
+
+    fn taskbar_physical_geometry(
+        monitor: &MonitorRecord,
+        shell: bool,
+        rows: u8,
+    ) -> TaskbarPhysicalGeometry {
+        taskbar_physical_geometry_at(monitor, shell, rows, TaskbarEdge::Bottom)
+    }
+
+    #[test]
+    fn top_taskbar_and_start_use_the_selected_monitor_edge() {
+        let monitor = MonitorRecord {
+            device_name: "top-fixture".into(),
+            primary: true,
+            bounds: ScreenRect { left: 1920, top: -1080, right: 3840, bottom: 0 },
+            work_area: ScreenRect { left: 1920, top: -1040, right: 3840, bottom: -40 },
+            dpi_x: 120,
+            dpi_y: 120,
+        };
+        let shell = taskbar_physical_geometry_at(&monitor, true, 2, TaskbarEdge::Top);
+        let preview = taskbar_physical_geometry_at(&monitor, false, 2, TaskbarEdge::Top);
+        assert_eq!(shell.top, -1080);
+        assert_eq!(preview.top, -1040);
+        assert_eq!(preview.height, 100);
+        let options = options_at_taskbar_edge(&monitor, TaskbarEdge::Top, |monitor| {
+            start_options(monitor, false, 2, TaskbarAlignment::Left, Some(500), Some(420))
+        });
+        let Some(WindowBounds::Windowed(bounds)) = options.window_bounds else {
+            panic!("expected an anchored start menu");
+        };
+        assert!(bounds.origin.y >= px((-1040.0 + 100.0) / 1.25));
+        assert!(bounds.origin.y + bounds.size.height <= px(-40.0 / 1.25));
+    }
 
     #[test]
     fn taskbar_window_groups_follow_the_window_to_its_new_display() {
@@ -8431,7 +8564,7 @@ mod live_parity_tests {
         let original = taskbar_physical_geometry(&secondary, false, 1);
         let mut applied = [Some(original)];
         let updates = |topology: &VirtualTopologyAdapter, applied: &mut [_]| {
-            super::taskbar_geometry_updates(&topology.snapshot().monitors, &names, applied, false, 1)
+            super::taskbar_geometry_updates(&topology.snapshot().monitors, &names, applied, false, 1, super::TaskbarEdge::Bottom)
         };
 
         let unchanged = updates(&topology, &mut applied)[0].clone().unwrap();
@@ -8448,11 +8581,12 @@ mod live_parity_tests {
             fast_hidden: Default::default(),
             fast_enabled: Default::default(),
             fast_rows: Default::default(),
+            top_edge: Default::default(),
             stop_reveal_worker: Default::default(),
             reveal_worker: Default::default(),
             restore_appbar: Default::default(),
         };
-        super::apply_taskbar_monitor_update(&runtime, 0, None, &mut applied[0], &mut [], false)
+        super::apply_taskbar_monitor_update(&runtime, 0, None, &mut applied[0], &mut [], &TaskbarSettings::default())
             .unwrap();
         assert!(runtime.current_monitor().is_none());
         let mut reconnected = secondary.clone();
@@ -8472,7 +8606,7 @@ mod live_parity_tests {
                 Some(&restored),
                 &mut applied[0],
                 &mut [],
-                false,
+                &TaskbarSettings::default(),
             ).is_err());
             assert!(runtime.current_monitor().is_none());
         }
@@ -9302,7 +9436,7 @@ mod live_parity_tests {
             "recover_explorer_shell()",
             "explorer-return:verified",
             "taskbar:lock-toggled",
-            "set_owned_taskbar_resizable",
+            "set_owned_taskbar_dock",
             "attach_resize_observer",
             "taskbar_physical_geometry",
             "taskbar:resize-appbar-synced",

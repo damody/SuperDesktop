@@ -13,12 +13,13 @@ use std::{
     rc::Rc,
 };
 
+use settings_store::TaskbarEdge;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
     UI::{
         Shell::{
-            ABE_BOTTOM, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA, DefSubclassProc,
+            ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA, DefSubclassProc,
             RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass,
         },
         WindowsAndMessaging::{
@@ -254,6 +255,15 @@ impl ControlledShellCapability {
         monitor: ScreenRect,
         thickness: i32,
     ) -> Result<ScreenRect, &'static str> {
+        self.reserve_taskbar_edge(monitor, thickness, TaskbarEdge::Bottom)
+    }
+
+    pub fn reserve_taskbar_edge(
+        &mut self,
+        monitor: ScreenRect,
+        thickness: i32,
+        edge: TaskbarEdge,
+    ) -> Result<ScreenRect, &'static str> {
         self.validate_active()?;
         if !self.appbar_registered
             || thickness <= 0
@@ -263,12 +273,16 @@ impl ControlledShellCapability {
             return Err("appbar-reserve-precondition");
         }
         let mut data = self.appbar_data();
-        data.uEdge = ABE_BOTTOM;
+        let (edge, top, bottom) = match edge {
+            TaskbarEdge::Top => (ABE_TOP, monitor.top, monitor.top.saturating_add(thickness)),
+            TaskbarEdge::Bottom => (ABE_BOTTOM, monitor.bottom.saturating_sub(thickness), monitor.bottom),
+        };
+        data.uEdge = edge;
         data.rc = RECT {
             left: monitor.left,
-            top: monitor.bottom.saturating_sub(thickness),
+            top,
             right: monitor.right,
-            bottom: monitor.bottom,
+            bottom,
         };
         // SAFETY: data is local and describes only the registered controlled HWND.
         unsafe { SHAppBarMessage(ABM_QUERYPOS, &mut data) };

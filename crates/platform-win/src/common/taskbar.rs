@@ -54,6 +54,7 @@ use windows::Win32::{
         },
     },
 };
+use settings_store::TaskbarEdge;
 use windows::core::{BOOL, PWSTR, w};
 
 use super::ffi_boundary::{CallbackFence, CallbackResult};
@@ -66,6 +67,9 @@ const DWMWCP_DONOTROUND: u32 = 1;
 const DWMWA_COLOR_NONE: u32 = 0xffff_fffe;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 const TASKBAR_RESIZE_SUBCLASS_ID: usize = 0x5253_5a45;
+const TASKBAR_LOCKED: usize = 1;
+const TASKBAR_DOCKED_TOP: usize = 2;
+const REVEAL_DOCKED_TOP: u32 = 1 << 31;
 static TASKBAR_AUTO_HIDE_REVEAL_MESSAGE: OnceLock<u32> = OnceLock::new();
 thread_local! {
     static TASKBAR_RESIZE_SESSIONS: RefCell<BTreeSet<isize>> = const { RefCell::new(BTreeSet::new()) };
@@ -132,6 +136,7 @@ unsafe extern "system" fn taskbar_resize_subclass_proc(
             pending.set(events);
         });
     }
+    let docked_top = ref_data & TASKBAR_DOCKED_TOP != 0;
     if TASKBAR_AUTO_HIDE_REVEAL_MESSAGE
         .get()
         .is_some_and(|registered| *registered != 0 && message == *registered)
@@ -141,7 +146,11 @@ unsafe extern "system" fn taskbar_resize_subclass_proc(
             if unsafe { GetClientRect(hwnd, &mut client) }.is_ok() {
                 let packed = lparam.0 as u64;
                 let client_top = (packed >> 32) as u32 as i32;
-                let client_height = (packed & u64::from(u32::MAX)) as u32 as i32;
+                let height_and_edge = packed as u32;
+                if (height_and_edge & REVEAL_DOCKED_TOP != 0) != docked_top {
+                    return;
+                }
+                let client_height = (height_and_edge & !REVEAL_DOCKED_TOP) as i32;
                 let _ = set_owned_taskbar_auto_hide_clip(hwnd.0 as isize, false);
                 let _ = configure_and_show_taskbar_window(
                     hwnd.0 as isize,
@@ -172,22 +181,30 @@ unsafe extern "system" fn taskbar_resize_subclass_proc(
             let _ = RemoveWindowSubclass(hwnd, Some(taskbar_resize_subclass_proc), id);
         }
     }
-    if message == WM_NCHITTEST && ref_data == 1 {
+    if message == WM_NCHITTEST && ref_data & TASKBAR_LOCKED != 0 {
         return LRESULT(HTCLIENT as isize);
     }
-    if message == WM_NCHITTEST && ref_data == 0 {
+    if message == WM_NCHITTEST {
         let mut window_rect = RECT::default();
         if unsafe { GetWindowRect(hwnd, &mut window_rect) }.is_ok() {
             let cursor_y = (lparam.0 >> 16) as i16 as i32;
             let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
             let resize_band = ((12u32.saturating_mul(dpi) + 48) / 96).max(1) as i32;
-            if cursor_y <= window_rect.top + resize_band {
+            if docked_top && cursor_y >= window_rect.bottom - resize_band {
+                return LRESULT(windows::Win32::UI::WindowsAndMessaging::HTBOTTOM as isize);
+            }
+            if !docked_top && cursor_y <= window_rect.top + resize_band {
                 return LRESULT(HTTOP as isize);
             }
         }
     }
     if message == WM_SIZING
-        && matches!(wparam.0 as u32, WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT)
+        && if docked_top {
+            use windows::Win32::UI::WindowsAndMessaging::{WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT};
+            matches!(wparam.0 as u32, WMSZ_BOTTOM | WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT)
+        } else {
+            matches!(wparam.0 as u32, WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT)
+        }
         && lparam.0 != 0
     {
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -196,7 +213,11 @@ unsafe extern "system" fn taskbar_resize_subclass_proc(
             let dpi = unsafe { GetDpiForWindow(hwnd) };
             let proposed_height = (proposed.bottom - proposed.top).max(1);
             let (_, outer_height) = quantized_taskbar_outer_height(proposed_height, dpi);
-            proposed.top = proposed.bottom - outer_height;
+            if docked_top {
+                proposed.bottom = proposed.top + outer_height;
+            } else {
+                proposed.top = proposed.bottom - outer_height;
+            }
         }));
         return LRESULT(1);
     }
@@ -229,6 +250,7 @@ pub fn post_owned_taskbar_reveal(
     client_left: i32,
     client_top: i32,
     client_height: i32,
+    edge: TaskbarEdge,
 ) -> Result<(), String> {
     if hwnd_identity == 0 || client_height <= 2 {
         return Err("taskbar-reveal-hwnd-zero".into());
@@ -244,7 +266,9 @@ pub fn post_owned_taskbar_reveal(
         {
             return Err("taskbar-reveal-hwnd-foreign".into());
         }
-        let packed = ((u64::from(client_top as u32)) << 32) | u64::from(client_height as u32);
+        let height_and_edge = client_height as u32
+            | if edge == TaskbarEdge::Top { REVEAL_DOCKED_TOP } else { 0 };
+        let packed = ((u64::from(client_top as u32)) << 32) | u64::from(height_and_edge);
         PostMessageW(
             Some(hwnd),
             taskbar_auto_hide_reveal_message().map_err(str::to_owned)?,
@@ -259,6 +283,14 @@ pub fn post_owned_taskbar_reveal(
 pub fn set_owned_taskbar_auto_hide_clip(
     hwnd_identity: isize,
     hidden: bool,
+) -> Result<bool, String> {
+    set_owned_taskbar_edge_clip(hwnd_identity, hidden, TaskbarEdge::Bottom)
+}
+
+pub fn set_owned_taskbar_edge_clip(
+    hwnd_identity: isize,
+    hidden: bool,
+    edge: TaskbarEdge,
 ) -> Result<bool, String> {
     if hwnd_identity == 0 {
         return Err("taskbar-auto-hide-clip-hwnd-zero".into());
@@ -284,7 +316,10 @@ pub fn set_owned_taskbar_auto_hide_clip(
         if width <= 0 || height <= 2 {
             return Err("taskbar-auto-hide-clip-geometry".into());
         }
-        let region = CreateRectRgn(0, height - 2, width, height);
+        let region = match edge {
+            TaskbarEdge::Bottom => CreateRectRgn(0, height - 2, width, height),
+            TaskbarEdge::Top => CreateRectRgn(0, 0, width, 2),
+        };
         if region.is_invalid() {
             return Err("taskbar-auto-hide-clip-region".into());
         }
@@ -339,6 +374,14 @@ pub fn launch_task_manager() -> Result<u32, &'static str> {
 }
 
 pub fn set_owned_taskbar_resizable(hwnd_identity: isize, resizable: bool) -> Result<bool, String> {
+    set_owned_taskbar_dock(hwnd_identity, resizable, TaskbarEdge::Bottom)
+}
+
+pub fn set_owned_taskbar_dock(
+    hwnd_identity: isize,
+    resizable: bool,
+    edge: TaskbarEdge,
+) -> Result<bool, String> {
     if hwnd_identity == 0 {
         return Err("taskbar-resize-hwnd-zero".into());
     }
@@ -359,7 +402,8 @@ pub fn set_owned_taskbar_resizable(hwnd_identity: isize, resizable: bool) -> Res
             hwnd,
             Some(taskbar_resize_subclass_proc),
             TASKBAR_RESIZE_SUBCLASS_ID,
-            usize::from(!resizable),
+            usize::from(!resizable) * TASKBAR_LOCKED
+                | usize::from(edge == TaskbarEdge::Top) * TASKBAR_DOCKED_TOP,
         )
         .as_bool()
         {
@@ -2117,7 +2161,7 @@ mod tests {
             "SWP_FRAMECHANGED",
             "GetWindowLongPtrW(hwnd, GWL_STYLE)",
             "SetWindowSubclass",
-            "message == WM_NCHITTEST && ref_data == 1",
+            "message == WM_NCHITTEST && ref_data & TASKBAR_LOCKED != 0",
             "RemoveWindowSubclass",
             "WM_ENTERSIZEMOVE",
             "WM_EXITSIZEMOVE | WM_NCDESTROY",
@@ -2217,7 +2261,12 @@ mod tests {
         let region_type =
             unsafe { windows::Win32::Graphics::Gdi::GetWindowRgnBox(hwnd, &mut region) };
         assert_ne!(region_type.0, 0);
-        assert_eq!(region.bottom - region.top, 2);
+        assert_eq!((region.top, region.bottom), (68, 70));
+        assert!(set_owned_taskbar_edge_clip(hwnd.0 as isize, true, TaskbarEdge::Top).unwrap());
+        let region_type =
+            unsafe { windows::Win32::Graphics::Gdi::GetWindowRgnBox(hwnd, &mut region) };
+        assert_ne!(region_type.0, 0);
+        assert_eq!((region.top, region.bottom), (0, 2));
         assert!(set_owned_taskbar_auto_hide_clip(hwnd.0 as isize, false).unwrap());
         unsafe { DestroyWindow(hwnd).unwrap() };
         assert!(move_owned_taskbar_client(hwnd.0 as isize, 0, 0, 640, 70).is_err());

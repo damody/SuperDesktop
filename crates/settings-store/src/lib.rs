@@ -11,7 +11,7 @@ pub use explorer_i18n::AppLocale;
 pub use schema::{
     AccessibilitySettings, DecodeOutcome, DesktopPosition, DesktopSettings, DesktopSortDirection,
     DesktopSortKey, ExecutionPreference, RuntimeMode, SettingsCorrection, SettingsError,
-    SettingsV1, StartSettings, TaskbarAlignment, TaskbarSearchMode, TaskbarSettings,
+    SettingsV1, StartSettings, TaskbarAlignment, TaskbarEdge, TaskbarSearchMode, TaskbarSettings,
     ThemePreference, WallpaperMode, WallpaperSettings,
 };
 pub use store::{

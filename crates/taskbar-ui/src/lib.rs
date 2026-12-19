@@ -32,7 +32,8 @@ pub use advanced::{
 };
 pub use auto_hide::{
     AUTO_HIDE_DELAY_MS, AUTO_HIDE_REVEAL_PIXELS, AutoHideEffect, AutoHideEndpoints, AutoHideInput,
-    AutoHideState, PhysicalPoint, PhysicalRect, auto_hide_endpoints, reduce_auto_hide,
+    AutoHideState, PhysicalPoint, PhysicalRect, auto_hide_endpoints, auto_hide_endpoints_for_edge,
+    reduce_auto_hide,
 };
 pub use grouping::{GroupModel, PinChange, TaskGroup};
 pub use interaction::{

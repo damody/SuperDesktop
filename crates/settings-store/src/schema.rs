@@ -83,6 +83,19 @@ pub enum TaskbarAlignment {
     Center,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TaskbarEdge {
+    #[default]
+    Bottom,
+    Top,
+}
+
+impl TaskbarEdge {
+    pub const fn from_top(top: bool) -> Self {
+        if top { Self::Top } else { Self::Bottom }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskbarSettings {
     pub rows: u8,
@@ -99,6 +112,7 @@ pub struct TaskbarSettings {
     pub show_task_view: bool,
     pub start_categories: bool,
     pub alignment: TaskbarAlignment,
+    pub edge: TaskbarEdge,
 }
 
 impl Default for TaskbarSettings {
@@ -118,6 +132,7 @@ impl Default for TaskbarSettings {
             show_task_view: true,
             start_categories: true,
             alignment: TaskbarAlignment::Left,
+            edge: TaskbarEdge::Bottom,
         }
     }
 }
@@ -248,6 +263,9 @@ impl SettingsV1 {
             settings.taskbar.previews_enabled =
                 take_bool(&mut taskbar, "previews_enabled").unwrap_or(true);
             settings.taskbar.all_monitors = take_bool(&mut taskbar, "all_monitors").unwrap_or(true);
+            settings.taskbar.edge = TaskbarEdge::from_top(
+                take_string(&mut taskbar, "edge").as_deref() == Some("top"),
+            );
             settings.taskbar.windows_on_current_monitor =
                 take_bool(&mut taskbar, "windows_on_current_monitor").unwrap_or(false);
             settings.taskbar.search_mode = take_string(&mut taskbar, "search_mode")
@@ -388,6 +406,13 @@ impl SettingsV1 {
                 ("rows".into(), Value::Number(i64::from(self.taskbar.rows))),
                 ("locked".into(), Value::Bool(self.taskbar.locked)),
                 ("auto_hide".into(), Value::Bool(self.taskbar.auto_hide)),
+                (
+                    "edge".into(),
+                    Value::String(match self.taskbar.edge {
+                        TaskbarEdge::Top => "top",
+                        TaskbarEdge::Bottom => "bottom",
+                    }.into()),
+                ),
                 (
                     "combine_groups".into(),
                     Value::Bool(self.taskbar.combine_groups),
@@ -800,9 +825,10 @@ mod tests {
         assert!(!defaults.taskbar.show_labels);
         assert!(defaults.taskbar.locked);
         assert!(!defaults.taskbar.auto_hide);
+        assert_eq!(defaults.taskbar.edge, TaskbarEdge::Bottom);
 
         let configured = SettingsV1::decode(
-            r#"{"schema_version":1,"taskbar":{"rows":3,"locked":false,"auto_hide":true,"search_mode":"box","launcher_shortcut_enabled":true,"show_task_view":false,"alignment":"center","combine_groups":true}}"#,
+            r#"{"schema_version":1,"taskbar":{"rows":3,"locked":false,"auto_hide":true,"edge":"top","search_mode":"box","launcher_shortcut_enabled":true,"show_task_view":false,"alignment":"center","combine_groups":true}}"#,
         )
         .unwrap()
         .settings;
@@ -812,6 +838,7 @@ mod tests {
         assert_eq!(configured.taskbar.alignment, TaskbarAlignment::Center);
         assert!(!configured.taskbar.locked);
         assert!(configured.taskbar.auto_hide);
+        assert_eq!(configured.taskbar.edge, TaskbarEdge::Top);
         assert_eq!(
             SettingsV1::decode(&configured.encode()).unwrap().settings,
             configured

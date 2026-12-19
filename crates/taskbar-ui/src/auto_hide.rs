@@ -1,3 +1,5 @@
+use settings_store::TaskbarEdge;
+
 pub const AUTO_HIDE_DELAY_MS: u64 = 500;
 pub const AUTO_HIDE_REVEAL_PIXELS: i32 = 2;
 
@@ -42,30 +44,42 @@ pub fn auto_hide_endpoints(
     anchor_bottom: i32,
     visible_height: i32,
 ) -> Option<AutoHideEndpoints> {
+    auto_hide_endpoints_for_edge(left, right, anchor_bottom, visible_height, TaskbarEdge::Bottom)
+}
+
+pub fn auto_hide_endpoints_for_edge(
+    left: i32,
+    right: i32,
+    anchor: i32,
+    visible_height: i32,
+    edge: TaskbarEdge,
+) -> Option<AutoHideEndpoints> {
     if right <= left || visible_height <= AUTO_HIDE_REVEAL_PIXELS {
         return None;
     }
-    let visible = PhysicalRect {
-        left,
-        top: anchor_bottom.saturating_sub(visible_height),
-        right,
-        bottom: anchor_bottom,
+    let rect = |top, bottom| PhysicalRect { left, top, right, bottom };
+    let (visible, reveal, hidden) = match edge {
+        TaskbarEdge::Bottom => {
+            let hidden_top = anchor.saturating_sub(AUTO_HIDE_REVEAL_PIXELS);
+            (
+                rect(anchor.saturating_sub(visible_height), anchor),
+                rect(hidden_top, anchor),
+                rect(hidden_top, hidden_top.saturating_add(visible_height)),
+            )
+        }
+        TaskbarEdge::Top => {
+            let hidden_bottom = anchor.saturating_add(AUTO_HIDE_REVEAL_PIXELS);
+            (
+                rect(anchor, anchor.saturating_add(visible_height)),
+                rect(anchor, hidden_bottom),
+                rect(hidden_bottom.saturating_sub(visible_height), hidden_bottom),
+            )
+        }
     };
-    let hidden_top = anchor_bottom.saturating_sub(AUTO_HIDE_REVEAL_PIXELS);
     Some(AutoHideEndpoints {
         visible,
-        hidden: PhysicalRect {
-            left,
-            top: hidden_top,
-            right,
-            bottom: hidden_top.saturating_add(visible_height),
-        },
-        reveal: PhysicalRect {
-            left,
-            top: hidden_top,
-            right,
-            bottom: anchor_bottom,
-        },
+        hidden,
+        reveal,
     })
 }
 
@@ -185,6 +199,14 @@ mod tests {
         assert_eq!(value.reveal.width(), 1920);
         assert!(auto_hide_endpoints(0, 0, 100, 70).is_none());
         assert!(auto_hide_endpoints(0, 100, 100, 2).is_none());
+    }
+
+    #[test]
+    fn top_endpoint_leaves_two_pixels_at_the_top_edge() {
+        let value = auto_hide_endpoints_for_edge(-1600, 0, -800, 60, TaskbarEdge::Top).unwrap();
+        assert_eq!((value.visible.top, value.visible.bottom), (-800, -740));
+        assert_eq!((value.reveal.top, value.reveal.bottom), (-800, -798));
+        assert_eq!((value.hidden.top, value.hidden.bottom), (-858, -798));
     }
 
     #[test]

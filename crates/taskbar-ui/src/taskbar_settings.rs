@@ -7,7 +7,7 @@ use gpui::{
     MouseUpEvent, ParentElement, Pixels, Render, ScrollHandle, StatefulInteractiveElement, Styled,
     Subscription, Toggled, Window, canvas, div, point, prelude::FluentBuilder as _, px, rgb,
 };
-use settings_store::{SettingsV1, TaskbarAlignment, TaskbarSearchMode, TaskbarSettings, ThemePreference};
+use settings_store::{SettingsV1, TaskbarAlignment, TaskbarEdge, TaskbarSearchMode, TaskbarSettings, ThemePreference};
 
 /// Resolves the active SuperDesktop UI locale.
 ///
@@ -264,6 +264,7 @@ const fn setting_glyph(id: TaskbarSettingId) -> &'static str {
         TaskbarSettingId::TouchKeyboard => "⌨",
         TaskbarSettingId::OtherTrayIcons => "⋯",
         TaskbarSettingId::Alignment => "↔",
+        TaskbarSettingId::Edge => "↕",
         TaskbarSettingId::Labels => "Aa",
         TaskbarSettingId::CombineGroups => "▤",
         TaskbarSettingId::Previews => "▧",
@@ -545,6 +546,7 @@ pub enum TaskbarSettingId {
     Locked,
     Rows,
     Alignment,
+    Edge,
     PenMenu,
     TouchKeyboard,
     AutoHide,
@@ -790,6 +792,18 @@ impl TaskbarSettingsModel {
                 None,
             ),
             row(
+                TaskbarSettingId::Edge,
+                TaskbarSettingsSection::Behaviors,
+                "Taskbar position",
+                "Place the taskbar at the top or bottom of the display",
+                match s.edge {
+                    TaskbarEdge::Top => "Top",
+                    TaskbarEdge::Bottom => "Bottom",
+                },
+                true,
+                None,
+            ),
+            row(
                 TaskbarSettingId::Labels,
                 TaskbarSettingsSection::Behaviors,
                 "Show labels",
@@ -950,6 +964,9 @@ impl TaskbarSettingsModel {
                     candidate.rows + 1
                 }
             }
+            TaskbarSettingId::Edge => {
+                candidate.edge = TaskbarEdge::from_top(candidate.edge == TaskbarEdge::Bottom);
+            }
             TaskbarSettingId::Alignment => {
                 candidate.alignment = match candidate.alignment {
                     TaskbarAlignment::Left => TaskbarAlignment::Center,
@@ -1020,6 +1037,7 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
         TaskbarSettingId::TouchKeyboard => catalog.t("desktop-setting-touch-keyboard"),
         TaskbarSettingId::OtherTrayIcons => catalog.t("desktop-setting-other-tray"),
         TaskbarSettingId::Alignment => catalog.t("desktop-setting-alignment"),
+        TaskbarSettingId::Edge => catalog.t("desktop-setting-taskbar-edge"),
         TaskbarSettingId::Labels => catalog.t("desktop-setting-labels"),
         TaskbarSettingId::CombineGroups => catalog.t("desktop-setting-combine"),
         TaskbarSettingId::Previews => catalog.t("desktop-setting-previews"),
@@ -1043,6 +1061,7 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
         TaskbarSettingId::TouchKeyboard => catalog.t("desktop-setting-touch-keyboard-help"),
         TaskbarSettingId::OtherTrayIcons => catalog.t("desktop-setting-other-tray-help"),
         TaskbarSettingId::Alignment => catalog.t("desktop-setting-alignment-help"),
+        TaskbarSettingId::Edge => catalog.t("desktop-setting-taskbar-edge-help"),
         TaskbarSettingId::Labels => catalog.t("desktop-setting-labels-help"),
         TaskbarSettingId::CombineGroups => catalog.t("desktop-setting-combine-help"),
         TaskbarSettingId::Previews => catalog.t("desktop-setting-previews-help"),
@@ -1065,6 +1084,8 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
         "Search box" => catalog.t("desktop-value-search-box"),
         "Left" => catalog.t("desktop-value-left"),
         "Center" => catalog.t("desktop-value-center"),
+        "Top" => catalog.t("desktop-setting-value-top"),
+        "Bottom" => catalog.t("desktop-setting-value-bottom"),
         "Never" => catalog.t("desktop-value-never"),
         "Open" => catalog.t("desktop-value-open"),
         "1 row" => catalog.t("desktop-value-1-row"),
