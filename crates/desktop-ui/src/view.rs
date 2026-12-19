@@ -8,7 +8,7 @@ use std::{
 };
 
 use gpui::{
-    AppContext, Context, DragMoveEvent, FocusHandle, InteractiveElement, IntoElement, MouseButton,
+    AppContext, Context, DragMoveEvent, FocusHandle, ImageSource, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Render,
     StatefulInteractiveElement, Styled, StyledImage, Window, div, img, prelude::FluentBuilder as _,
     px, rgb, rgba,
@@ -203,7 +203,7 @@ pub struct DesktopView {
     cancel_transfer_action: Option<CancelTransferAction>,
     rendered_action: Option<Rc<dyn Fn()>>,
     keyboard_focus: Option<FocusHandle>,
-    wallpaper: Option<PathBuf>,
+    wallpaper: Option<ImageSource>,
     rename_target: Option<String>,
     rename_buffer: String,
     context_menu: Option<MenuModel>,
@@ -407,8 +407,12 @@ impl DesktopView {
     }
 
     pub fn with_wallpaper(mut self, path: PathBuf) -> Self {
-        self.wallpaper = Some(path);
+        self.set_wallpaper_source(path.into());
         self
+    }
+
+    pub fn set_wallpaper_source(&mut self, wallpaper: ImageSource) {
+        self.wallpaper = Some(wallpaper);
     }
 
     pub fn enable_keyboard_focus(mut self, window: &mut Window, cx: &mut Context<Self>) -> Self {

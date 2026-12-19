@@ -1,4 +1,11 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::{BufRead, Seek},
+    path::Path,
+    sync::Arc,
+};
+
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, imageops::FilterType};
 
 use crate::LogicalRect;
 
@@ -160,9 +167,101 @@ impl<T> BoundedWallpaperCache<T> {
     }
 }
 
+pub struct PreparedWallpaper {
+    pub original_size: ImageSize,
+    pub render_size: ImageSize,
+    pub image: Arc<gpui::RenderImage>,
+}
+
+/// Prepares one static raster for the largest physical viewport that will show it.
+pub fn load_wallpaper_for_viewport(
+    path: &Path,
+    viewport: ImageSize,
+) -> image::ImageResult<Option<PreparedWallpaper>> {
+    let reader = ImageReader::open(path)?.with_guessed_format()?;
+    prepare_wallpaper(reader, viewport)
+}
+
+fn prepare_wallpaper<R: BufRead + Seek>(
+    reader: ImageReader<R>,
+    viewport: ImageSize,
+) -> image::ImageResult<Option<PreparedWallpaper>> {
+    // Keep the asset loader for formats it may animate or render as vectors.
+    if !matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png)) {
+        return Ok(None);
+    }
+    let decoder = reader.into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    let original_size = ImageSize { width, height };
+    let render_size = wallpaper_cover_raster_size(original_size, viewport);
+    if render_size == original_size {
+        return Ok(None);
+    }
+    let mut pixels = DynamicImage::from_decoder(decoder)?
+        .resize_exact(render_size.width, render_size.height, FilterType::Triangle)
+        .into_rgba8();
+    // GPUI's Windows polychrome atlas expects BGRA.
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Ok(Some(PreparedWallpaper {
+        original_size,
+        render_size,
+        image: Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)])),
+    }))
+}
+
+fn wallpaper_cover_raster_size(original: ImageSize, viewport: ImageSize) -> ImageSize {
+    if original.width == 0 || original.height == 0 || viewport.width == 0 || viewport.height == 0 {
+        return original;
+    }
+    let scale = (f64::from(viewport.width) / f64::from(original.width))
+        .max(f64::from(viewport.height) / f64::from(original.height))
+        .min(1.0);
+    ImageSize {
+        width: (f64::from(original.width) * scale).ceil() as u32,
+        height: (f64::from(original.height) * scale).ceil() as u32,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wallpaper_raster_fits_the_physical_cover_without_upscaling() {
+        let source = ImageSize { width: 3840, height: 2160 };
+        assert_eq!(
+            wallpaper_cover_raster_size(source, ImageSize { width: 1920, height: 1080 }),
+            ImageSize { width: 1920, height: 1080 },
+        );
+        assert_eq!(
+            wallpaper_cover_raster_size(source, ImageSize { width: 1080, height: 1920 }),
+            ImageSize { width: 3414, height: 1920 },
+        );
+        assert_eq!(
+            wallpaper_cover_raster_size(source, ImageSize { width: 5120, height: 2880 }),
+            source,
+        );
+    }
+
+    #[test]
+    fn raster_loader_resizes_static_images_and_keeps_small_assets_on_the_original_route() {
+        use std::io::Cursor;
+
+        let original = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            32, 16, image::Rgba([215, 33, 24, 255]),
+        ));
+        let mut bytes = Cursor::new(Vec::new());
+        original.write_to(&mut bytes, ImageFormat::Png).unwrap();
+        let bytes = bytes.into_inner();
+        let read = || ImageReader::with_format(Cursor::new(bytes.as_slice()), ImageFormat::Png);
+        let scaled = prepare_wallpaper(read(), ImageSize { width: 8, height: 8 })
+            .unwrap().unwrap();
+        assert_eq!(scaled.original_size, ImageSize { width: 32, height: 16 });
+        assert_eq!(scaled.render_size, ImageSize { width: 16, height: 8 });
+        assert!(prepare_wallpaper(read(), ImageSize { width: 32, height: 16 }).unwrap().is_none());
+    }
     fn rect(w: f32, h: f32) -> LogicalRect {
         LogicalRect::new(0.0, 0.0, w, h).unwrap()
     }

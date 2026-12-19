@@ -36,7 +36,8 @@ pub use operations::{
 };
 pub use view::{DesktopTransferStatus, DesktopView};
 pub use wallpaper::{
-    BoundedWallpaperCache, ImageSize, Placement, WallpaperError, WallpaperMode, wallpaper_placement,
+    BoundedWallpaperCache, ImageSize, Placement, WallpaperError, WallpaperMode,
+    load_wallpaper_for_viewport, wallpaper_placement,
 };
 pub use watcher::{DesktopWatcherQueue, WatcherDelta, WatcherKind, WatcherPush};
 

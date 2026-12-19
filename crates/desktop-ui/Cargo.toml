@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 gpui.workspace = true
-image.workspace = true
+image = { workspace = true, features = ["jpeg", "png"] }
 platform-win = { path = "../platform-win" }
 shell-core = { path = "../shell-core" }
 shell-provider-protocol = { path = "../shell-provider-protocol" }

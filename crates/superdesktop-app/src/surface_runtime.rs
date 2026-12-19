@@ -14,7 +14,8 @@ use std::{
 use desktop_ui::{
     AccessibleAction, AccessibleNode, DeletePolicy, DesktopItem, DesktopOperation,
     DesktopOperationController, DesktopOperationRequest, DesktopOperationTerminal,
-    DesktopTransferStatus, DesktopView, MenuModel, TransferIntent, execute_desktop_operation,
+    DesktopTransferStatus, DesktopView, ImageSize, MenuModel, TransferIntent,
+    execute_desktop_operation, load_wallpaper_for_viewport,
 };
 use gpui::{
     App, AppContext, Bounds, EntityInputHandler, Window, WindowBackgroundAppearance, WindowBounds,
@@ -4524,7 +4525,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     Some("taskbar" | "taskbar-auto-hide" | "taskbar-idle")
                 ) && !hidden_start_verification {
                     let desktop_monitor = monitor.clone();
-                    let desktop_wallpaper = wallpaper.clone();
                     let desktop_error = Rc::clone(&init_error);
                     let desktop_namespace_for_view = Rc::clone(&desktop_namespace);
                     let desktop_operations_for_view = Rc::clone(&desktop_operations);
@@ -4613,7 +4613,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             let cancel_transfer_runtime = desktop_transfers_for_view.clone();
                             let cancel_transfer_operations =
                                 Rc::clone(&desktop_operations_for_view);
-                            let mut view = DesktopView::new(
+                            let view = DesktopView::new(
                                 nodes,
                                 false,
                             )
@@ -4745,9 +4745,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 )
                             }))
                             .with_rendered_action(Rc::new(trace_rendered_frame));
-                            if let Some(path) = desktop_wallpaper.clone() {
-                                view = view.with_wallpaper(path);
-                            }
                             if interactive {
                                 view.enable_keyboard_focus(window, cx)
                             } else {
@@ -4763,6 +4760,54 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     desktop_handles.push(desktop);
                 }
 
+            }
+
+            if let Some(path) = wallpaper.clone().filter(|_| !desktop_handles.is_empty()) {
+                let viewport = snapshot.monitors.iter().fold(
+                    ImageSize { width: 0, height: 0 },
+                    |size, monitor| ImageSize {
+                        width: size.width.max(
+                            monitor.bounds.right.saturating_sub(monitor.bounds.left).max(0) as u32,
+                        ),
+                        height: size.height.max(
+                            monitor.bounds.bottom.saturating_sub(monitor.bounds.top).max(0) as u32,
+                        ),
+                    },
+                );
+                let handles = desktop_handles.clone();
+                let app = cx.to_async();
+                let background = cx.background_executor().clone();
+                cx.foreground_executor().spawn(async move {
+                    let prepared = background.spawn(async move {
+                        let prepared = load_wallpaper_for_viewport(&path, viewport);
+                        (path, prepared)
+                    }).await;
+                    let (source, raster) = match prepared {
+                        (_, Ok(Some(wallpaper))) => (
+                            gpui::ImageSource::from(wallpaper.image),
+                            Some((wallpaper.original_size, wallpaper.render_size)),
+                        ),
+                        (path, _) => (gpui::ImageSource::from(path), None),
+                    };
+                    let _ = app.try_update(|app| {
+                        let mut updated = false;
+                        for handle in handles {
+                            updated |= handle.update(app, |view, _, cx| {
+                                view.set_wallpaper_source(source.clone());
+                                cx.notify();
+                            }).is_ok();
+                        }
+                        if updated {
+                            trace_action("wallpaper:loaded");
+                            if let Some((original, render)) = raster {
+                                trace_action(&format!(
+                                    "wallpaper:raster:{}x{}:{}x{}",
+                                    original.width, original.height, render.width, render.height,
+                                ));
+                            }
+                        }
+                    });
+                }).detach();
             }
 
             trace_action(&format!("desktop:owned-surfaces:{}", desktop_handles.len()));
@@ -6437,10 +6482,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             }
             let appearance = taskbar_ui::desktop_appearance(cx.window_appearance());
             trace_action(&format!("theme:{}", appearance.as_str()));
-            if wallpaper.is_some() {
-                trace_action("wallpaper:loaded");
-            }
-
             let first_taskbar = live_taskbars.borrow().first().map(|surface| {
                 (surface.handle, Rc::clone(&surface.start))
             });
