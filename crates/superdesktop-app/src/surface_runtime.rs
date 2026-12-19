@@ -4400,6 +4400,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     continue;
                 }
                 let taskbar_monitor = monitor.clone();
+                let auto_hide_monitor = Arc::new(Mutex::new(Some(taskbar_monitor.clone())));
                 let notification_overflow_settings = Rc::clone(&persisted_settings);
                 let taskbar_tasks = initial_tasks.clone();
                 let taskbar_error = Rc::clone(&init_error);
@@ -4408,7 +4409,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let taskbar_resize_store = Rc::clone(&settings_store);
                 let taskbar_resize_target = Rc::clone(&settings_target);
                 let taskbar_resize_settings = Rc::clone(&persisted_settings);
-                let taskbar_resize_monitor = taskbar_monitor.clone();
+                let taskbar_resize_monitor = Arc::clone(&auto_hide_monitor);
                 let taskbar_resize_settle = Rc::new(RefCell::new(None::<Instant>));
                 let auto_hide_resize_settle = Rc::clone(&taskbar_resize_settle);
                 let auto_hide_state = Rc::new(RefCell::new(AutoHideState::Visible));
@@ -4442,7 +4443,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let start_settings_store = Rc::clone(&settings_store);
                 let start_settings_target = Rc::clone(&settings_target);
                 let start_persisted_settings = Rc::clone(&persisted_settings);
-                let start_monitor = taskbar_monitor.clone();
+                let start_monitor = Arc::clone(&auto_hide_monitor);
                 let flyout_window =
                     Rc::new(RefCell::new(None::<gpui::WindowHandle<TaskFlyoutView>>));
                 let flyout_window_for_taskbar = Rc::clone(&flyout_window);
@@ -4511,7 +4512,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let context_settings_target = Rc::clone(&settings_target);
                 let context_persisted_settings = Rc::clone(&persisted_settings);
                 let production_taskbar_settings = persisted_settings.borrow().taskbar.clone();
-                let auto_hide_monitor = Arc::new(Mutex::new(Some(taskbar_monitor.clone())));
                 let close_monitor = Arc::clone(&auto_hide_monitor);
                 let close_settings = Rc::clone(&persisted_settings);
                 let close_worker_stop = Arc::clone(&auto_hide_worker_stop);
@@ -4739,7 +4739,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let preview_owned_shell_for_hover = shell;
                         let preview_taskbar_rows_for_click = production_taskbar_settings.rows;
                         let preview_taskbar_rows_for_hover = production_taskbar_settings.rows;
-                        let start_taskbar_rows = production_taskbar_settings.rows;
                         let jump_list_taskbar_rows = production_taskbar_settings.rows;
                         let taskbar_hwnd_for_click = Rc::clone(&taskbar_hwnd_identity);
                         let taskbar_hwnd_for_hover = Rc::clone(&taskbar_hwnd_identity);
@@ -4802,6 +4801,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     }
                                     *start_window_for_taskbar.borrow_mut() = None;
                                 }
+                                let Some(start_monitor) = start_monitor.lock().ok().and_then(|monitor| monitor.clone()) else {
+                                    return;
+                                };
                                 let catalog = platform_win::common::start_search::settings_catalog();
                                 let search = start_search_for_taskbar.clone();
                                 let dismiss_slot = Rc::clone(&start_window_for_taskbar);
@@ -4820,13 +4822,16 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let resize_target = Rc::clone(&start_settings_target);
                                 let resize_settings = Rc::clone(&start_persisted_settings);
                                 let resize_monitor = start_monitor.clone();
-                                let start_alignment = {
-                                    start_persisted_settings.borrow().taskbar.alignment
-                                };
-                                let start_categories = start_persisted_settings.borrow().taskbar.start_categories;
-                                let (start_width, start_height) = {
+                                let (start_alignment, start_categories, start_taskbar_rows,
+                                     start_width, start_height) = {
                                     let settings = start_persisted_settings.borrow();
-                                    (settings.start.width_dip, settings.start.height_dip)
+                                    (
+                                        settings.taskbar.alignment,
+                                        settings.taskbar.start_categories,
+                                        settings.taskbar.rows,
+                                        settings.start.width_dip,
+                                        settings.start.height_dip,
+                                    )
                                 };
                                 let start_limits = start_window_size_limits(
                                     &start_monitor,
@@ -5458,6 +5463,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 }
                             }),
                             resize_rows: Rc::new(move |rows, window, _| {
+                                let Some(taskbar_resize_monitor) = taskbar_resize_monitor.lock().ok().and_then(|monitor| monitor.clone()) else {
+                                    return false;
+                                };
                                 let rows = rows.clamp(1, 3);
                                 let current = taskbar_resize_settings.borrow().clone();
                                 if current.taskbar.rows != rows {
@@ -8111,6 +8119,17 @@ mod live_parity_tests {
             .placement
             .unwrap();
         assert_eq!((resized.left, resized.top, resized.height), (1920, 970, 70));
+        let original_start = start_window_geometry(&secondary, false, 1, TaskbarAlignment::Left);
+        let reconnected_start = start_window_geometry(&reconnected, false, 1, TaskbarAlignment::Left);
+        let reconnected_two_rows = start_window_geometry(&reconnected, false, 2, TaskbarAlignment::Left);
+        assert!(original_start.left < 0.0 && reconnected_start.left > 0.0);
+        assert!(
+            (reconnected_start.top + reconnected_start.height)
+                - (reconnected_two_rows.top + reconnected_two_rows.height)
+                >= taskbar_ui::WindowsGuiMetrics::taskbar_height(2)
+                    - taskbar_ui::WindowsGuiMetrics::taskbar_height(1)
+                    - 0.01
+        );
     }
 
     #[test]
@@ -8124,8 +8143,8 @@ mod live_parity_tests {
             "let existing_jump_list = *jump_list_window_for_taskbar.borrow()",
             "let existing_context = *context_window_for_taskbar.borrow()",
             "let existing_settings = *settings_slot_for_action.borrow()",
-            "let start_alignment = {",
-            "start_persisted_settings.borrow().taskbar.alignment",
+            "let (start_alignment, start_categories, start_taskbar_rows,",
+            "settings.taskbar.alignment,",
             "start_options(",
             "ShellHotkeyAction::OpenSearch",
             "ShellHotkeyAction::ToggleStart",
