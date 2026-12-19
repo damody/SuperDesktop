@@ -21,6 +21,8 @@ use shell_provider_protocol::{
     rank_search_results,
 };
 
+use crate::start::StartAppCategory;
+
 pub(crate) const SEARCH_DEBOUNCE: Duration = Duration::from_millis(50);
 pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(2);
 const KNOWN_FOLDER_TIMEOUT: Duration = Duration::from_millis(150);
@@ -290,7 +292,7 @@ impl StartSearch {
                         if let Some(packaged) = packaged.try_lock()
                             && let Some(apps) = fresh_application_catalog(&packaged)
                         {
-                            results.extend(matching_packaged_apps(&query.text, apps).cloned());
+                            results.extend(matching_packaged_apps(&query.text, apps));
                             rank_search_results(&query.text, &mut results, &Default::default());
                             results.truncate(query.max_results);
                         }
@@ -347,10 +349,22 @@ impl StartSearch {
 pub(crate) fn matching_packaged_apps<'a>(
     query: &str,
     apps: &'a [SearchResult],
-) -> impl Iterator<Item = &'a SearchResult> {
+) -> impl Iterator<Item = SearchResult> + 'a {
     let needle = query.trim().to_lowercase();
-    apps.iter().filter(move |app| {
-        !needle.is_empty() && app.title.to_lowercase().contains(&needle)
+    apps.iter().filter_map(move |app| {
+        if needle.is_empty() {
+            return None;
+        }
+        if app.title.to_lowercase().contains(&needle) {
+            return Some(app.clone());
+        }
+        let (_, alias) = StartAppCategory::packaged_details(app)?;
+        if !alias.to_ascii_lowercase().contains(&needle) {
+            return None;
+        }
+        let mut result = app.clone();
+        result.subtitle = Some(std::mem::replace(&mut result.title, alias.into()));
+        Some(result)
     })
 }
 

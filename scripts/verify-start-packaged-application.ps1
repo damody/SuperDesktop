@@ -1,7 +1,8 @@
 #Requires -Version 7.0
 param(
     [Parameter(Mandatory)][string]$Executable,
-    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-start-packaged-' + [Guid]::NewGuid().ToString('N')))
+    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-start-packaged-' + [Guid]::NewGuid().ToString('N'))),
+    [switch]$EnglishName
 )
 
 Set-StrictMode -Version Latest
@@ -16,6 +17,7 @@ $app = $apps.Items() | Where-Object {
 } | Select-Object -First 1
 if (!$app) { throw 'The Windows Calculator package is required for this verification.' }
 $name = [string]$app.Name
+$query = if ($EnglishName) { 'Calculator' } else { $name }
 $aumid = [string]$app.Path
 
 if (-not ('SuperDesktopPrivatePreview' -as [type])) {
@@ -28,7 +30,7 @@ foreach ($variable in @('LOCALAPPDATA', 'APPDATA', 'ProgramData')) {
 }
 $environment.Add('SUPERDESKTOP_VERIFICATION_SURFACE', 'start-packaged-application')
 $environment.Add('SUPERDESKTOP_VERIFICATION_STATE_MATRIX', $null)
-$environment.Add('SUPERDESKTOP_VERIFICATION_PACKAGED_NAME', $name)
+$environment.Add('SUPERDESKTOP_VERIFICATION_PACKAGED_NAME', $query)
 $environment.Add('SUPERDESKTOP_VERIFICATION_PACKAGED_AUMID', $aumid)
 $environment.Add('SUPERDESKTOP_ACTION_TRACE', $trace)
 $preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), 5500, $environment)
@@ -43,6 +45,7 @@ $found = Select-String -LiteralPath $trace -Pattern ' start:packaged-result-ms:(
 if (!$found) { throw "Start did not display the Windows Calculator package. See $trace." }
 [ordered]@{
     application = $name
+    query = $query
     aumid = $aumid
     resultMs = [long]$found.Matches[0].Groups[1].Value
     trace = $trace

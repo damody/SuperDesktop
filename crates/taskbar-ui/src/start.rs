@@ -181,7 +181,52 @@ impl StartAppCategory {
         })
     }
 
+    pub(crate) fn packaged_details(app: &SearchResult) -> Option<(Self, &'static str)> {
+        let (family, _) = app.id.strip_prefix("packaged:")?.split_once('!')?;
+        Some(match family {
+            "microsoft.windowscalculator_8wekyb3d8bbwe" => (Self::Utilities, "Calculator"),
+            "microsoft.windowsnotepad_8wekyb3d8bbwe" => (Self::Utilities, "Notepad"),
+            "microsoft.windowsalarms_8wekyb3d8bbwe" => (Self::Utilities, "Windows Clock"),
+            "microsoft.screensketch_8wekyb3d8bbwe" => (Self::Utilities, "Snipping Tool"),
+            "windows.immersivecontrolpanel_cw5n1h2txyewy" => (Self::Utilities, "Settings"),
+            "microsoft.windowsstore_8wekyb3d8bbwe" => (Self::Utilities, "Microsoft Store"),
+            "microsoft.sechealthui_8wekyb3d8bbwe" => (Self::Utilities, "Windows Security"),
+            "microsoft.gethelp_8wekyb3d8bbwe" => (Self::Utilities, "Get Help"),
+            "microsoft.windowsfeedbackhub_8wekyb3d8bbwe" => (Self::Utilities, "Feedback Hub"),
+            "microsoft.paint_8wekyb3d8bbwe" => (Self::Creativity, "Paint"),
+            "microsoft.windows.photos_8wekyb3d8bbwe" => (Self::Creativity, "Microsoft Photos"),
+            "microsoft.windowscamera_8wekyb3d8bbwe" => (Self::Creativity, "Windows Camera"),
+            "microsoft.windowssoundrecorder_8wekyb3d8bbwe" => {
+                (Self::Creativity, "Windows Sound Recorder")
+            }
+            "clipchamp.clipchamp_yxz26nhyzhsrt" => (Self::Creativity, "Microsoft Clipchamp"),
+            "microsoft.windowsterminal_8wekyb3d8bbwe" => (Self::Development, "Windows Terminal"),
+            "microsoft.windowsterminalpreview_8wekyb3d8bbwe" => {
+                (Self::Development, "Windows Terminal Preview")
+            }
+            "microsoft.powershell_8wekyb3d8bbwe" => (Self::Development, "PowerShell"),
+            "microsoft.gamingapp_8wekyb3d8bbwe" | "microsoft.xboxapp_8wekyb3d8bbwe" => {
+                (Self::Games, "Xbox")
+            }
+            "microsoft.xboxgamingoverlay_8wekyb3d8bbwe" => (Self::Games, "Xbox Game Bar"),
+            "microsoft.todos_8wekyb3d8bbwe" => (Self::Productivity, "Microsoft To Do"),
+            "microsoft.microsoftstickynotes_8wekyb3d8bbwe" => (Self::Productivity, "Sticky Notes"),
+            "microsoft.microsoftofficehub_8wekyb3d8bbwe" => {
+                (Self::Productivity, "Microsoft 365 Copilot")
+            }
+            "microsoft.outlookforwindows_8wekyb3d8bbwe" => {
+                (Self::Productivity, "Outlook for Windows")
+            }
+            "msteams_8wekyb3d8bbwe" => (Self::Productivity, "Microsoft Teams"),
+            "microsoft.powerautomatedesktop_8wekyb3d8bbwe" => (Self::Productivity, "Power Automate"),
+            _ => return None,
+        })
+    }
+
     fn classify(app: &SearchResult) -> Self {
+        if let Some((category, _)) = Self::packaged_details(app) {
+            return category;
+        }
         let title = app.title.to_lowercase();
         let folder = app
             .subtitle
@@ -207,6 +252,7 @@ impl StartAppCategory {
                     "sdk",
                     "filezilla",
                     "development",
+                    "終端機",
                 ][..],
             ),
             (
@@ -223,6 +269,8 @@ impl StartAppCategory {
                     "clipchamp",
                     "photo",
                     "video editor",
+                    "小畫家",
+                    "錄音機",
                 ][..],
             ),
             (
@@ -244,6 +292,7 @@ impl StartAppCategory {
                     "chrome",
                     "libreoffice",
                     "obsidian",
+                    "待辦事項",
                 ][..],
             ),
             (
@@ -261,6 +310,8 @@ impl StartAppCategory {
                     "system",
                     "設定",
                     "工具",
+                    "小算盤",
+                    "記事本",
                 ][..],
             ),
         ] {
@@ -541,6 +592,7 @@ impl StartModel {
     }
 
     pub fn record_recent(&mut self, item: SearchResult) {
+        let item = self.with_catalog_app_name(item);
         self.recent.retain(|existing| existing.id != item.id);
         self.recent.insert(0, item);
         self.recent.truncate(20);
@@ -558,9 +610,22 @@ impl StartModel {
             self.pinned.remove(index);
             false
         } else {
+            let item = self.with_catalog_app_name(item);
             self.pinned.push(item);
             true
         }
+    }
+
+    fn with_catalog_app_name(&self, mut item: SearchResult) -> SearchResult {
+        if item.id.starts_with("packaged:") {
+            if let Some(catalog_item) = self.all_apps.iter().find(|app| app.id == item.id) {
+                return catalog_item.clone();
+            }
+            if let Some(localized_name) = item.subtitle.take() {
+                item.title = localized_name;
+            }
+        }
+        item
     }
 
     pub fn snapshot(&self) -> StartSnapshot {
@@ -1080,7 +1145,6 @@ impl StartView {
                                 })
                             })
                             .take(100)
-                            .cloned()
                             .collect::<Vec<_>>();
                         if !matches.is_empty() {
                             this.model.accept_batch(SearchBatch {
@@ -2616,6 +2680,44 @@ mod tests {
         assert_eq!(start.results().len(), 1);
         start.show_all_apps();
         assert_eq!(start.results().len(), 4);
+    }
+
+    #[test]
+    fn localized_packaged_apps_group_by_identity_and_keep_their_catalog_name() {
+        let mut calculator = result("packaged:microsoft.windowscalculator_8wekyb3d8bbwe!app", "小算盤");
+        calculator.activation.id.0 = "packaged:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into();
+        let paint = result("packaged:microsoft.paint_8wekyb3d8bbwe!app", "小畫家");
+        let terminal = result("packaged:microsoft.windowsterminal_8wekyb3d8bbwe!app", "終端機");
+        let xbox = result("packaged:microsoft.gamingapp_8wekyb3d8bbwe!microsoft.xbox.app", "遊戲中心");
+        let todo = result("packaged:microsoft.todos_8wekyb3d8bbwe!app", "待辦事項");
+        let different_publisher = result("packaged:microsoft.windowscalculator_0123456789abc!app", "其他應用");
+        let mut start = StartModel::default();
+        start.open();
+        start.set_catalogs(Vec::new(), Vec::new(), vec![
+            calculator.clone(), paint.clone(), terminal.clone(), xbox.clone(), todo.clone(), different_publisher.clone(),
+        ]);
+        for (category, app) in [
+            (StartAppCategory::Utilities, &calculator),
+            (StartAppCategory::Creativity, &paint),
+            (StartAppCategory::Development, &terminal),
+            (StartAppCategory::Games, &xbox),
+            (StartAppCategory::Productivity, &todo),
+            (StartAppCategory::Other, &different_publisher),
+        ] {
+            start.show_category(category);
+            assert_eq!(start.results(), vec![app]);
+        }
+
+        let english = matching_packaged_apps("Calculator", std::slice::from_ref(&calculator))
+            .next().unwrap();
+        assert_eq!(english.title, "Calculator");
+        assert_eq!(english.subtitle.as_deref(), Some("小算盤"));
+        assert_eq!(english.activation, calculator.activation);
+        assert_eq!(matching_packaged_apps("小算盤", std::slice::from_ref(&calculator)).next(), Some(calculator.clone()));
+        start.record_recent(english.clone());
+        assert_eq!(start.recommendations()[0].title, "小算盤");
+        assert!(start.toggle_pin(english));
+        assert_eq!(start.home_pins()[0].title, "小算盤");
     }
 
     #[test]
