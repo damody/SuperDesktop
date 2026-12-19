@@ -66,6 +66,17 @@ impl StartSearch {
         localized_settings("", self.settings_locale.unwrap_or(Catalog::new(AppLocale::En)))
     }
 
+    pub(crate) fn cached_home_catalog(&self) -> Option<Vec<SearchResult>> {
+        // The Start button must remain responsive if either source is refreshing.
+        let applications = self.applications.try_lock()?;
+        let packaged = self.packaged.try_lock()?;
+        let applications = fresh_application_catalog(&applications)?;
+        let packaged = fresh_application_catalog(&packaged)?;
+        let mut catalog = self.settings_catalog();
+        catalog.extend(applications.iter().chain(packaged).cloned());
+        Some(catalog)
+    }
+
     fn can_query_index(&self, query: &SearchQuery) -> bool {
         let text = query.text.trim();
         self.indexed_paths.is_some()
@@ -456,6 +467,25 @@ mod tests {
     use super::*;
     use futures::{executor::block_on, pin_mut};
     use gpui::Platform;
+
+    #[test]
+    fn home_catalog_reuses_both_fresh_sources_without_waiting_for_a_lock() {
+        let search = StartSearch::default();
+        let classic = settings_catalog().remove(0);
+        let mut packaged = classic.clone();
+        packaged.id = "packaged:fixture!App".into();
+        let mut applications = search.applications.try_lock().unwrap();
+        *applications = Some((Instant::now(), vec![classic.clone()]));
+        *search.packaged.try_lock().unwrap() = Some((Instant::now(), vec![packaged.clone()]));
+        assert!(search.cached_home_catalog().is_none());
+        drop(applications);
+        let mut expected = search.settings_catalog();
+        expected.extend([classic, packaged]);
+        assert_eq!(search.cached_home_catalog(), Some(expected));
+        search.packaged.try_lock().unwrap().as_mut().unwrap().0 =
+            Instant::now() - APPLICATION_CATALOG_LIFETIME;
+        assert!(search.cached_home_catalog().is_none());
+    }
 
     #[test]
     fn application_search_reuses_fresh_catalog_matches_and_preserves_shortcut_names() {

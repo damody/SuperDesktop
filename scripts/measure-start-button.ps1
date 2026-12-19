@@ -4,7 +4,8 @@ param(
     [string]$Executable,
     [ValidateSet('bottom', 'top')]
     [string]$TaskbarEdge = 'bottom',
-    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ("superdesktop-start-button-" + [Guid]::NewGuid().ToString('N')))
+    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ("superdesktop-start-button-" + [Guid]::NewGuid().ToString('N'))),
+    [switch]$RequireWarmCatalog
 )
 
 Set-StrictMode -Version Latest
@@ -47,10 +48,12 @@ try {
         $draw = $draws[$index - 1].Matches[0]
         $elapsed = [long]$draw.Groups[1].Value - $clickedAt
         if ($elapsed -lt 0) { throw "First draw preceded the submitted click. See $trace." }
-        [void](Wait-TraceEvents ' start:catalog-ready-us:\d+$' $index)
+        $ready = @(Wait-TraceEvents '^(\d+) start:catalog-ready-us:(\d+)$' $index)[$index - 1]
         $samples.Add([ordered]@{
             releaseToFirstDrawMs = $elapsed
             callbackToFirstDrawUs = [long]$draw.Groups[2].Value
+            releaseToCatalogMs = [long]$ready.Matches[0].Groups[1].Value - $clickedAt
+            catalogReadyBeforeFirstDraw = $ready.LineNumber -lt $draws[$index - 1].LineNumber
         })
         [void]$preview.ClickStart()
         [void](Wait-TraceEvents ' start:closed$' $index)
@@ -68,12 +71,17 @@ if (@($all -match ' start:owned-opened$').Count -ne 10 -or @($all -match ' start
     throw "Expected Start to toggle exactly ten times. See $trace."
 }
 $warm = @($samples[1..9].releaseToFirstDrawMs | Sort-Object)
+$catalogBeforeDraw = @($samples[1..9] | Where-Object { $_.catalogReadyBeforeFirstDraw }).Count
+if ($RequireWarmCatalog -and $catalogBeforeDraw -eq 0) {
+    throw "The warm launcher catalog was not available for first draw. See $trace."
+}
 $result = [ordered]@{
     scenario = 'Posted mouse release on the real Start button to first GPUI draw on a private Windows desktop'
     taskbarEdge = $TaskbarEdge
     firstOpenMs = $samples[0].releaseToFirstDrawMs
     warmMedianMs = $warm[4]
     warmMaximumMs = $warm[-1]
+    warmCatalogBeforeDraw = $catalogBeforeDraw
     samples = $samples.ToArray()
     trace = $trace
 } | ConvertTo-Json -Depth 4

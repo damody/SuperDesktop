@@ -151,6 +151,13 @@ pub struct StartSnapshot {
     pub recent_ids: Vec<String>,
 }
 
+impl StartSnapshot {
+    fn items_available(&self, catalog: &[SearchResult]) -> bool {
+        self.pinned_ids.iter().chain(&self.recent_ids)
+            .all(|id| catalog.iter().any(|item| item.id == *id))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum StartPage {
     #[default]
@@ -1100,6 +1107,16 @@ impl StartView {
         on_ready: impl FnOnce() + 'static,
         cx: &mut Context<Self>,
     ) {
+        // Saved paths absent from the cache still need background resolution.
+        if !self.classic_catalog_ready
+            && let Some(catalog) = self.search.cached_home_catalog()
+            && snapshot.items_available(&catalog)
+        {
+            Self::apply_catalog(&mut self.model, catalog, &snapshot);
+            self.classic_catalog_ready = true;
+            on_ready();
+            return;
+        }
         self.pending_catalog = Some(snapshot.clone());
         let search = self.search.clone();
         let executor = cx.background_executor().clone();
@@ -2471,6 +2488,23 @@ mod tests {
                 children: Vec::new(),
             },
         }
+    }
+
+    #[test]
+    fn warm_menu_waits_for_background_restore_when_saved_items_are_missing() {
+        let catalog = [
+            result("settings:display", "Display"),
+            result("packaged:fixture!App", "Packaged app"),
+        ];
+        let mut snapshot = StartSnapshot {
+            initialized: true,
+            pinned_ids: vec![catalog[1].id.clone()],
+            recent_ids: vec![catalog[0].id.clone()],
+        };
+        assert!(snapshot.items_available(&catalog));
+
+        snapshot.recent_ids.push(r"path:C:\Fixture\example.txt".into());
+        assert!(!snapshot.items_available(&catalog));
     }
 
     #[test]
