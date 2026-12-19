@@ -2684,6 +2684,13 @@ impl TaskbarAutoHideRuntime {
     fn current_monitor(&self) -> Option<MonitorRecord> {
         current_taskbar_monitor(&self.monitor)
     }
+
+    fn needs_reconciliation(&self, requested: bool) -> bool {
+        requested
+            || *self.enabled.borrow()
+            || *self.state.borrow() != AutoHideState::Visible
+            || self.fast_enabled.load(Ordering::Acquire)
+    }
 }
 
 fn current_taskbar_monitor(monitor: &Mutex<Option<MonitorRecord>>) -> Option<MonitorRecord> {
@@ -2717,10 +2724,10 @@ fn reconcile_taskbar_auto_hide(
         trace_action("taskbar:auto-hide-cursor-unavailable");
     }
     let enabled = taskbar_settings.auto_hide;
-    runtime.fast_enabled.store(enabled, Ordering::Release);
     runtime
         .fast_rows
         .store(u64::from(taskbar_settings.rows), Ordering::Release);
+    runtime.fast_enabled.store(enabled, Ordering::Release);
     if *runtime.state.borrow() == AutoHideState::Hidden
         && !runtime.fast_hidden.load(Ordering::Acquire)
     {
@@ -6544,6 +6551,14 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let epoch = Instant::now();
                         loop {
                             auto_hide_background.timer(Duration::from_millis(50)).await;
+                            let requested = auto_hide_settings.borrow().taskbar.auto_hide;
+                            if !auto_hide_taskbars.borrow().iter().any(|surface| {
+                                surface.auto_hide.as_ref().is_some_and(|runtime| {
+                                    runtime.needs_reconciliation(requested)
+                                })
+                            }) {
+                                continue;
+                            }
                             let settings = auto_hide_settings.borrow().taskbar.clone();
                             let attention_hold = !auto_hide_attention
                                 .borrow()
@@ -6556,6 +6571,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     let Some(runtime) = &surface.auto_hide else {
                                         continue;
                                     };
+                                    if !runtime.needs_reconciliation(requested) {
+                                        continue;
+                                    }
                                     let _ = surface.handle.update(app, |view, window, _| {
                                         reconcile_taskbar_auto_hide(
                                             runtime,
@@ -9616,6 +9634,40 @@ mod live_parity_tests {
             assert!(!production.contains(forbidden));
         }
         assert!(include_str!("../../taskbar-ui/src/view.rs").contains("cx.stop_propagation();"));
+    }
+
+    #[test]
+    fn disabled_visible_auto_hide_skips_reconciliation_until_a_transition() {
+        use std::{cell::RefCell, rc::Rc, sync::atomic::Ordering};
+        use taskbar_ui::AutoHideState;
+
+        let runtime = super::TaskbarAutoHideRuntime {
+            monitor: Default::default(),
+            state: Rc::new(RefCell::new(AutoHideState::Visible)),
+            enabled: Default::default(),
+            visibility_hold: Rc::new(|| false),
+            fast_hidden: Default::default(),
+            fast_enabled: Default::default(),
+            fast_rows: Default::default(),
+            top_edge: Default::default(),
+            stop_reveal_worker: Default::default(),
+            reveal_worker: Default::default(),
+            restore_appbar: Default::default(),
+        };
+        assert!(!runtime.needs_reconciliation(false));
+        assert!(runtime.needs_reconciliation(true));
+        *runtime.enabled.borrow_mut() = true;
+        assert!(runtime.needs_reconciliation(false));
+        *runtime.enabled.borrow_mut() = false;
+        *runtime.state.borrow_mut() = AutoHideState::Hidden;
+        assert!(runtime.needs_reconciliation(false));
+        *runtime.state.borrow_mut() = AutoHideState::HidePending { deadline_ms: 10 };
+        assert!(runtime.needs_reconciliation(false));
+        *runtime.state.borrow_mut() = AutoHideState::Visible;
+        runtime.fast_enabled.store(true, Ordering::Release);
+        assert!(runtime.needs_reconciliation(false));
+        runtime.fast_enabled.store(false, Ordering::Release);
+        assert!(!runtime.needs_reconciliation(false));
     }
 
     #[test]
