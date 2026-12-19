@@ -31,7 +31,8 @@ use platform_win::common::{
     taskbar::{
         MinimizedWindowShelf, OwnedTaskWindow, TaskWindowInventory, configure_and_show_taskbar_window,
         move_owned_taskbar_client, owned_taskbar_resize_active, physical_cursor_position,
-        post_owned_taskbar_reveal, promote_owned_popup_topmost, set_owned_taskbar_auto_hide_clip,
+        post_owned_taskbar_reveal, promote_owned_popup_topmost, reconcile_owned_taskbar_fullscreen,
+        set_owned_taskbar_auto_hide_clip,
         snapshot_task_windows, take_owned_taskbar_display_events,
     },
 };
@@ -5906,6 +5907,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let mut tasks = Vec::new();
                         let mut last_monitor_geometries =
                             vec![None::<TaskbarPhysicalGeometry>; refresh_handles.len()];
+                        let mut applied_fullscreen_monitors = vec![None; refresh_handles.len()];
                         let mut next_monitor_refresh = Instant::now();
                         loop {
                             refresh_background.timer(Duration::from_millis(50)).await;
@@ -5951,13 +5953,14 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             let now = Instant::now();
                             let display_events = take_owned_taskbar_display_events();
                             if display_events.resumed {
-                                task_windows.invalidate(now);
                                 trace_action("taskbar:resumed");
                             }
                             if display_events.geometry_changed || display_events.resumed {
                                 // Windows may move a taskbar HWND while changing the topology,
                                 // even when its intended geometry did not change.
                                 last_monitor_geometries.fill(None);
+                                applied_fullscreen_monitors.fill(None);
+                                task_windows.invalidate(now);
                                 next_monitor_refresh = now;
                             }
                             let refreshed_geometries = if now >= next_monitor_refresh {
@@ -6024,6 +6027,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     false
                                 }
                             };
+                            let fullscreen_monitor = task_windows.fullscreen_monitor();
                             let inputs = (
                                 &taskbar_settings.pins,
                                 taskbar_settings.combine_groups,
@@ -6299,6 +6303,26 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                             .min(now + TASKBAR_MONITOR_RETRY_INTERVAL);
                                                         report_error("taskbar:monitor-geometry", error);
                                                     }
+                                                }
+                                            }
+                                            if applied_fullscreen_monitors[index] != Some(fullscreen_monitor)
+                                                || refreshed_geometry.is_some()
+                                            {
+                                                let result = hwnd(window).map_err(str::to_owned).and_then(|raw| {
+                                                    reconcile_owned_taskbar_fullscreen(raw, fullscreen_monitor)
+                                                });
+                                                match result {
+                                                    Ok(visibility_changed) => {
+                                                        applied_fullscreen_monitors[index] = Some(fullscreen_monitor);
+                                                        if let Some(hidden) = visibility_changed {
+                                                            trace_action(if hidden {
+                                                                "taskbar:fullscreen-hidden"
+                                                            } else {
+                                                                "taskbar:fullscreen-restored"
+                                                            });
+                                                        }
+                                                    }
+                                                    Err(error) => report_error("taskbar:fullscreen-visibility", error),
                                                 }
                                             }
                                             if let Some(runtime) = &auto_hide {

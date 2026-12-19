@@ -16,13 +16,17 @@ use std::{
 
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_STATECHANGE, EVENT_OBJECT_UNCLOAKED,
-    EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WS_CHILD,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
+    EVENT_OBJECT_STATECHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_DESKTOPSWITCH,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, OBJID_WINDOW,
+    WINEVENT_OUTOFCONTEXT, WS_CHILD,
 };
 use windows::Win32::{
     Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::Gdi::{ClientToScreen, CreateRectRgn, DeleteObject, HGDIOBJ, SetWindowRgn},
+    Graphics::Gdi::{
+        ClientToScreen, CreateRectRgn, DeleteObject, GetMonitorInfoW, HGDIOBJ,
+        MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow, SetWindowRgn,
+    },
     System::SystemInformation::GetWindowsDirectoryW,
     System::Threading::{
         GetCurrentProcessId, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -34,18 +38,18 @@ use windows::Win32::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClientRect,
-            GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW,
-            GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-            GetWindowThreadProcessId, HTCLIENT, HTTOP, HWND_TOPMOST, IsIconic, IsWindow,
-            IsWindowVisible, PBT_APMRESUMEAUTOMATIC, PostMessageW, RegisterWindowMessageW,
-            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_SETWORKAREA, SW_MAXIMIZE, SW_MINIMIZE,
-            SW_RESTORE, SW_SHOWNA, SW_SHOWNOACTIVATE,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+            GetCursorPos, GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetSystemMetrics,
+            GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
+            GetWindowTextW, GetWindowThreadProcessId, HTCLIENT, HTTOP, HWND_TOPMOST, IsIconic,
+            IsWindow, IsWindowVisible, PBT_APMRESUMEAUTOMATIC, PostMessageW,
+            RegisterWindowMessageW, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_SETWORKAREA,
+            SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+            SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
             SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
             ShowWindowAsync, WINDOWPLACEMENT, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
             WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_POWERBROADCAST,
-            WM_SETTINGCHANGE, WM_SIZING, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
-            WPF_SETMINPOSITION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME, WindowFromPoint,
+            WM_SETTINGCHANGE, WM_SIZING, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WPF_SETMINPOSITION,
+            WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME, WindowFromPoint,
         },
     },
 };
@@ -53,6 +57,7 @@ use windows::core::{BOOL, PWSTR, w};
 
 use super::ffi_boundary::{CallbackFence, CallbackResult};
 
+const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
 const DWMWA_CLOAKED: u32 = 14;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWA_BORDER_COLOR: u32 = 34;
@@ -63,6 +68,7 @@ const TASKBAR_RESIZE_SUBCLASS_ID: usize = 0x5253_5a45;
 static TASKBAR_AUTO_HIDE_REVEAL_MESSAGE: OnceLock<u32> = OnceLock::new();
 thread_local! {
     static TASKBAR_RESIZE_SESSIONS: RefCell<BTreeSet<isize>> = const { RefCell::new(BTreeSet::new()) };
+    static TASKBARS_HIDDEN_FOR_FULLSCREEN: RefCell<BTreeSet<isize>> = const { RefCell::new(BTreeSet::new()) };
     static TASKBAR_DISPLAY_EVENTS: Cell<TaskbarDisplayEvents> =
         const { Cell::new(TaskbarDisplayEvents { geometry_changed: false, resumed: false }) };
 }
@@ -153,6 +159,8 @@ unsafe extern "system" fn taskbar_resize_subclass_proc(
         });
     }));
     if message == WM_NCDESTROY {
+        let _ = TASKBARS_HIDDEN_FOR_FULLSCREEN
+            .try_with(|taskbars| taskbars.borrow_mut().remove(&(hwnd.0 as isize)));
         unsafe {
             let _ = RemoveWindowSubclass(hwnd, Some(taskbar_resize_subclass_proc), id);
         }
@@ -673,6 +681,7 @@ const TASK_WINDOW_FALLBACK_INTERVAL: Duration = Duration::from_millis(500);
 struct TaskWindowEvents {
     dirty: BTreeSet<isize>,
     foreground: bool,
+    fullscreen_geometry: bool,
     rescan: bool,
 }
 
@@ -712,6 +721,14 @@ unsafe extern "system" fn task_window_event(
             match event {
                 EVENT_SYSTEM_DESKTOPSWITCH => events.rescan = true,
                 EVENT_SYSTEM_FOREGROUND => events.foreground = true,
+                EVENT_OBJECT_LOCATIONCHANGE
+                    if object == OBJID_WINDOW.0
+                        && child == 0
+                        && !hwnd.is_invalid()
+                        && hwnd == unsafe { GetForegroundWindow() } =>
+                {
+                    events.fullscreen_geometry = true;
+                }
                 EVENT_OBJECT_CREATE
                 | EVENT_OBJECT_DESTROY
                 | EVENT_OBJECT_SHOW
@@ -737,6 +754,9 @@ pub struct TaskWindowInventory {
     hooks: Vec<HWINEVENTHOOK>,
     windows: BTreeMap<isize, OwnedTaskWindow>,
     reconcile_at: Instant,
+    fullscreen_monitor: Option<FullscreenMonitor>,
+    fullscreen_location_hook: bool,
+    fullscreen_check_at: Instant,
     _thread: PhantomData<Rc<()>>,
 }
 
@@ -750,6 +770,9 @@ impl TaskWindowInventory {
             hooks: Vec::new(),
             windows: BTreeMap::new(),
             reconcile_at: Instant::now(),
+            fullscreen_monitor: None,
+            fullscreen_location_hook: false,
+            fullscreen_check_at: Instant::now(),
             _thread: PhantomData,
         };
         let owns_events = TASK_WINDOW_EVENTS.with(|events| {
@@ -788,6 +811,23 @@ impl TaskWindowInventory {
                 }
                 inventory.hooks.push(hook);
             }
+            if !inventory.hooks.is_empty() {
+                let hook = unsafe {
+                    SetWinEventHook(
+                        EVENT_OBJECT_LOCATIONCHANGE,
+                        EVENT_OBJECT_LOCATIONCHANGE,
+                        None,
+                        Some(task_window_event),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT,
+                    )
+                };
+                if !hook.is_invalid() {
+                    inventory.hooks.push(hook);
+                    inventory.fullscreen_location_hook = true;
+                }
+            }
         }
         inventory
     }
@@ -804,7 +844,20 @@ impl TaskWindowInventory {
                     .unwrap_or_default()
             })
         };
-        if events.rescan || now >= self.reconcile_at {
+        let rescan = events.rescan || now >= self.reconcile_at;
+        if rescan
+            || events.foreground
+            || events.fullscreen_geometry
+            || (!self.fullscreen_location_hook && now >= self.fullscreen_check_at)
+            || (!events.dirty.is_empty()
+                && events
+                    .dirty
+                    .contains(&(unsafe { GetForegroundWindow() }.0 as isize)))
+        {
+            self.fullscreen_monitor = read_foreground_fullscreen_monitor();
+            self.fullscreen_check_at = now + TASK_WINDOW_FALLBACK_INTERVAL;
+        }
+        if rescan {
             self.reconcile_at = now
                 + if self.hooks.is_empty() {
                     TASK_WINDOW_FALLBACK_INTERVAL
@@ -855,6 +908,10 @@ impl TaskWindowInventory {
         windows
     }
 
+    pub const fn fullscreen_monitor(&self) -> Option<FullscreenMonitor> {
+        self.fullscreen_monitor
+    }
+
     fn release_hooks(&mut self) {
         for hook in self.hooks.drain(..) {
             // SAFETY: the registration and removal run on the same thread.
@@ -869,6 +926,117 @@ impl Drop for TaskWindowInventory {
         if !self.hooks.is_empty() {
             self.release_hooks();
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FullscreenMonitor(isize);
+
+fn covers_fullscreen_monitor(frame: RECT, monitor: RECT, style: u32) -> bool {
+    // A maximized window with a normal caption can cover the work area while
+    // the taskbar is auto-hidden. It should still behave like a normal window.
+    style & WS_CAPTION.0 != WS_CAPTION.0
+        && monitor.right > monitor.left
+        && monitor.bottom > monitor.top
+        && frame.left <= monitor.left
+        && frame.top <= monitor.top
+        && frame.right >= monitor.right
+        && frame.bottom >= monitor.bottom
+}
+
+fn read_foreground_fullscreen_monitor() -> Option<FullscreenMonitor> {
+    // Screen rectangles are physical pixels on the per-monitor-aware shell thread.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid()
+            || hwnd == GetDesktopWindow()
+            || hwnd == GetShellWindow()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+        {
+            return None;
+        }
+        let mut owner_pid = 0;
+        if GetWindowThreadProcessId(hwnd, Some(&mut owner_pid)) == 0
+            || owner_pid == GetCurrentProcessId()
+            || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0
+        {
+            return None;
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+        if monitor.is_invalid() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let mut frame = RECT::default();
+        let result = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut frame as *mut RECT).cast(),
+            size_of::<RECT>() as u32,
+        );
+        if result < 0 {
+            GetWindowRect(hwnd, &mut frame).ok()?;
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        covers_fullscreen_monitor(frame, info.rcMonitor, style)
+            .then_some(FullscreenMonitor(monitor.0 as isize))
+    }
+}
+
+/// Hide only the taskbar covered by the foreground fullscreen window.
+/// Its placement and z-order survive both transitions.
+pub fn reconcile_owned_taskbar_fullscreen(
+    hwnd_identity: isize,
+    fullscreen_monitor: Option<FullscreenMonitor>,
+) -> Result<Option<bool>, String> {
+    let hwnd = HWND(hwnd_identity as *mut c_void);
+    let mut owner_pid = 0;
+    // SAFETY: visibility may change only for a live taskbar owned by this process.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool()
+            || GetWindowThreadProcessId(hwnd, Some(&mut owner_pid)) == 0
+            || owner_pid != GetCurrentProcessId()
+        {
+            return Err("taskbar-fullscreen-hwnd-invalid-or-foreign".into());
+        }
+        let covered = fullscreen_monitor.is_some_and(|monitor| {
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).0 as isize == monitor.0
+        });
+        let was_covered = TASKBARS_HIDDEN_FOR_FULLSCREEN
+            .with(|taskbars| taskbars.borrow().contains(&hwnd_identity));
+        if covered == was_covered {
+            return Ok(None);
+        }
+        let visibility = if covered {
+            SWP_HIDEWINDOW
+        } else {
+            SWP_SHOWWINDOW
+        };
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            visibility | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+        )
+        .map_err(|error| error.to_string())?;
+        TASKBARS_HIDDEN_FOR_FULLSCREEN.with(|taskbars| {
+            if covered {
+                taskbars.borrow_mut().insert(hwnd_identity);
+            } else {
+                taskbars.borrow_mut().remove(&hwnd_identity);
+            }
+        });
+        Ok(Some(covered))
     }
 }
 
@@ -967,6 +1135,13 @@ pub fn configure_and_show_taskbar_window(
 ) -> Result<(), String> {
     let hwnd = HWND(hwnd_identity as *mut c_void);
     let mut owner_pid = 0;
+    let covered =
+        TASKBARS_HIDDEN_FOR_FULLSCREEN.with(|taskbars| taskbars.borrow().contains(&hwnd_identity));
+    let (insert_after, flags) = if covered {
+        (None, SWP_NOACTIVATE | SWP_NOZORDER)
+    } else {
+        (Some(HWND_TOPMOST), SWP_NOACTIVATE | SWP_SHOWWINDOW)
+    };
     // SAFETY: style and position changes are admitted only for a live HWND
     // owned by this process; ownership and destruction stay with GPUI.
     unsafe {
@@ -997,16 +1172,8 @@ pub fn configure_and_show_taskbar_window(
             (&border_color as *const u32).cast(),
             size_of::<u32>() as u32,
         );
-        SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            left,
-            top,
-            width,
-            height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        )
-        .map_err(|error| error.to_string())?;
+        SetWindowPos(hwnd, insert_after, left, top, width, height, flags)
+            .map_err(|error| error.to_string())?;
 
         // SetWindowPos consumes outer-window bounds. GPUI's popup still has
         // DPI-dependent non-client frame insets, while the shell contract is
@@ -1029,12 +1196,12 @@ pub fn configure_and_show_taskbar_window(
         let frame_height = (window_rect.bottom - window_rect.top) - client_height;
         SetWindowPos(
             hwnd,
-            Some(HWND_TOPMOST),
+            insert_after,
             left - frame_left,
             top - frame_top,
             width + frame_width,
             height + frame_height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            flags,
         )
         .map_err(|error| error.to_string())?;
 
@@ -1058,12 +1225,12 @@ pub fn configure_and_show_taskbar_window(
             }
             SetWindowPos(
                 hwnd,
-                Some(HWND_TOPMOST),
+                insert_after,
                 final_window.left + delta_x,
                 final_window.top + delta_y,
                 final_window.right - final_window.left + delta_width,
                 final_window.bottom - final_window.top + delta_height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                flags,
             )
             .map_err(|error| error.to_string())?;
         }
@@ -1213,6 +1380,96 @@ pub fn apply_window_action_to_owned_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fullscreen_requires_the_monitor_edges_and_ignores_captioned_windows() {
+        let monitor = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        assert!(covers_fullscreen_monitor(monitor, monitor, 0));
+        assert!(!covers_fullscreen_monitor(monitor, monitor, WS_CAPTION.0));
+        assert!(!covers_fullscreen_monitor(
+            RECT {
+                bottom: 1040,
+                ..monitor
+            },
+            monitor,
+            0
+        ));
+        assert!(!covers_fullscreen_monitor(
+            RECT {
+                left: 0,
+                right: 1920,
+                ..monitor
+            },
+            monitor,
+            0
+        ));
+    }
+
+    #[test]
+    fn owned_taskbar_fullscreen_visibility_preserves_bounds_and_monitor_scope() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("SuperDesktop fullscreen z-order test"),
+                WS_POPUP,
+                40,
+                40,
+                160,
+                40,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create native taskbar fixture");
+        let raw = hwnd.0 as isize;
+        set_owned_taskbar_resizable(raw, false).expect("register taskbar subclass");
+        configure_and_show_taskbar_window(raw, 40, 40, 160, 40)
+            .expect("position the non-activating taskbar fixture");
+        let bounds = || {
+            let mut rect = RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut rect) }.unwrap();
+            rect
+        };
+        let visible = || unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let original = bounds();
+        assert_eq!(
+            reconcile_owned_taskbar_fullscreen(raw, Some(FullscreenMonitor(-1))).unwrap(),
+            None
+        );
+        assert!(visible());
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
+        assert!(!monitor.is_invalid());
+        let covered = Some(FullscreenMonitor(monitor.0 as isize));
+        assert_eq!(
+            reconcile_owned_taskbar_fullscreen(raw, covered).unwrap(),
+            Some(true)
+        );
+        assert!(!visible());
+        assert_eq!(bounds(), original);
+        configure_and_show_taskbar_window(raw, 40, 40, 160, 40).unwrap();
+        assert!(!visible());
+        assert_eq!(
+            reconcile_owned_taskbar_fullscreen(raw, covered).unwrap(),
+            None
+        );
+        assert_eq!(
+            reconcile_owned_taskbar_fullscreen(raw, None).unwrap(),
+            Some(false)
+        );
+        assert!(visible());
+        assert_eq!(bounds(), original);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
     use crate::common::ffi_boundary::CallbackFence;
     #[test]
     fn shell_hook_callback_is_owned_and_no_unwind() {
