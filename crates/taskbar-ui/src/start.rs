@@ -928,6 +928,11 @@ pub struct StartActions {
     pub resize_limits: StartResizeLimits,
 }
 
+pub struct StartTaskbarPinActions {
+    pub contains: Rc<dyn Fn(&str) -> bool>,
+    pub set_pinned: Rc<dyn Fn(&str, bool)>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StartResizeLimits {
     pub minimum_width: u16,
@@ -995,6 +1000,7 @@ pub struct StartView {
     focus: FocusHandle,
     item_menu_focus: FocusHandle,
     item_menu: Option<StartItemMenu>,
+    taskbar_pin_actions: Option<StartTaskbarPinActions>,
     search_caret: Rc<Cell<Option<Bounds<Pixels>>>>,
     composition_cursor: Option<usize>,
     home_scroll: ScrollHandle,
@@ -1014,6 +1020,7 @@ pub struct StartView {
 enum StartItemAction {
     Pin,
     Reveal,
+    TaskbarPin,
 }
 
 struct StartItemMenu {
@@ -1021,6 +1028,8 @@ struct StartItemMenu {
     position: Point<Pixels>,
     actions: Vec<StartItemAction>,
     selected: usize,
+    taskbar_probe: Option<Task<()>>,
+    taskbar_pin: Option<(String, bool)>,
 }
 
 struct ActiveSearch {
@@ -1061,6 +1070,7 @@ impl StartView {
             focus: cx.focus_handle(),
             item_menu_focus: cx.focus_handle(),
             item_menu: None,
+            taskbar_pin_actions: None,
             search_caret: Rc::default(),
             composition_cursor: None,
             home_scroll: ScrollHandle::new(),
@@ -1401,12 +1411,46 @@ impl StartView {
                     position: event.position,
                     actions,
                     selected: 0,
+                    taskbar_probe: None,
+                    taskbar_pin: None,
                 });
+                this.probe_taskbar_pin(&result, cx);
                 window.focus(&this.item_menu_focus, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
         })
+    }
+
+    pub fn with_taskbar_pinning(mut self, actions: StartTaskbarPinActions) -> Self {
+        self.taskbar_pin_actions = Some(actions);
+        self
+    }
+
+    fn probe_taskbar_pin(&mut self, result: &SearchResult, cx: &mut Context<Self>) {
+        let (Some(actions), Some(menu)) = (&self.taskbar_pin_actions, &mut self.item_menu) else {
+            return;
+        };
+        let Some(path) = taskbar_pin_source(result) else {
+            return;
+        };
+        let path = path.to_owned();
+        let is_pinned = actions.contains.clone();
+        let worker = cx.background_executor().spawn(async move {
+            platform_win::common::desktop::taskbar_pin_target(&path)
+        });
+        menu.taskbar_probe = Some(cx.spawn(async move |this, cx| {
+            if let Some(executable) = worker.await {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(menu) = &mut this.item_menu {
+                        let pinned = is_pinned(&executable);
+                        menu.taskbar_pin = Some((executable, pinned));
+                        menu.actions.push(StartItemAction::TaskbarPin);
+                        cx.notify();
+                    }
+                });
+            }
+        }));
     }
 
     fn dismiss_item_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1426,6 +1470,13 @@ impl StartView {
         };
         match action {
             StartItemAction::Pin => self.toggle_pin(menu.result),
+            StartItemAction::TaskbarPin => {
+                if let Some((executable, pinned)) = menu.taskbar_pin
+                    && let Some(actions) = &self.taskbar_pin_actions
+                {
+                    (actions.set_pinned)(&executable, !pinned);
+                }
+            }
             StartItemAction::Reveal => {
                 if let Some(command) = reveal_command(&menu.result) {
                     (self.activate)(&command);
@@ -1710,7 +1761,10 @@ impl StartView {
                                 this.apply_item_menu(selected, window, cx);
                             }
                             "up" | "down" | "tab" => {
-                                menu.selected = (menu.selected + 1) % menu.actions.len();
+                                let count = menu.actions.len();
+                                let reverse = event.keystroke.key == "up"
+                                    || (event.keystroke.key == "tab" && event.keystroke.modifiers.shift);
+                                menu.selected = (menu.selected + if reverse { count - 1 } else { 1 }) % count;
                                 cx.notify();
                             }
                             _ => {}
@@ -2318,6 +2372,10 @@ impl StartView {
                                     StartItemAction::Pin if pinned => ("start-item-menu-pin", "desktop-start-unpin-item"),
                                     StartItemAction::Pin => ("start-item-menu-pin", "desktop-start-pin-item"),
                                     StartItemAction::Reveal => ("start-item-menu-reveal", "menu-open-file-location"),
+                                    StartItemAction::TaskbarPin if menu.taskbar_pin.as_ref().is_some_and(|(_, pinned)| *pinned) => {
+                                        ("start-item-menu-taskbar-pin", "desktop-taskbar-unpin-item")
+                                    }
+                                    StartItemAction::TaskbarPin => ("start-item-menu-taskbar-pin", "desktop-taskbar-pin-item"),
                                 };
                                 let label = catalog.t(key);
                                 div()
@@ -2349,6 +2407,17 @@ fn result_path(result: &SearchResult) -> Option<&Path> {
         .or_else(|| activation.strip_prefix("folder:"))?;
     let path = Path::new(path);
     path.is_absolute().then_some(path)
+}
+
+fn taskbar_pin_source(result: &SearchResult) -> Option<&Path> {
+    if result.category != SearchCategory::Application || !result.activation.enabled {
+        return None;
+    }
+    let path = Path::new(result.activation.id.0.strip_prefix("open:")?);
+    let extension = path.extension()?;
+    (path.is_absolute()
+        && (extension.eq_ignore_ascii_case("exe") || extension.eq_ignore_ascii_case("lnk")))
+        .then_some(path)
 }
 
 enum StartIconSource {

@@ -60,7 +60,7 @@ use taskbar_ui::{
     HoverPreviewController, JumpListModel, JumpListView, LauncherInvocation, NotificationAreaModel,
     NotificationCenterAction, NotificationOverflowView, PreviewCard, ProgressState, ProviderState,
     ShowDesktopObservation, ShowDesktopPlan, ShowDesktopSession, ShowDesktopTarget, StartActions,
-    StartPowerAction, StartResizeLimits, StartSnapshot, StartView, StatusRegion,
+    StartPowerAction, StartResizeLimits, StartSnapshot, StartTaskbarPinActions, StartView, StatusRegion,
     SystemControlContextCommand, SystemControlContextKind, SystemControlContextView,
     SystemFlyoutKind, SystemFlyoutPresentation, SystemFlyoutTheme, SystemFlyoutView,
     SystemPerformanceView, SystemStatusAction, TaskAction, TaskFlyoutView, TaskViewEffect, TaskViewModel, TaskViewSurface,
@@ -1651,6 +1651,35 @@ fn pinned_application(stable_id: &str) -> Option<&str> {
     let application = stable_id.strip_prefix(PINNED_TASK_PREFIX)?;
     platform_win::common::desktop::is_desktop_executable_path(Path::new(application))
         .then_some(application)
+}
+
+fn set_taskbar_application_pin(
+    store: &mut settings_store::SettingsStore<platform_win::common::settings_file::NativeSettingsFileSystem>,
+    target: &Path,
+    current: &mut settings_store::SettingsV1,
+    executable: &str,
+    pinned: bool,
+) -> bool {
+    let already_pinned = current.taskbar.pins.iter().any(|path| path.eq_ignore_ascii_case(executable));
+    if already_pinned == pinned {
+        return true;
+    }
+    let mut next = current.clone();
+    if pinned {
+        if !platform_win::common::desktop::is_desktop_executable_path(Path::new(executable)) {
+            return false;
+        }
+        next.taskbar.pins.push(executable.into());
+    } else {
+        next.taskbar.pins.retain(|path| !path.eq_ignore_ascii_case(executable));
+    }
+    match store.save(target, &next) {
+        Ok(saved) => {
+            *current = saved;
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 fn open_pinned_application(application: &str, executor: &gpui::BackgroundExecutor) {
@@ -5449,6 +5478,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let persist_store = Rc::clone(&start_settings_store);
                                 let persist_target = Rc::clone(&start_settings_target);
                                 let persist_settings = Rc::clone(&start_persisted_settings);
+                                let taskbar_pin_store = Rc::clone(&start_settings_store);
+                                let taskbar_pin_target = Rc::clone(&start_settings_target);
+                                let taskbar_pin_settings = Rc::clone(&start_persisted_settings);
+                                let taskbar_pins_for_read = Rc::clone(&start_persisted_settings);
                                 let resize_store = Rc::clone(&start_settings_store);
                                 let resize_target = Rc::clone(&start_settings_target);
                                 let resize_settings = Rc::clone(&start_persisted_settings);
@@ -5571,7 +5604,28 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 resize_limits,
                                             },
                                             cx,
-                                        ).with_categories(start_categories);
+                                        ).with_categories(start_categories)
+                                        .with_taskbar_pinning(StartTaskbarPinActions {
+                                            contains: Rc::new(move |executable| {
+                                                taskbar_pins_for_read.borrow().taskbar.pins.iter().any(|pin| {
+                                                    pin.eq_ignore_ascii_case(executable)
+                                                })
+                                            }),
+                                            set_pinned: Rc::new(move |executable, pinned| {
+                                                let saved = set_taskbar_application_pin(
+                                                    &mut taskbar_pin_store.borrow_mut(),
+                                                    &taskbar_pin_target,
+                                                    &mut taskbar_pin_settings.borrow_mut(),
+                                                    executable,
+                                                    pinned,
+                                                );
+                                                trace_action(if saved {
+                                                    "start:taskbar-pin-persisted"
+                                                } else {
+                                                    "start:taskbar-pin-persist-failed"
+                                                });
+                                            }),
+                                        });
                                         view.load_catalog(snapshot, move || {
                                             if let Some(started) = started {
                                                 trace_action(&format!(
@@ -5871,24 +5925,13 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                             open_pinned_application(&invoke_application, &launch_executor);
                                                             true
                                                         }
-                                                        "local:taskbar-pin" => {
-                                                            let mut settings = invoke_settings.borrow().clone();
-                                                            let pins = &mut settings.taskbar.pins;
-                                                            if pinned {
-                                                                pins.retain(|pin| !pin.eq_ignore_ascii_case(&invoke_application));
-                                                            } else if !platform_win::common::desktop::is_desktop_executable_path(Path::new(&invoke_application)) {
-                                                                return;
-                                                            } else if !pins.iter().any(|pin| pin.eq_ignore_ascii_case(&invoke_application)) {
-                                                                pins.push(invoke_application.clone());
-                                                            }
-                                                            match invoke_store.borrow_mut().save(&invoke_target, &settings) {
-                                                                Ok(saved) => {
-                                                                    *invoke_settings.borrow_mut() = saved;
-                                                                    true
-                                                                }
-                                                                Err(_) => false,
-                                                            }
-                                                        }
+                                                        "local:taskbar-pin" => set_taskbar_application_pin(
+                                                            &mut invoke_store.borrow_mut(),
+                                                            &invoke_target,
+                                                            &mut invoke_settings.borrow_mut(),
+                                                            &invoke_application,
+                                                            !pinned,
+                                                        ),
                                                         "local:taskbar-close-all" => application_windows.iter().all(|target| {
                                                             platform_win::common::taskbar::apply_window_action_to_owned_identity(
                                                                 target.hwnd_identity,

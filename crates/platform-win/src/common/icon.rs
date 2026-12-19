@@ -225,7 +225,7 @@ fn size_matched_executable_icon(path: &Path, edge: u32) -> Option<IconData> {
     pixels
 }
 
-fn shell_compatible_path(path: &Path) -> Vec<u16> {
+pub(super) fn shell_compatible_path(path: &Path) -> Vec<u16> {
     const EXTENDED_PREFIX: &[u16] = &[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
     const UNC_PREFIX: &[u16] = &[
         b'\\' as u16,

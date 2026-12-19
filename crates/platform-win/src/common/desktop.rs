@@ -13,22 +13,26 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
     OPEN_EXISTING,
 };
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ,
+};
 use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY, RRF_SUBKEY_WOW6464KEY,
     RegGetValueW,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_PublicDesktop, KF_FLAG_DEFAULT, SEE_MASK_INVOKEIDLIST,
-    SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHGetKnownFolderPath, ShellExecuteExW,
+    FOLDERID_Desktop, FOLDERID_PublicDesktop, IShellLinkDataList, IShellLinkW, KF_FLAG_DEFAULT,
+    SEE_MASK_INVOKEIDLIST, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHGetKnownFolderPath,
+    SLDF_HAS_DARWINID, SLDF_RUNAS_USER, ShellExecuteExW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_BOTTOM, IsWindow,
     SHOW_WINDOW_CMD, SPI_GETDESKWALLPAPER, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
     SystemParametersInfoW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
-use windows::core::{GUID, PCWSTR, w};
+use windows::core::{GUID, Interface, PCWSTR, w};
 
 use super::ffi_boundary::{CallbackFence, CallbackResult};
 
@@ -271,7 +275,7 @@ pub enum AssociationAdmission {
 }
 
 pub fn launch_association(path: &Path) -> Result<AssociationAdmission, DesktopPlatformError> {
-    launch_association_with_show(path, SW_HIDE)
+    launch_association_with_show(path, SW_HIDE, false)
 }
 
 pub fn is_desktop_executable_path(path: &Path) -> bool {
@@ -280,16 +284,96 @@ pub fn is_desktop_executable_path(path: &Path) -> bool {
         && !path.as_os_str().encode_wide().any(|unit| unit == 0)
 }
 
+/// Resolves an application path to the same executable identity used by live taskbar windows.
+pub fn taskbar_pin_target(source: &Path) -> Option<String> {
+    let target = if is_desktop_executable_path(source) {
+        source.to_owned()
+    } else if source.is_absolute()
+        && source.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
+        && !source.as_os_str().encode_wide().any(|unit| unit == 0)
+    {
+        plain_shortcut_executable(source)?
+    } else {
+        return None;
+    };
+    let canonical = target.canonicalize().ok()?;
+    if !is_desktop_executable_path(&canonical) || !canonical.is_file() {
+        return None;
+    }
+    let wide = super::icon::shell_compatible_path(&canonical);
+    let ordinary = String::from_utf16(&wide[..wide.len() - 1]).ok()?;
+    if Path::new(&ordinary).is_absolute() {
+        Some(ordinary)
+    } else {
+        canonical.into_os_string().into_string().ok()
+    }
+}
+
+fn plain_shortcut_executable(source: &Path) -> Option<PathBuf> {
+    struct Apartment(bool);
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            // SAFETY: balances the successful COM initialization on this thread.
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    // SAFETY: all shortcut COM interfaces are released before this apartment.
+    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if initialized.is_err() && initialized != windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+        return None;
+    }
+    let _apartment = Apartment(initialized.is_ok());
+    let source = super::icon::shell_compatible_path(source);
+    // SAFETY: the supplied path and buffers stay live for the synchronous, read-only calls.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        persist.Load(PCWSTR(source.as_ptr()), STGM_READ).ok()?;
+        let options: IShellLinkDataList = link.cast().ok()?;
+        if options.GetFlags().ok()? & (SLDF_HAS_DARWINID.0 | SLDF_RUNAS_USER.0) as u32 != 0
+            || link.GetShowCmd().ok()? != SW_SHOWNORMAL
+        {
+            return None;
+        }
+        let mut buffer = vec![0_u16; 32_768];
+        link.GetArguments(&mut buffer).ok()?;
+        if buffer[0] != 0 {
+            return None;
+        }
+        link.GetPath(&mut buffer, std::ptr::null_mut(), 0).ok()?;
+        let length = buffer.iter().position(|unit| *unit == 0)?;
+        let target = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]));
+        if !is_desktop_executable_path(&target) {
+            return None;
+        }
+        buffer.fill(0);
+        link.GetWorkingDirectory(&mut buffer).ok()?;
+        if buffer[0] != 0 {
+            let length = buffer.iter().position(|unit| *unit == 0)?;
+            let directory = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]));
+            let canonical = target.canonicalize().ok()?;
+            let directory = directory.canonicalize().ok()?;
+            if !canonical.parent()?.to_str()?.eq_ignore_ascii_case(directory.to_str()?) {
+                return None;
+            }
+        }
+        Some(target)
+    }
+}
+
 pub fn launch_desktop_application(path: &Path) -> Result<AssociationAdmission, DesktopPlatformError> {
     if !is_desktop_executable_path(path) {
         return Ok(AssociationAdmission::ValidationFailed);
     }
-    launch_association_with_show(path, SW_SHOWNORMAL)
+    launch_association_with_show(path, SW_SHOWNORMAL, true)
 }
 
 fn launch_association_with_show(
     path: &Path,
     show: SHOW_WINDOW_CMD,
+    application_directory: bool,
 ) -> Result<AssociationAdmission, DesktopPlatformError> {
     if !path.is_file() {
         return Ok(AssociationAdmission::ValidationFailed);
@@ -298,6 +382,8 @@ fn launch_association_with_show(
         .canonicalize()
         .map_err(|error| DesktopPlatformError::Association(error.to_string()))?;
     let wide: Vec<u16> = canonical.as_os_str().encode_wide().chain(Some(0)).collect();
+    let directory = canonical.parent().filter(|_| application_directory)
+        .map(super::icon::shell_compatible_path);
     // SAFETY: SHELLEXECUTEINFOW owns no borrowed data after the synchronous
     // admission call. lpFile is NUL-terminated and hProcess is closed once.
     unsafe {
@@ -305,6 +391,7 @@ fn launch_association_with_show(
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOCLOSEPROCESS,
             lpFile: PCWSTR(wide.as_ptr()),
+            lpDirectory: directory.as_ref().map_or(PCWSTR::null(), |path| PCWSTR(path.as_ptr())),
             nShow: show.0,
             ..Default::default()
         };
@@ -450,6 +537,43 @@ mod tests {
             launch_association(Path::new("Z:\\definitely-missing-superdesktop-file")),
             Ok(AssociationAdmission::ValidationFailed)
         );
+    }
+
+    #[test]
+    fn taskbar_pin_accepts_plain_shortcut_but_preserves_shortcut_arguments() {
+        std::thread::spawn(|| {
+            let executable = std::env::current_exe().unwrap();
+            let link_file = std::env::temp_dir().join(format!(
+                "superdesktop-taskbar-pin-{}.lnk",
+                std::process::id()
+            ));
+            let link_path = super::super::icon::shell_compatible_path(&link_file);
+            let source_path = super::super::icon::shell_compatible_path(&executable);
+            // SAFETY: this thread owns the MTA and every COM interface used below.
+            unsafe {
+                CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED)
+                    .ok()
+                    .unwrap();
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                link.SetPath(PCWSTR(source_path.as_ptr())).unwrap();
+                link.SetShowCmd(SW_SHOWNORMAL).unwrap();
+                let persist: IPersistFile = link.cast().unwrap();
+                persist.Save(PCWSTR(link_path.as_ptr()), true).unwrap();
+                let plain = taskbar_pin_target(&link_file);
+                link.SetArguments(w!("--fixture")).unwrap();
+                persist.Save(PCWSTR(link_path.as_ptr()), true).unwrap();
+                let with_arguments = taskbar_pin_target(&link_file);
+                drop(persist);
+                drop(link);
+                CoUninitialize();
+                fs::remove_file(&link_file).unwrap();
+                assert_eq!(plain, taskbar_pin_target(&executable));
+                assert!(plain.is_some());
+                assert!(with_arguments.is_none());
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

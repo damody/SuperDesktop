@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$Executable,
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-start-item-pin-' + [Guid]::NewGuid().ToString('N'))),
-    [switch]$VerifyFileLocation
+    [switch]$VerifyFileLocation,
+    [switch]$VerifyTaskbarPin
 )
 
 Set-StrictMode -Version Latest
@@ -15,10 +16,12 @@ $trace = Join-Path $root 'start.log'
 $item = 'settings:display'
 $programs = (New-Item -ItemType Directory -Path (Join-Path $root 'Microsoft/Windows/Start Menu/Programs')).FullName
 $appName = 'Fixture Notepad'
-$shortcut = (New-Item -ItemType File -Path (Join-Path $programs "$appName.lnk")).FullName
+$shortcut = Join-Path $programs "$appName.lnk"
+if (!$VerifyTaskbarPin) { New-Item -ItemType File -Path $shortcut | Out-Null }
 $appId = 'path:' + $shortcut.ToLowerInvariant()
 $recent = @($item)
 $revealLog = Join-Path $root 'reveal-arguments.txt'
+$taskbarLaunchLog = Join-Path $root 'taskbar-launch.txt'
 
 function Extended-Path([string]$Path) {
     if ($Path.StartsWith('\\?\')) { return $Path }
@@ -53,10 +56,35 @@ fn main() -> std::io::Result<()> {
     if ($LASTEXITCODE -ne 0) { throw 'The selection receiver did not compile.' }
 }
 
+if ($VerifyTaskbarPin) {
+    $taskbarApp = Join-Path $root '釘選工具 Test.exe'
+    $taskbarSource = Join-Path $root 'taskbar_application.rs'
+    @'
+#![windows_subsystem = "windows"]
+fn main() -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    std::fs::write(exe.with_file_name("taskbar-launch.txt"), std::env::current_dir()?.to_string_lossy().as_bytes())
+}
+'@ | Set-Content -LiteralPath $taskbarSource
+    & rustc --edition 2024 $taskbarSource -o $taskbarApp
+    if ($LASTEXITCODE -ne 0) { throw 'The taskbar application fixture did not compile.' }
+    $shell = New-Object -ComObject WScript.Shell
+    $link = $shell.CreateShortcut($shortcut)
+    $link.TargetPath = $taskbarApp
+    $link.WorkingDirectory = $root
+    $link.Save()
+}
+
 @{
     schema_version = 1
     start = @{ initialized = $true; pinned_ids = @($item); recent_ids = $recent }
-    taskbar = @{ alignment = 'left'; all_monitors = $false; keep_windows_desktop_in_preview = $true }
+    taskbar = @{
+        alignment = 'left'
+        all_monitors = $false
+        keep_windows_desktop_in_preview = $true
+        show_task_view = $false
+        search_mode = 'hidden'
+    }
 } | ConvertTo-Json | Set-Content -LiteralPath $settings
 
 if (-not ('SuperDesktopPrivatePreview' -as [type])) {
@@ -134,7 +162,7 @@ function Confirm-Reveal([string]$Path) {
     }
 }
 
-$captureMs = if ($VerifyFileLocation) { 19000 } else { 12000 }
+$captureMs = if ($VerifyFileLocation -or $VerifyTaskbarPin) { 19000 } else { 12000 }
 $preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), $captureMs, $environment)
 try {
     if (!(Wait-For { (Test-Path -LiteralPath $trace) -and (Select-String -LiteralPath $trace -Quiet -Pattern ' taskbar:owned-surfaces:1$') } 5000)) {
@@ -160,13 +188,56 @@ try {
     if (!(Wait-ForPinWrite 3) -or !(Saved-Pin $appId)) {
         throw "The application category did not persist the selected pin. See $trace."
     }
+    if ($VerifyTaskbarPin) {
+        Click-StartItem $appName $true
+        Click-StartItem '釘選到工作列' $false
+        if (!(Wait-For { @(Select-String -LiteralPath $trace -Pattern ' start:taskbar-pin-persisted$').Count -ge 1 } 3000)) {
+            throw "The Start menu did not save the taskbar pin. See $trace."
+        }
+        $record = Get-Content -LiteralPath $settings -Raw | ConvertFrom-Json
+        if (@($record.taskbar.pins).Count -ne 1 -or $record.taskbar.pins[0] -ne $taskbarApp) {
+            throw 'The taskbar did not store the shortcut executable.'
+        }
+        [void]$preview.ClickStart()
+        if (!(Wait-For { Select-String -LiteralPath $trace -Quiet -Pattern ' start:closed$' } 1500)) {
+            throw "The Start menu did not close. See $trace."
+        }
+        Start-Sleep -Milliseconds 150
+        [void]$preview.ClickFirstTask()
+        if (!(Wait-For { Test-Path -LiteralPath $taskbarLaunchLog } 3000)) {
+            throw "The new taskbar pin did not launch. See $trace."
+        }
+        if ((Get-Content -LiteralPath $taskbarLaunchLog -Raw) -ne $root) {
+            throw 'The pinned executable did not start in its application directory.'
+        }
+        [void]$preview.ClickStart()
+        if (!(Wait-For {
+            @(Select-String -LiteralPath $trace -Pattern ' start:owned-opened$').Count -ge 2
+        } 3000)) {
+            throw "The Start menu did not reopen. See $trace."
+        }
+        Click-StartItem $appName $true '已釘選'
+        Click-StartItem '從工作列取消釘選' $false
+        if (!(Wait-For { @(Select-String -LiteralPath $trace -Pattern ' start:taskbar-pin-persisted$').Count -ge 2 } 3000)) {
+            throw "The Start menu did not remove the taskbar pin. See $trace."
+        }
+        $record = Get-Content -LiteralPath $settings -Raw | ConvertFrom-Json
+        if (@($record.taskbar.pins).Count -ne 0 -or !(Saved-Pin $appId)) {
+            throw 'The Start pin and taskbar pin did not stay independent.'
+        }
+        if ($VerifyFileLocation) {
+            Click-StartItem '公用程式與工具' $false
+        }
+    }
     if ($VerifyFileLocation) {
         Click-StartItem $appName $true
         Click-StartItem '開啟檔案路徑' $false
         Confirm-Reveal $shortcut
         [void]$preview.ClickStart()
+        $expectedOpens = if ($VerifyTaskbarPin) { 3 } else { 2 }
         if (!(Wait-For {
-            @(Select-String -LiteralPath $trace -Pattern ' start:catalog-ready-us:\d+$').Count -ge 2
+            @(Select-String -LiteralPath $trace -Pattern ' start:owned-opened$').Count -ge $expectedOpens -and
+                @(Select-String -LiteralPath $trace -Pattern ' start:catalog-ready-us:\d+$').Count -ge $expectedOpens
         } 3000)) {
             throw "The Start catalog did not return after selecting the shortcut. See $trace."
         }
@@ -188,5 +259,6 @@ if ($VerifyFileLocation -and @(Get-Content -LiteralPath $revealLog).Count -ne 2)
 [ordered]@{
     item = $item; unpin = $true; repin = $true; categoryPin = $appId
     fileLocations = if ($VerifyFileLocation) { $revealLog } else { $null }; trace = $trace
+    taskbarLaunch = if ($VerifyTaskbarPin) { $taskbarLaunchLog } else { $null }
 } |
     ConvertTo-Json | Tee-Object -FilePath (Join-Path $root 'results.json')
