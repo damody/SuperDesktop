@@ -20,7 +20,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, UTF16Selection, Window,
     canvas, div, img, prelude::FluentBuilder as _, px, rgb,
 };
-use shell_provider_protocol::{IconData, SearchCategory};
+use shell_provider_protocol::SearchCategory;
 
 use explorer_i18n::{AppLocale, Catalog};
 
@@ -147,6 +147,120 @@ pub enum StartPage {
     #[default]
     Home,
     AllApps,
+    Category(StartAppCategory),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum StartAppCategory {
+    Productivity,
+    Development,
+    Creativity,
+    Games,
+    Utilities,
+    Other,
+}
+
+impl StartAppCategory {
+    fn label(self, catalog: Catalog) -> String {
+        catalog.t(match self {
+            Self::Productivity => "desktop-start-group-productivity",
+            Self::Development => "desktop-start-group-development",
+            Self::Creativity => "desktop-start-group-creativity",
+            Self::Games => "desktop-start-group-games",
+            Self::Utilities => "desktop-start-group-utilities",
+            Self::Other => "desktop-start-group-other",
+        })
+    }
+
+    fn classify(app: &SearchResult) -> Self {
+        let title = app.title.to_lowercase();
+        let folder = app
+            .subtitle
+            .as_deref()
+            .map(Path::new)
+            .and_then(Path::file_name)
+            .and_then(|part| part.to_str())
+            .unwrap_or_default()
+            .to_lowercase();
+        let hints = format!("{title} {folder}");
+        for (category, terms) in [
+            (
+                Self::Development,
+                &[
+                    "visual studio",
+                    "vscode",
+                    "vs code",
+                    "jetbrains",
+                    "git",
+                    "docker",
+                    "windows terminal",
+                    "powershell",
+                    "sdk",
+                    "filezilla",
+                    "development",
+                ][..],
+            ),
+            (
+                Self::Creativity,
+                &[
+                    "paint",
+                    "blender",
+                    "gimp",
+                    "adobe",
+                    "krita",
+                    "audacity",
+                    "inkscape",
+                    "obs studio",
+                    "clipchamp",
+                    "photo",
+                    "video editor",
+                ][..],
+            ),
+            (
+                Self::Games,
+                &["steam", "xbox", "gaming", "games", "epic games", "遊戲"][..],
+            ),
+            (
+                Self::Productivity,
+                &[
+                    "office",
+                    "word",
+                    "excel",
+                    "outlook",
+                    "powerpoint",
+                    "notion",
+                    "onenote",
+                    "edge",
+                    "firefox",
+                    "chrome",
+                    "libreoffice",
+                    "obsidian",
+                ][..],
+            ),
+            (
+                Self::Utilities,
+                &[
+                    "tools",
+                    "utility",
+                    "accessories",
+                    "calculator",
+                    "notepad",
+                    "explorer",
+                    "settings",
+                    "7-zip",
+                    "control panel",
+                    "system",
+                    "設定",
+                    "工具",
+                ][..],
+            ),
+        ] {
+            if terms.iter().any(|term| hints.contains(term)) {
+                return category;
+            }
+        }
+        Self::Other
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -193,6 +307,12 @@ impl StartModel {
         self.page = StartPage::AllApps;
         self.power_open = false;
         self.focused_result = (!self.all_apps_results().is_empty()).then_some(0);
+    }
+
+    fn show_category(&mut self, category: StartAppCategory) {
+        self.page = StartPage::Category(category);
+        self.power_open = false;
+        self.focused_result = (!self.results().is_empty()).then_some(0);
     }
 
     pub fn toggle_power(&mut self) {
@@ -293,6 +413,11 @@ impl StartModel {
                     .chain(self.recommendations())
                     .collect(),
                 StartPage::AllApps => self.all_apps_results(),
+                StartPage::Category(category) => self
+                    .all_apps_results()
+                    .into_iter()
+                    .filter(|app| StartAppCategory::classify(app) == category)
+                    .collect(),
             };
         }
         if let Some(calculation) = self.calculation.as_ref() {
@@ -345,8 +470,18 @@ impl StartModel {
                 .cmp(&right.title.to_lowercase())
                 .then_with(|| left.id.cmp(&right.id))
         });
-        apps.truncate(100);
         apps
+    }
+
+    fn application_groups(&self) -> BTreeMap<StartAppCategory, Vec<&SearchResult>> {
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for app in self.all_apps_results() {
+            groups
+                .entry(StartAppCategory::classify(app))
+                .or_default()
+                .push(app);
+        }
+        groups
     }
 
     pub fn move_focus(&mut self, delta: i32) {
@@ -625,7 +760,10 @@ pub struct StartView {
     resize: Rc<dyn Fn(u16, u16) -> bool>,
     resize_limits: StartResizeLimits,
     focus: FocusHandle,
-    icon_cache: BTreeMap<String, Option<IconData>>,
+    icon_cache: BTreeMap<String, Option<Arc<RenderImage>>>,
+    icon_load_active: bool,
+    show_categories: bool,
+    pending_catalog: Option<StartSnapshot>,
     resize_state: StartResizePersistence,
     resize_subscription: Option<Subscription>,
     activation_subscription: Option<Subscription>,
@@ -651,6 +789,33 @@ impl StartView {
     ) -> Self {
         let mut model = StartModel::default();
         model.open();
+        Self::apply_catalog(&mut model, catalogs, &snapshot);
+        Self {
+            model,
+            search: actions.search,
+            active_search: None,
+            activate: actions.activate,
+            dismiss: actions.dismiss,
+            persist: actions.persist,
+            power: actions.power,
+            resize: actions.resize,
+            resize_limits: actions.resize_limits,
+            focus: cx.focus_handle(),
+            icon_cache: BTreeMap::new(),
+            icon_load_active: false,
+            show_categories: true,
+            pending_catalog: None,
+            resize_state: StartResizePersistence::default(),
+            resize_subscription: None,
+            activation_subscription: None,
+        }
+    }
+
+    fn apply_catalog(
+        model: &mut StartModel,
+        catalogs: Vec<SearchResult>,
+        snapshot: &StartSnapshot,
+    ) {
         let mut default_pins = catalogs
             .iter()
             .filter(|item| item.category == SearchCategory::Application)
@@ -670,26 +835,54 @@ impl StartView {
                     .cloned(),
             );
         }
-        model.set_catalogs(default_pins, Vec::new(), catalogs.clone());
+        let recent = snapshot
+            .recent_ids
+            .iter()
+            .filter_map(|id| catalogs.iter().find(|item| item.id == *id).cloned())
+            .collect();
         if snapshot.initialized {
-            model.restore_snapshot(&snapshot, &catalogs);
+            let pins = snapshot
+                .pinned_ids
+                .iter()
+                .filter_map(|id| catalogs.iter().find(|item| item.id == *id).cloned())
+                .collect();
+            model.set_catalogs(pins, recent, catalogs);
+        } else {
+            model.set_catalogs(default_pins, recent, catalogs);
         }
-        Self {
-            model,
-            search: actions.search,
-            active_search: None,
-            activate: actions.activate,
-            dismiss: actions.dismiss,
-            persist: actions.persist,
-            power: actions.power,
-            resize: actions.resize,
-            resize_limits: actions.resize_limits,
-            focus: cx.focus_handle(),
-            icon_cache: BTreeMap::new(),
-            resize_state: StartResizePersistence::default(),
-            resize_subscription: None,
-            activation_subscription: None,
-        }
+    }
+
+    pub fn load_catalog(&mut self, snapshot: StartSnapshot, cx: &mut Context<Self>) {
+        self.pending_catalog = Some(snapshot.clone());
+        let search = self.search.clone();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let (catalog, snapshot) = executor
+                .spawn(async move {
+                    let mut catalog = platform_win::common::start_search::settings_catalog();
+                    catalog.extend(search.application_catalog().await);
+                    for id in snapshot.pinned_ids.iter().chain(&snapshot.recent_ids) {
+                        if !catalog.iter().any(|item| item.id == *id)
+                            && let Some(item) =
+                                platform_win::common::start_search::restore_persisted_result(id)
+                        {
+                            catalog.push(item);
+                        }
+                    }
+                    (catalog, snapshot)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.pending_catalog = None;
+                Self::apply_catalog(&mut this.model, catalog, &snapshot);
+                if this.model.query.is_empty() && this.model.page != StartPage::Home {
+                    this.model.focused_result = (!this.model.results().is_empty()).then_some(0);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn logical_window_size(window: &Window) -> (u16, u16) {
@@ -723,6 +916,11 @@ impl StartView {
         window.activate_window();
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    pub fn with_categories(mut self, show_categories: bool) -> Self {
+        self.show_categories = show_categories;
+        self
     }
 
     pub fn attach_resize_observers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -823,32 +1021,80 @@ impl StartView {
         }
         (self.activate)(&result.activation);
         self.model.record_recent(result);
-        (self.persist)(&self.model.snapshot());
+        let mut snapshot = self.model.snapshot();
+        if let Some(pending) = &self.pending_catalog {
+            snapshot.initialized = pending.initialized;
+            snapshot.pinned_ids.clone_from(&pending.pinned_ids);
+            for recent in &pending.recent_ids {
+                if !snapshot.recent_ids.contains(recent) {
+                    snapshot.recent_ids.push(recent.clone());
+                }
+            }
+            snapshot.recent_ids.truncate(20);
+        }
+        (self.persist)(&snapshot);
     }
 
     fn render_icons_for(
         &mut self,
         results: impl IntoIterator<Item = SearchResult>,
+        cx: &mut Context<Self>,
     ) -> BTreeMap<String, Option<Arc<RenderImage>>> {
         let results = results.into_iter().collect::<Vec<_>>();
         let live = results
             .iter()
             .map(|result| result.id.clone())
             .collect::<BTreeSet<_>>();
-        self.icon_cache.retain(|id, _| live.contains(id));
+        if self.icon_cache.len() >= 256 {
+            self.icon_cache.retain(|id, _| live.contains(id));
+        }
+        if !self.icon_load_active {
+            let pending = results
+                .iter()
+                .filter(|result| !self.icon_cache.contains_key(&result.id))
+                .filter_map(|result| Some((result.id.clone(), result_path(result)?.to_path_buf())))
+                .take(12)
+                .collect::<BTreeMap<_, _>>();
+            if !pending.is_empty() {
+                self.icon_load_active = true;
+                let executor = cx.background_executor().clone();
+                cx.spawn(async move |this, cx| {
+                    let icons = executor
+                        .spawn(async move {
+                            pending
+                                .into_iter()
+                                .map(|(id, path)| {
+                                    let icon = path
+                                        .is_file()
+                                        .then(|| {
+                                            platform_win::common::icon::shell_icon_for_path(
+                                                &path, 32,
+                                            )
+                                        })
+                                        .flatten();
+                                    (id, icon)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .await;
+                    this.update(cx, |this, cx| {
+                        this.icon_load_active = false;
+                        this.icon_cache.extend(
+                            icons
+                                .into_iter()
+                                .map(|(id, icon)| (id, icon.as_ref().and_then(icon_render_image))),
+                        );
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        }
         results
             .into_iter()
             .map(|result| {
-                let icon = self
-                    .icon_cache
-                    .entry(result.id.clone())
-                    .or_insert_with(|| {
-                        result_path(&result).and_then(|path| {
-                            platform_win::common::icon::shell_icon_for_path(path, 32)
-                        })
-                    })
-                    .as_ref()
-                    .and_then(icon_render_image);
+                let icon = self.icon_cache.get(&result.id).cloned().flatten();
                 (result.id, icon)
             })
             .collect()
@@ -859,12 +1105,31 @@ impl StartView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        window.focus(&self.focus, cx);
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
         let query = self.model.query.clone();
         let composition = self.model.composition.clone();
         let query_active = !query.trim().is_empty();
         let home_active = !query_active && self.model.page == StartPage::Home;
-        let all_apps_active = !query_active && self.model.page == StartPage::AllApps;
+        let all_apps_active = !query_active && !home_active;
+        let catalog = live_desktop_catalog();
+        let groups = if home_active && self.show_categories {
+            self.model
+                .application_groups()
+                .into_iter()
+                .map(|(category, apps)| {
+                    let count = apps.len();
+                    (
+                        category,
+                        count,
+                        apps.into_iter().take(3).cloned().collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let pins = self
             .model
             .home_pins()
@@ -877,15 +1142,9 @@ impl StartView {
             .into_iter()
             .cloned()
             .collect::<Vec<_>>();
-        let list_results = if query_active {
+        let list_results = if query_active || all_apps_active {
             self.model
                 .results()
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>()
-        } else if all_apps_active {
-            self.model
-                .all_apps_results()
                 .into_iter()
                 .cloned()
                 .collect::<Vec<_>>()
@@ -895,8 +1154,11 @@ impl StartView {
         let icons = self.render_icons_for(
             pins.iter()
                 .chain(&recommendations)
+                .filter(|_| home_active)
                 .chain(&list_results)
+                .chain(groups.iter().flat_map(|(_, _, apps)| apps))
                 .cloned(),
+            cx,
         );
         let home_icons = icons.clone();
         let list_icons = icons;
@@ -991,6 +1253,7 @@ impl StartView {
                         }
                         "p" if event.keystroke.modifiers.control => {
                             if let Some(result) = this.model.focused_result()
+                                && this.pending_catalog.is_none()
                                 && result.activation.id.0 != COPY_CALCULATION_COMMAND
                             {
                                 this.model.toggle_pin(result);
@@ -1025,6 +1288,9 @@ impl StartView {
                     .relative()
                     .hover(move |style| style.bg(rgb(tokens.hover)))
                     .focus_visible(move |style| style.border_2().border_color(rgb(tokens.focus)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        window.focus(&this.focus, cx);
+                    }))
                     .child(div().mr_2().text_size(px(16.)).child("⌕"))
                     .child(
                         canvas(
@@ -1056,6 +1322,9 @@ impl StartView {
                         .flex()
                         .flex_col()
                         .gap_3()
+                        .when(self.pending_catalog.is_some(), |element| {
+                            element.child(div().text_size(px(12.)).child(catalog.t("desktop-start-loading-apps")))
+                        })
                         .child(
                             div()
                                 .flex()
@@ -1199,7 +1468,46 @@ impl StartView {
                                             ),
                                         )
                                 })),
-                        ),
+                        )
+                        .when(!groups.is_empty(), |element| {
+                            element
+                                .child(div().text_size(px(18.)).child(catalog.t("desktop-start-groups")))
+                                .child(
+                                    div().id("start-application-categories").flex().flex_wrap().gap_2()
+                                        .children(groups.into_iter().map(|(category, count, apps)| {
+                                            let label = category.label(catalog);
+                                            div()
+                                                .id(format!("start-app-category-{category:?}"))
+                                                .role(gpui::Role::Button)
+                                                .aria_label(label.clone())
+                                                .tab_index(0)
+                                                .w(px(226.))
+                                                .min_h(px(70.))
+                                                .px_3().py_2().rounded_md()
+                                                .bg(rgb(tokens.subtle_surface))
+                                                .hover(move |style| style.bg(rgb(tokens.hover)))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.model.show_category(category);
+                                                    cx.notify();
+                                                }))
+                                                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                                        this.model.show_category(category);
+                                                        cx.stop_propagation();
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(div().flex().justify_between()
+                                                    .child(label)
+                                                    .child(div().text_color(rgb(tokens.secondary_text)).child(count.to_string())))
+                                                .child(div().mt_1().flex().gap_2().children(apps.into_iter().map(|app| {
+                                                    let icon = home_icons.get(&app.id).cloned().flatten();
+                                                    start_icon_tile(icon, app.category, 24.0)
+                                                })))
+                                        }))
+                                )
+                        }),
                 )
             })
             .when(!home_active, |root| {
@@ -1246,6 +1554,8 @@ impl StartView {
                                 })
                                 .child(div().text_size(px(18.)).child(if query_active {
                                     strings.search_results.clone()
+                                } else if let StartPage::Category(category) = self.model.page {
+                                    category.label(catalog)
                                 } else {
                                     strings.all_apps.clone()
                                 })),
@@ -1459,7 +1769,7 @@ impl StartView {
 fn result_path(result: &SearchResult) -> Option<&Path> {
     let path = result.activation.id.0.strip_prefix("open:")?;
     let path = Path::new(path);
-    path.is_file().then_some(path)
+    path.is_absolute().then_some(path)
 }
 
 fn reveal_command(result: &SearchResult) -> Option<CommandDescriptor> {
@@ -1901,6 +2211,30 @@ mod tests {
         assert!(!start.power_open);
         start.show_home();
         assert_eq!(start.page, StartPage::Home);
+    }
+
+    #[test]
+    fn app_categories_cover_the_catalog_and_filter_keyboard_results() {
+        let mut start = StartModel::default();
+        start.open();
+        start.set_catalogs(
+            Vec::new(),
+            Vec::new(),
+            vec![
+                result("browser", "Firefox"),
+                result("editor", "Visual Studio Code"),
+                result("art", "Blender"),
+                result("unknown", "作業一"),
+            ],
+        );
+        let groups = start.application_groups();
+        assert_eq!(groups.values().map(Vec::len).sum::<usize>(), 4);
+        assert_eq!(groups[&StartAppCategory::Other][0].id, "unknown");
+        start.show_category(StartAppCategory::Development);
+        assert_eq!(start.focused_result().unwrap().id, "editor");
+        assert_eq!(start.results().len(), 1);
+        start.show_all_apps();
+        assert_eq!(start.results().len(), 4);
     }
 
     #[test]

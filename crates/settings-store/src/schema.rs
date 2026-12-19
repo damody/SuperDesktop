@@ -95,6 +95,7 @@ pub struct TaskbarSettings {
     pub all_monitors: bool,
     pub search_mode: TaskbarSearchMode,
     pub show_task_view: bool,
+    pub start_categories: bool,
     pub alignment: TaskbarAlignment,
 }
 
@@ -111,6 +112,7 @@ impl Default for TaskbarSettings {
             all_monitors: true,
             search_mode: TaskbarSearchMode::Hidden,
             show_task_view: true,
+            start_categories: true,
             alignment: TaskbarAlignment::Left,
         }
     }
@@ -252,6 +254,8 @@ impl SettingsV1 {
                 .unwrap_or_default();
             settings.taskbar.show_task_view =
                 take_bool(&mut taskbar, "show_task_view").unwrap_or(true);
+            settings.taskbar.start_categories =
+                take_bool(&mut taskbar, "start_categories").unwrap_or(true);
             settings.taskbar.alignment = take_string(&mut taskbar, "alignment")
                 .and_then(|value| match value.as_str() {
                     "left" => Some(TaskbarAlignment::Left),
@@ -403,6 +407,10 @@ impl SettingsV1 {
                 (
                     "show_task_view".into(),
                     Value::Bool(self.taskbar.show_task_view),
+                ),
+                (
+                    "start_categories".into(),
+                    Value::Bool(self.taskbar.start_categories),
                 ),
                 (
                     "alignment".into(),
@@ -901,16 +909,16 @@ mod tests {
 
     #[test]
     fn locale_option_round_trips_and_defaults_to_follow_windows() {
-        let legacy =
-            SettingsV1::decode(r#"{"schema_version":1,"taskbar":{"rows":2}}"#).unwrap().settings;
+        let legacy = SettingsV1::decode(r#"{"schema_version":1,"taskbar":{"rows":2}}"#)
+            .unwrap()
+            .settings;
         assert_eq!(legacy.locale, None);
         assert!(legacy.encode().contains("\"locale\":null"));
 
-        let configured = SettingsV1::decode(
-            r#"{"schema_version":1,"locale":"zh-TW","taskbar":{"rows":2}}"#,
-        )
-        .unwrap()
-        .settings;
+        let configured =
+            SettingsV1::decode(r#"{"schema_version":1,"locale":"zh-TW","taskbar":{"rows":2}}"#)
+                .unwrap()
+                .settings;
         assert_eq!(configured.locale, Some(AppLocale::ZhTw));
         let encoded = configured.encode();
         assert!(encoded.contains("\"locale\":\"zh-TW\""));
@@ -919,8 +927,9 @@ mod tests {
             Some(AppLocale::ZhTw)
         );
 
-        let invalid =
-            SettingsV1::decode(r#"{"schema_version":1,"locale":"klingon"}"#).unwrap().settings;
+        let invalid = SettingsV1::decode(r#"{"schema_version":1,"locale":"klingon"}"#)
+            .unwrap()
+            .settings;
         assert_eq!(invalid.locale, None);
     }
 }

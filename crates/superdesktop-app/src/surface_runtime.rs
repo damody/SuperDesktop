@@ -435,6 +435,21 @@ fn guard_ui_action(context: &str, action: impl FnOnce()) {
 }
 
 fn trace_rendered_frame() {
+    static LAST_PREVIEW_TRACE: AtomicU64 = AtomicU64::new(0);
+    if std::env::var_os("SUPERDESKTOP_ACTION_TRACE").is_none() {
+        return;
+    }
+    if std::env::var_os("SUPERDESKTOP_VERIFICATION_SURFACE").is_none() {
+        let now = unix_time_ms();
+        if LAST_PREVIEW_TRACE
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+                (now.saturating_sub(previous) >= 1000).then_some(now)
+            })
+            .is_err()
+        {
+            return;
+        }
+    }
     trace_action("frame-visible");
     let (icons, _) = gpui::compressed_gpu_cache_stats();
     if icons.uploads > 0 {
@@ -3327,6 +3342,26 @@ fn unavailable_status<T>() -> ProviderState<T> {
     ProviderState::Unavailable("system-status-host-not-ready")
 }
 
+fn same_taskbar_status(
+    before: Option<&SystemStatusSnapshot>,
+    after: Option<&SystemStatusSnapshot>,
+) -> bool {
+    let (Some(before), Some(after)) = (before, after) else {
+        return before.is_none() && after.is_none();
+    };
+    let same_clock = match (&before.clock, &after.clock) {
+        (StatusAvailability::Available(before), StatusAvailability::Available(after)) => {
+            before.locale == after.locale && before.time_zone == after.time_zone
+        }
+        (before, after) => before == after,
+    };
+    same_clock
+        && before.network == after.network
+        && before.audio == after.audio
+        && before.power == after.power
+        && before.input == after.input
+}
+
 fn status(snapshot: Option<&SystemStatusSnapshot>) -> StatusRegion {
     let local = platform_win::common::taskbar_status::local_date_time();
     let network = snapshot.map_or_else(unavailable_status, |snapshot| match &snapshot.network {
@@ -4278,6 +4313,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 // preview flag with the effective taskbar mode creates a full native-
                 // taskbar-height gap and breaks auto-hide at the physical screen edge.
                 let shell = taskbar_bounds_mode;
+                let taskbar_for_settings = Rc::new(RefCell::new(None::<gpui::WindowHandle<TaskbarView>>));
+                let settings_owner = Rc::clone(&taskbar_for_settings);
                 let taskbar = cx.open_window(
                     options(
                         &monitor,
@@ -4524,11 +4561,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     }
                                     *start_window_for_taskbar.borrow_mut() = None;
                                 }
-                                let mut catalog = platform_win::common::start_search::settings_catalog();
-                                catalog.extend(platform_win::common::start_search::discover_applications(
-                                    &platform_win::common::start_search::default_application_roots(),
-                                    80,
-                                ));
+                                let catalog = platform_win::common::start_search::settings_catalog();
                                 let search = start_search_for_taskbar.clone();
                                 let dismiss_slot = Rc::clone(&start_window_for_taskbar);
                                 let snapshot = {
@@ -4539,17 +4572,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         recent_ids: settings.start.recent_ids.clone(),
                                     }
                                 };
-                                for id in snapshot
-                                    .pinned_ids
-                                    .iter()
-                                    .chain(&snapshot.recent_ids)
-                                {
-                                    if !catalog.iter().any(|item| item.id == *id)
-                                        && let Some(item) = platform_win::common::start_search::restore_persisted_result(id)
-                                    {
-                                        catalog.push(item);
-                                    }
-                                }
                                 let persist_store = Rc::clone(&start_settings_store);
                                 let persist_target = Rc::clone(&start_settings_target);
                                 let persist_settings = Rc::clone(&start_persisted_settings);
@@ -4560,6 +4582,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let start_alignment = {
                                     start_persisted_settings.borrow().taskbar.alignment
                                 };
+                                let start_categories = start_persisted_settings.borrow().taskbar.start_categories;
                                 let (start_width, start_height) = {
                                     let settings = start_persisted_settings.borrow();
                                     (settings.start.width_dip, settings.start.height_dip)
@@ -4588,7 +4611,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     cx.new(move |cx| {
                                         let mut view = StartView::new(
                                             catalog,
-                                            snapshot,
+                                            snapshot.clone(),
                                             StartActions {
                                                 search,
                                                 activate: Rc::new(activate_start_command),
@@ -4656,7 +4679,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 resize_limits,
                                             },
                                             cx,
-                                        );
+                                        ).with_categories(start_categories);
+                                        view.load_catalog(snapshot, cx);
                                         view.attach_resize_observers(window, cx);
                                         view
                                     })
@@ -4965,6 +4989,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     *context_window_for_taskbar.borrow_mut() = None;
                                 }
                                 let context_slot = Rc::clone(&context_window_for_taskbar);
+                                let owner = Rc::clone(&settings_owner);
                                 let settings_slot = Rc::clone(&settings_window_for_context);
                                 let settings_monitor = context_monitor.clone();
                                 let settings_store = Rc::clone(&context_settings_store);
@@ -5059,6 +5084,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                         let save_target = Rc::clone(&target_for_action);
                                                         let save_live = Rc::clone(&live_for_action);
                                                         let settings_dismiss_slot = Rc::clone(&settings_slot_for_action);
+                                                        let tray_owner = Rc::clone(&owner);
                                                         let settings_dismiss_slot_for_view = Rc::clone(&settings_dismiss_slot);
                                                         let settings_opened = app.open_window(
                                                             taskbar_settings_options(&monitor_for_action),
@@ -5067,7 +5093,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                                 cx.new(move |cx| TaskbarSettingsView::new(
                                                                     initial.taskbar.clone(),
                                                                     initial.revision,
-                                                                    Rc::new(move |effect| {
+                                                                    Rc::new(move |effect, app| {
                                                                         match effect {
                                                                             TaskbarSettingsEffect::Save { candidate, base_revision } => {
                                                                                 let current = save_live.borrow().clone();
@@ -5087,11 +5113,28 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                                                 }
                                                                             }
                                                                             TaskbarSettingsEffect::OpenOtherTrayIcons => {
+                                                                                let handle = (*tray_owner.borrow())
+                                                                                    .ok_or_else(|| "Taskbar is unavailable".to_owned())?;
+                                                                                let (open_overflow, icons) = handle.update(app, |view, _, _| {
+                                                                                    let callback = view.callbacks.as_ref().map(|callbacks| {
+                                                                                        Rc::clone(&callbacks.notification_overflow)
+                                                                                    });
+                                                                                    (callback, view.notification_area.accessible_nodes())
+                                                                                }).map_err(|error| error.to_string())?;
+                                                                                let open_overflow = open_overflow
+                                                                                    .ok_or_else(|| "Notification area is unavailable".to_owned())?;
+                                                                                open_overflow(icons, app);
                                                                                 let current = save_live.borrow();
                                                                                 trace_action("taskbar:settings-overflow-requested");
                                                                                 Ok((current.taskbar.clone(), current.revision))
                                                                             }
                                                                             TaskbarSettingsEffect::OpenRelated(id) => {
+                                                                                let opened = match id {
+                                                                                    TaskbarSettingId::DateTime => platform_win::common::desktop::open_date_time_settings(),
+                                                                                    TaskbarSettingId::Notifications => platform_win::common::desktop::open_notifications_settings(),
+                                                                                    _ => return Err("Unknown related setting".into()),
+                                                                                };
+                                                                                opened.map_err(|_| "Could not open Windows settings".to_owned())?;
                                                                                 let current = save_live.borrow();
                                                                                 trace_action(match id {
                                                                                     TaskbarSettingId::DateTime => "taskbar:settings-date-time-requested",
@@ -5567,6 +5610,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     cx.quit();
                     return;
                 };
+                *taskbar_for_settings.borrow_mut() = Some(taskbar);
                 let hold_start = Rc::clone(&start_window);
                 let hold_task_flyout = Rc::clone(&flyout_window);
                 let hold_jump_list = Rc::clone(&jump_list_window);
@@ -6389,9 +6433,15 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 cx.notify();
                                             }
                                             if view.system_snapshot != current_system_snapshot {
+                                                let changed = !same_taskbar_status(
+                                                    view.system_snapshot.as_ref(),
+                                                    current_system_snapshot.as_ref(),
+                                                );
                                                 view.system_snapshot = current_system_snapshot.clone();
-                                                trace_action("status:snapshot-updated");
-                                                cx.notify();
+                                                if changed {
+                                                    trace_action("status:snapshot-updated");
+                                                    cx.notify();
+                                                }
                                             }
                                             let mut task_visual_changed = false;
                                             for task in &tasks {

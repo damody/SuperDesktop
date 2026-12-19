@@ -305,6 +305,14 @@ pub fn launch_settings_uri(uri: &str) -> Result<(), DesktopPlatformError> {
     }
 }
 
+pub fn open_date_time_settings() -> Result<(), DesktopPlatformError> {
+    launch_settings_uri("ms-settings:dateandtime")
+}
+
+pub fn open_notifications_settings() -> Result<(), DesktopPlatformError> {
+    launch_settings_uri("ms-settings:notifications")
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OwnedWatcherEvent {
     pub action: u32,

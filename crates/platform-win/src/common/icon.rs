@@ -5,12 +5,13 @@ use std::{ffi::c_void, mem::size_of, os::windows::ffi::OsStrExt, path::Path, sli
 use shell_provider_protocol::IconData;
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, WPARAM},
+        Foundation::{HWND, LPARAM, RPC_E_CHANGED_MODE, WPARAM},
         Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
             DIB_RGB_COLORS, DeleteDC, DeleteObject, HGDIOBJ, SelectObject,
         },
         Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
+        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
         UI::{
             Shell::{
                 ExtractIconExW, SHFILEINFOW, SHGFI_ADDOVERLAYS, SHGFI_ICON, SHGFI_LARGEICON,
@@ -107,6 +108,21 @@ pub fn encode_bc7(icon: &IconData) -> Option<Bc7Icon> {
 
 /// Gets the Shell-owned icon for a filesystem item and returns owned pixels.
 pub fn shell_icon_for_path(path: &Path, edge: u32) -> Option<IconData> {
+    struct ShellIconApartment(bool);
+    impl Drop for ShellIconApartment {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: This call balances successful COM initialization on this thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    // SAFETY: The apartment is used and released within this synchronous lookup.
+    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if initialized.is_err() && initialized != RPC_E_CHANGED_MODE {
+        return None;
+    }
+    let _apartment = ShellIconApartment(initialized.is_ok());
     let edge = edge.clamp(1, MAX_ICON_EDGE);
     let wide = shell_compatible_path(path);
     for flags in [

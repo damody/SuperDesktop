@@ -17,7 +17,10 @@ pub fn resolve_desktop_locale(
     settings_locale: Option<AppLocale>,
     windows_tag: Option<&str>,
 ) -> AppLocale {
-    if let Some(raw) = env_override.map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(raw) = env_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         if let Some(locale) = AppLocale::from_bcp47(raw) {
             return locale;
         }
@@ -251,6 +254,7 @@ const fn setting_glyph(id: TaskbarSettingId) -> &'static str {
     match id {
         TaskbarSettingId::Search => "⌕",
         TaskbarSettingId::TaskView => "▣",
+        TaskbarSettingId::StartCategories => "▦",
         TaskbarSettingId::Widgets => "▦",
         TaskbarSettingId::PenMenu => "✎",
         TaskbarSettingId::TouchKeyboard => "⌨",
@@ -292,12 +296,12 @@ pub struct TaskbarContextModel {
 
 impl TaskbarContextModel {
     pub const COMMANDS: [TaskbarContextCommand; 7] = [
+        TaskbarContextCommand::OpenTaskbarSettings,
         TaskbarContextCommand::CycleSearchMode,
         TaskbarContextCommand::ToggleTaskView,
         TaskbarContextCommand::ShowDesktop,
         TaskbarContextCommand::OpenTaskManager,
         TaskbarContextCommand::ToggleLockTaskbar,
-        TaskbarContextCommand::OpenTaskbarSettings,
         TaskbarContextCommand::ReturnToDefaultExplorer,
     ];
 
@@ -522,6 +526,7 @@ pub enum TaskbarSettingsSection {
 pub enum TaskbarSettingId {
     Search,
     TaskView,
+    StartCategories,
     Widgets,
     Labels,
     CombineGroups,
@@ -649,6 +654,15 @@ impl TaskbarSettingsModel {
                 "Off",
                 false,
                 Some("Widgets are not yet owned by SuperDesktop"),
+            ),
+            row(
+                TaskbarSettingId::StartCategories,
+                TaskbarSettingsSection::Items,
+                "Start app categories",
+                "Show application groups on the Start home page",
+                on_off(s.start_categories),
+                true,
+                None,
             ),
             row(
                 TaskbarSettingId::PenMenu,
@@ -804,6 +818,9 @@ impl TaskbarSettingsModel {
                 }
             }
             TaskbarSettingId::TaskView => candidate.show_task_view = !candidate.show_task_view,
+            TaskbarSettingId::StartCategories => {
+                candidate.start_categories = !candidate.start_categories;
+            }
             TaskbarSettingId::Labels => candidate.show_labels = !candidate.show_labels,
             TaskbarSettingId::CombineGroups => candidate.combine_groups = !candidate.combine_groups,
             TaskbarSettingId::Previews => candidate.previews_enabled = !candidate.previews_enabled,
@@ -872,6 +889,7 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
     let title = match row.id {
         TaskbarSettingId::Search => catalog.t("desktop-setting-search"),
         TaskbarSettingId::TaskView => catalog.t("desktop-setting-task-view"),
+        TaskbarSettingId::StartCategories => catalog.t("desktop-setting-start-categories"),
         TaskbarSettingId::Widgets => catalog.t("desktop-setting-widgets"),
         TaskbarSettingId::PenMenu => catalog.t("desktop-setting-pen-menu"),
         TaskbarSettingId::TouchKeyboard => catalog.t("desktop-setting-touch-keyboard"),
@@ -890,6 +908,7 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
     let description = match row.id {
         TaskbarSettingId::Search => catalog.t("desktop-setting-search-help"),
         TaskbarSettingId::TaskView => catalog.t("desktop-setting-task-view-help"),
+        TaskbarSettingId::StartCategories => catalog.t("desktop-setting-start-categories-help"),
         TaskbarSettingId::Widgets => catalog.t("desktop-setting-widgets-help"),
         TaskbarSettingId::PenMenu => catalog.t("desktop-setting-pen-menu-help"),
         TaskbarSettingId::TouchKeyboard => catalog.t("desktop-setting-touch-keyboard-help"),
@@ -924,7 +943,7 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
 }
 
 pub type TaskbarSettingsAction =
-    Rc<dyn Fn(TaskbarSettingsEffect) -> Result<(TaskbarSettings, u64), String>>;
+    Rc<dyn Fn(TaskbarSettingsEffect, &mut gpui::App) -> Result<(TaskbarSettings, u64), String>>;
 
 pub struct TaskbarSettingsView {
     pub model: TaskbarSettingsModel,
@@ -962,8 +981,8 @@ impl TaskbarSettingsView {
         self
     }
 
-    fn apply(&mut self, effect: TaskbarSettingsEffect) {
-        match (self.action)(effect) {
+    fn apply(&mut self, effect: TaskbarSettingsEffect, cx: &mut Context<Self>) {
+        match (self.action)(effect, cx) {
             Ok((settings, revision)) => self.model.apply_saved(settings, revision),
             Err(error) => self.model.reject(error),
         }
@@ -1190,7 +1209,7 @@ impl Render for TaskbarSettingsView {
                     "enter" | "space" => {
                         if let Some(row) = this.model.rows().get(this.model.focused_row()).cloned()
                             && let Some(effect) = this.model.activate(row.id)
-                        { this.apply(effect); }
+                        { this.apply(effect, cx); }
                     }
                     "escape" => dismiss_for_key(window, cx),
                     _ => return,
@@ -1275,7 +1294,7 @@ impl Render for TaskbarSettingsView {
                                     .min_h(px(tokens.row_height as f32)).px(px(16.)).py(px(10.)).border_t_1().border_color(rgb(border)).flex().items_center().gap(px(16.))
                                     .focus_visible(move |style| style.border_2().border_color(rgb(focus)))
                                     .when(!enabled, |element| element.opacity(0.5))
-                                    .when(enabled, |element| element.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| { if let Some(effect) = this.model.activate(id) { this.apply(effect); } cx.notify(); })))
+                                    .when(enabled, |element| element.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| { if let Some(effect) = this.model.activate(id) { this.apply(effect, cx); } cx.notify(); })))
                                     .child(div().w(px(32.)).flex_none().text_size(px(18.)).text_color(rgb(secondary)).child(setting_glyph(id)))
                                     .child(div().flex_1().min_w_0().flex().flex_col().child(title).child(div().min_w_0().whitespace_normal().text_size(px(12.)).text_color(rgb(secondary)).child(description)))
                                     .child(
@@ -1308,7 +1327,7 @@ mod tests {
         let mut model = TaskbarContextModel::default();
         assert_eq!(
             model.activate(),
-            TaskbarContextEffect::Command(TaskbarContextCommand::CycleSearchMode)
+            TaskbarContextEffect::Command(TaskbarContextCommand::OpenTaskbarSettings)
         );
         model.move_selection(-1);
         assert_eq!(
@@ -1319,7 +1338,11 @@ mod tests {
         assert_eq!(model.selected(), 0);
         assert_eq!(TaskbarContextModel::COMMANDS.len(), 7);
         assert_eq!(
-            TaskbarContextModel::COMMANDS[4],
+            TaskbarContextModel::COMMANDS[0],
+            TaskbarContextCommand::OpenTaskbarSettings
+        );
+        assert_eq!(
+            TaskbarContextModel::COMMANDS[5],
             TaskbarContextCommand::ToggleLockTaskbar
         );
         assert_eq!(
@@ -1532,6 +1555,30 @@ mod tests {
         assert!(auto_hide.enabled);
         assert_eq!(auto_hide.value, "Off");
         assert_eq!(auto_hide.unavailable_reason, None);
+    }
+
+    #[test]
+    fn start_categories_can_be_changed_from_taskbar_settings() {
+        let mut model = TaskbarSettingsModel::new(TaskbarSettings::default(), 1);
+        let Some(TaskbarSettingsEffect::Save {
+            candidate,
+            base_revision,
+        }) = model.activate(TaskbarSettingId::StartCategories)
+        else {
+            panic!("expected a save effect");
+        };
+        assert_eq!(base_revision, 1);
+        assert!(!candidate.start_categories);
+        model.apply_saved(candidate, 2);
+        assert_eq!(
+            model
+                .rows()
+                .into_iter()
+                .find(|row| row.id == TaskbarSettingId::StartCategories)
+                .unwrap()
+                .value,
+            "Off"
+        );
     }
 
     #[test]

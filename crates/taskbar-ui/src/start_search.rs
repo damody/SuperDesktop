@@ -11,9 +11,11 @@ use futures::{
     lock::Mutex,
 };
 use gpui::BackgroundExecutor;
-use platform_win::common::start_search::{resolve_launcher_path, search_provider};
+use platform_win::common::start_search::{
+    default_application_roots, discover_applications, resolve_launcher_path, search_provider,
+};
 use shell_provider_protocol::{
-    SearchBatch, SearchProvider, SearchProviderState, SearchQuery, Validate,
+    SearchBatch, SearchProvider, SearchProviderState, SearchQuery, SearchResult, Validate,
 };
 
 pub(crate) const SEARCH_DEBOUNCE: Duration = Duration::from_millis(50);
@@ -23,9 +25,22 @@ pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct StartSearch {
     applications: Arc<Mutex<()>>,
     files: Arc<Mutex<()>>,
+    catalog: Arc<Mutex<Option<(Instant, Vec<SearchResult>)>>>,
 }
 
 impl StartSearch {
+    pub(crate) async fn application_catalog(&self) -> Vec<SearchResult> {
+        let mut catalog = self.catalog.lock().await;
+        if let Some((updated, apps)) = catalog.as_ref()
+            && updated.elapsed() < Duration::from_secs(30)
+        {
+            return apps.clone();
+        }
+        let apps = discover_applications(&default_application_roots(), 240);
+        *catalog = Some((Instant::now(), apps.clone()));
+        apps
+    }
+
     pub(crate) async fn run(
         &self,
         query: Arc<SearchQuery>,

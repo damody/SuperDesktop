@@ -143,7 +143,7 @@ fn main() -> ExitCode {
                         TaskbarSettingsView::new(
                             TaskbarSettings::default(),
                             1,
-                            Rc::new(|effect| match effect {
+                            Rc::new(|effect, _| match effect {
                                 TaskbarSettingsEffect::Save {
                                     candidate,
                                     base_revision,
