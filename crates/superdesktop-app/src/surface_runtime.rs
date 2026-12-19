@@ -488,6 +488,53 @@ fn resolve_superexplorer() -> Result<explorer_bridge::ResolvedExecutable, String
         })
 }
 
+struct DownloadsRevealResident(std::process::Child);
+
+impl DownloadsRevealResident {
+    fn start() -> Option<Self> {
+        use std::process::{Command, Stdio};
+
+        let executable = resolve_superexplorer().ok()?.path;
+        let helper = executable.with_file_name("superexplorer-shell-reveal.exe");
+        let resolved = helper.canonicalize().ok()?;
+        if resolved.parent() != executable.parent() || !resolved.is_file() {
+            return None;
+        }
+        match Command::new(resolved)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => {
+                trace_action("downloads-reveal:resident-started");
+                Some(Self(child))
+            }
+            Err(error) => {
+                report_error("downloads-reveal:start", error);
+                None
+            }
+        }
+    }
+}
+
+impl Drop for DownloadsRevealResident {
+    fn drop(&mut self) {
+        // The shell owns the only writer. Process exit also closes it, so
+        // Guardian can restore Explorer without inheriting another handle.
+        drop(self.0.stdin.take());
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while matches!(self.0.try_wait(), Ok(None)) {
+            if Instant::now() >= deadline {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 fn launch_superexplorer_at(initial_path: Option<&Path>) {
     match resolve_superexplorer() {
         Ok(resolved) => {
@@ -3596,6 +3643,11 @@ fn superexplorer_executable() -> Option<PathBuf> {
 
 pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> {
     enable_per_monitor_v2()?;
+    let _downloads_reveal = if shell {
+        DownloadsRevealResident::start()
+    } else {
+        None
+    };
     let shell_hotkeys = Rc::new(if shell {
         match platform_win::common::shell_hotkey::ShellHotkeys::start() {
             Ok(hotkey) => {

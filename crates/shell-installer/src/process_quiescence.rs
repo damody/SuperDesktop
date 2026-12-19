@@ -20,7 +20,8 @@ $names = @(
     'taskbar-state-host.exe',
     'explorer-extension-broker.exe',
     'explorer-extension-worker.exe',
-    'superexplorer-mft-helper.exe'
+    'superexplorer-mft-helper.exe',
+    'superexplorer-shell-reveal.exe'
 )
 $expected = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach ($name in $names) { [void]$expected.Add([IO.Path]::GetFullPath((Join-Path $root $name))) }
