@@ -1,14 +1,17 @@
 #![windows_subsystem = "windows"]
 
-use std::{cell::RefCell, process::ExitCode, rc::Rc, time::Duration};
+use std::{cell::RefCell, path::PathBuf, process::ExitCode, rc::Rc, time::Duration};
 
 use gpui::{
     App, AppContext, Bounds, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
     point, px, size,
 };
-use platform_win::common::taskbar::promote_owned_popup_topmost;
+use platform_win::common::{
+    appearance::set_desktop_appearance_preferences, settings_file::NativeSettingsFileSystem,
+    taskbar::promote_owned_popup_topmost,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use settings_store::TaskbarSettings;
+use settings_store::{FixtureRootGuard, SettingsStore, SettingsV1};
 use shell_core::WindowId;
 use taskbar_ui::{
     PreviewCard, TaskFlyoutView, TaskbarContextView, TaskbarSettingsEffect, TaskbarSettingsView,
@@ -64,6 +67,20 @@ fn main() -> ExitCode {
         .nth(1)
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(4_000);
+    let mut storage = std::env::args_os()
+        .skip_while(|arg| arg != "--settings-dir")
+        .nth(1)
+        .map(|path| {
+            let root =
+                FixtureRootGuard::new(&PathBuf::from(path)).expect("isolated fixture directory");
+            let target = root.root().join("settings.json");
+            (SettingsStore::new(NativeSettingsFileSystem, root), target)
+        });
+    let settings = storage
+        .as_mut()
+        .map_or_else(SettingsV1::default, |(store, target)| {
+            store.load(target).expect("load fixture settings").settings
+        });
     let terminal = Rc::new(RefCell::new(false));
     let terminal_for_app = Rc::clone(&terminal);
     let platform = match gpui_windows::WindowsPlatform::new(false) {
@@ -141,6 +158,12 @@ fn main() -> ExitCode {
                     })
                     .detach();
             } else {
+                set_desktop_appearance_preferences(
+                    settings.theme,
+                    settings.accessibility.high_contrast,
+                );
+                let live = Rc::new(RefCell::new(settings.clone()));
+                let storage = Rc::new(RefCell::new(storage));
                 let Ok(handle) = cx.open_window(options(&surface, cx), move |window, cx| {
                     if surface == "settings-keyboard" {
                         window.set_window_title("SuperDesktop Taskbar Settings Fixture");
@@ -148,14 +171,31 @@ fn main() -> ExitCode {
                     window.activate_window();
                     cx.new(move |cx| {
                         TaskbarSettingsView::new(
-                            TaskbarSettings::default(),
-                            1,
-                            Rc::new(|effect, _| match effect {
-                                TaskbarSettingsEffect::Save {
-                                    candidate,
-                                    base_revision,
-                                } => Ok((candidate, base_revision + 1)),
-                                _ => Ok((TaskbarSettings::default(), 1)),
+                            settings,
+                            Rc::new(move |effect, app| {
+                                let mut next = live.borrow().clone();
+                                if matches!(
+                                    effect,
+                                    TaskbarSettingsEffect::Save { .. }
+                                        | TaskbarSettingsEffect::SaveAppearance { .. }
+                                ) {
+                                    effect.apply_to(&mut next)?;
+                                    if let Some((store, target)) = storage.borrow_mut().as_mut() {
+                                        next = store
+                                            .save(target, &next)
+                                            .map_err(|error| format!("{error:?}"))?;
+                                    } else {
+                                        next.revision += 1;
+                                    }
+                                    if set_desktop_appearance_preferences(
+                                        next.theme,
+                                        next.accessibility.high_contrast,
+                                    ) {
+                                        app.refresh_windows();
+                                    }
+                                    *live.borrow_mut() = next.clone();
+                                }
+                                Ok(next)
                             }),
                             Rc::new(|window, _| window.remove_window()),
                             cx,

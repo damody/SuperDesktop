@@ -5171,23 +5171,20 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                             move |window, cx| {
                                                                 window.activate_window();
                                                                 cx.new(move |cx| TaskbarSettingsView::new(
-                                                                    initial.taskbar.clone(),
-                                                                    initial.revision,
+                                                                    initial,
                                                                     Rc::new(move |effect, app| {
                                                                         match effect {
-                                                                            TaskbarSettingsEffect::Save { candidate, base_revision } => {
-                                                                                let current = save_live.borrow().clone();
-                                                                                if current.revision != base_revision || !(1..=3).contains(&candidate.rows) {
-                                                                                    return Err("Settings changed in another window; reopen Taskbar settings".into());
-                                                                                }
-                                                                                let mut updated = current;
-                                                                                updated.taskbar = candidate;
+                                                                            effect @ (TaskbarSettingsEffect::Save { .. } | TaskbarSettingsEffect::SaveAppearance { .. }) => {
+                                                                                let mut updated = save_live.borrow().clone();
+                                                                                effect.apply_to(&mut updated)?;
                                                                                 match save_store.borrow_mut().save(&save_target, &updated) {
                                                                                     Ok(saved) => {
-                                                                                        let result = (saved.taskbar.clone(), saved.revision);
-                                                                                        *save_live.borrow_mut() = saved;
+                                                                                        if platform_win::common::appearance::set_desktop_appearance_preferences(saved.theme, saved.accessibility.high_contrast) {
+                                                                                            app.refresh_windows();
+                                                                                        }
+                                                                                        *save_live.borrow_mut() = saved.clone();
                                                                                         trace_action("taskbar:settings-saved");
-                                                                                        Ok(result)
+                                                                                        Ok(saved)
                                                                                     }
                                                                                     Err(_) => Err("Taskbar settings could not be saved".into()),
                                                                                 }
@@ -5206,7 +5203,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                                                 open_overflow(icons, app);
                                                                                 let current = save_live.borrow();
                                                                                 trace_action("taskbar:settings-overflow-requested");
-                                                                                Ok((current.taskbar.clone(), current.revision))
+                                                                                Ok(current.clone())
                                                                             }
                                                                             TaskbarSettingsEffect::OpenRelated(id) => {
                                                                                 let opened = match id {
@@ -5220,7 +5217,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                                                     TaskbarSettingId::DateTime => "taskbar:settings-date-time-requested",
                                                                                     _ => "taskbar:settings-notifications-requested",
                                                                                 });
-                                                                                Ok((current.taskbar.clone(), current.revision))
+                                                                                Ok(current.clone())
                                                                             }
                                                                         }
                                                                     }),

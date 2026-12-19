@@ -7,7 +7,7 @@ use gpui::{
     MouseUpEvent, ParentElement, Pixels, Render, ScrollHandle, StatefulInteractiveElement, Styled,
     Subscription, Toggled, Window, canvas, div, point, prelude::FluentBuilder as _, px, rgb,
 };
-use settings_store::{TaskbarAlignment, TaskbarSearchMode, TaskbarSettings};
+use settings_store::{SettingsV1, TaskbarAlignment, TaskbarSearchMode, TaskbarSettings, ThemePreference};
 
 /// Resolves the active SuperDesktop UI locale.
 ///
@@ -257,6 +257,8 @@ const fn setting_glyph(id: TaskbarSettingId) -> &'static str {
         TaskbarSettingId::TaskView => "▣",
         TaskbarSettingId::StartCategories => "▦",
         TaskbarSettingId::LauncherShortcut => "⌨",
+        TaskbarSettingId::Theme => "◐",
+        TaskbarSettingId::HighContrast => "◩",
         TaskbarSettingId::Widgets => "▦",
         TaskbarSettingId::PenMenu => "✎",
         TaskbarSettingId::TouchKeyboard => "⌨",
@@ -518,6 +520,7 @@ fn taskbar_context_label(
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum TaskbarSettingsSection {
     Items,
+    Appearance,
     SystemTray,
     OtherTray,
     Behaviors,
@@ -528,6 +531,8 @@ pub enum TaskbarSettingsSection {
 pub enum TaskbarSettingId {
     Search,
     LauncherShortcut,
+    Theme,
+    HighContrast,
     TaskView,
     StartCategories,
     Widgets,
@@ -551,6 +556,7 @@ impl TaskbarSettingId {
         matches!(
             self,
             Self::LauncherShortcut
+                | Self::HighContrast
                 | Self::TaskView
                 | Self::StartCategories
                 | Self::Widgets
@@ -582,13 +588,46 @@ pub enum TaskbarSettingsEffect {
         candidate: TaskbarSettings,
         base_revision: u64,
     },
+    SaveAppearance {
+        theme: ThemePreference,
+        high_contrast: bool,
+        base_revision: u64,
+    },
     OpenOtherTrayIcons,
     OpenRelated(TaskbarSettingId),
+}
+
+impl TaskbarSettingsEffect {
+    pub fn apply_to(self, settings: &mut SettingsV1) -> Result<(), &'static str> {
+        let base_revision = match &self {
+            Self::Save { base_revision, .. } | Self::SaveAppearance { base_revision, .. } => *base_revision,
+            _ => return Err("Expected a settings change"),
+        };
+        if settings.revision != base_revision {
+            return Err("Settings changed in another window; reopen Taskbar settings");
+        }
+        match self {
+            Self::Save { candidate, .. } => {
+                if !(1..=3).contains(&candidate.rows) {
+                    return Err("Invalid taskbar row count");
+                }
+                settings.taskbar = candidate;
+            }
+            Self::SaveAppearance { theme, high_contrast, .. } => {
+                settings.theme = theme;
+                settings.accessibility.high_contrast = high_contrast;
+            }
+            _ => return Err("Expected a settings change"),
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskbarSettingsModel {
     authoritative: TaskbarSettings,
+    theme: ThemePreference,
+    high_contrast: bool,
     revision: u64,
     expanded: BTreeSet<TaskbarSettingsSection>,
     error: Option<String>,
@@ -598,9 +637,12 @@ impl TaskbarSettingsModel {
     pub fn new(authoritative: TaskbarSettings, revision: u64) -> Self {
         Self {
             authoritative,
+            theme: ThemePreference::System,
+            high_contrast: false,
             revision,
             expanded: [
                 TaskbarSettingsSection::Items,
+                TaskbarSettingsSection::Appearance,
                 TaskbarSettingsSection::SystemTray,
                 TaskbarSettingsSection::OtherTray,
                 TaskbarSettingsSection::Behaviors,
@@ -680,6 +722,28 @@ impl TaskbarSettingsModel {
                 "Launcher shortcut",
                 "Press Ctrl+Alt+Space to focus Start search while SuperDesktop is the Windows shell",
                 on_off(s.launcher_shortcut_enabled),
+                true,
+                None,
+            ),
+            row(
+                TaskbarSettingId::Theme,
+                TaskbarSettingsSection::Appearance,
+                "Theme",
+                "Choose whether SuperDesktop follows the Windows theme or uses light or dark colors",
+                match self.theme {
+                    ThemePreference::System => "Follow Windows",
+                    ThemePreference::Light => "Light",
+                    ThemePreference::Dark => "Dark",
+                },
+                true,
+                None,
+            ),
+            row(
+                TaskbarSettingId::HighContrast,
+                TaskbarSettingsSection::Appearance,
+                "High contrast",
+                "Always use high contrast colors in SuperDesktop",
+                on_off(self.high_contrast),
                 true,
                 None,
             ),
@@ -827,6 +891,21 @@ impl TaskbarSettingsModel {
         ) {
             return Some(TaskbarSettingsEffect::OpenRelated(id));
         }
+        if matches!(id, TaskbarSettingId::Theme | TaskbarSettingId::HighContrast) {
+            let (theme, high_contrast) = match id {
+                TaskbarSettingId::Theme => (match self.theme {
+                    ThemePreference::System => ThemePreference::Light,
+                    ThemePreference::Light => ThemePreference::Dark,
+                    ThemePreference::Dark => ThemePreference::System,
+                }, self.high_contrast),
+                _ => (self.theme, !self.high_contrast),
+            };
+            return Some(TaskbarSettingsEffect::SaveAppearance {
+                theme,
+                high_contrast,
+                base_revision: self.revision,
+            });
+        }
         let mut candidate = self.authoritative.clone();
         match id {
             TaskbarSettingId::Search => {
@@ -878,6 +957,12 @@ impl TaskbarSettingsModel {
         self.error = None;
     }
 
+    fn apply_document(&mut self, settings: SettingsV1) {
+        self.theme = settings.theme;
+        self.high_contrast = settings.accessibility.high_contrast;
+        self.apply_saved(settings.taskbar, settings.revision);
+    }
+
     pub fn reject(&mut self, error: impl Into<String>) {
         self.error = Some(error.into());
     }
@@ -913,6 +998,8 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
         TaskbarSettingId::TaskView => catalog.t("desktop-setting-task-view"),
         TaskbarSettingId::StartCategories => catalog.t("desktop-setting-start-categories"),
         TaskbarSettingId::LauncherShortcut => catalog.t("desktop-setting-launcher-shortcut"),
+        TaskbarSettingId::Theme => catalog.t("desktop-setting-theme"),
+        TaskbarSettingId::HighContrast => catalog.t("desktop-setting-high-contrast"),
         TaskbarSettingId::Widgets => catalog.t("desktop-setting-widgets"),
         TaskbarSettingId::PenMenu => catalog.t("desktop-setting-pen-menu"),
         TaskbarSettingId::TouchKeyboard => catalog.t("desktop-setting-touch-keyboard"),
@@ -933,6 +1020,8 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
         TaskbarSettingId::TaskView => catalog.t("desktop-setting-task-view-help"),
         TaskbarSettingId::StartCategories => catalog.t("desktop-setting-start-categories-help"),
         TaskbarSettingId::LauncherShortcut => catalog.t("desktop-setting-launcher-shortcut-help"),
+        TaskbarSettingId::Theme => catalog.t("desktop-setting-theme-help"),
+        TaskbarSettingId::HighContrast => catalog.t("desktop-setting-high-contrast-help"),
         TaskbarSettingId::Widgets => catalog.t("desktop-setting-widgets-help"),
         TaskbarSettingId::PenMenu => catalog.t("desktop-setting-pen-menu-help"),
         TaskbarSettingId::TouchKeyboard => catalog.t("desktop-setting-touch-keyboard-help"),
@@ -951,6 +1040,9 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
     let value = match row.value.as_str() {
         "On" => catalog.t("desktop-value-on"),
         "Off" => catalog.t("desktop-value-off"),
+        "Follow Windows" => catalog.t("desktop-value-follow-windows"),
+        "Light" => catalog.t("desktop-value-light"),
+        "Dark" => catalog.t("desktop-value-dark"),
         "Hidden" => catalog.t("desktop-value-hidden"),
         "Search icon only" => catalog.t("desktop-value-search-icon"),
         "Search box" => catalog.t("desktop-value-search-box"),
@@ -967,7 +1059,7 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
 }
 
 pub type TaskbarSettingsAction =
-    Rc<dyn Fn(TaskbarSettingsEffect, &mut gpui::App) -> Result<(TaskbarSettings, u64), String>>;
+    Rc<dyn Fn(TaskbarSettingsEffect, &mut gpui::App) -> Result<SettingsV1, String>>;
 
 pub struct TaskbarSettingsView {
     pub model: TaskbarSettingsModel,
@@ -982,14 +1074,15 @@ pub struct TaskbarSettingsView {
 
 impl TaskbarSettingsView {
     pub fn new(
-        settings: TaskbarSettings,
-        revision: u64,
+        settings: SettingsV1,
         action: TaskbarSettingsAction,
         dismiss: TaskbarSurfaceDismiss,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut model = TaskbarSettingsModel::new(settings.taskbar.clone(), settings.revision);
+        model.apply_document(settings);
         Self {
-            model: TaskbarSettingsModel::new(settings, revision),
+            model,
             catalog: active_catalog(None),
             action,
             dismiss,
@@ -1007,7 +1100,7 @@ impl TaskbarSettingsView {
 
     fn apply(&mut self, effect: TaskbarSettingsEffect, cx: &mut Context<Self>) {
         match (self.action)(effect, cx) {
-            Ok((settings, revision)) => self.model.apply_saved(settings, revision),
+            Ok(settings) => self.model.apply_document(settings),
             Err(error) => self.model.reject(error),
         }
     }
@@ -1172,6 +1265,11 @@ impl Render for TaskbarSettingsView {
                 TaskbarSettingsSection::Items,
                 catalog.t("desktop-taskbar-items"),
                 catalog.t("desktop-taskbar-items-help"),
+            ),
+            (
+                TaskbarSettingsSection::Appearance,
+                catalog.t("desktop-appearance"),
+                catalog.t("desktop-appearance-help"),
             ),
             (
                 TaskbarSettingsSection::SystemTray,
@@ -1627,6 +1725,40 @@ mod tests {
                 .value,
             "On"
         );
+    }
+
+    #[test]
+    fn appearance_controls_cycle_and_save_only_their_fields() {
+        let mut settings = SettingsV1::default();
+        settings.revision = 9;
+        settings.taskbar.rows = 3;
+        settings.accessibility.reduce_motion = true;
+        let original = settings.clone();
+        let mut model = TaskbarSettingsModel::new(settings.taskbar.clone(), settings.revision);
+
+        for (theme, label) in [
+            (ThemePreference::Light, "淺色"),
+            (ThemePreference::Dark, "深色"),
+            (ThemePreference::System, "跟隨 Windows"),
+        ] {
+            let effect = model.activate(TaskbarSettingId::Theme).unwrap();
+            let mut stale_target = settings.clone();
+            stale_target.revision += 1;
+            assert!(effect.clone().apply_to(&mut stale_target).is_err());
+            assert_eq!(stale_target.theme, settings.theme);
+            effect.apply_to(&mut settings).unwrap();
+            assert_eq!(settings.theme, theme);
+            settings.revision += 1;
+            model.apply_document(settings.clone());
+            let row = model.rows().into_iter().find(|row| row.id == TaskbarSettingId::Theme).unwrap();
+            assert_eq!(localized_row(&row, Catalog::new(AppLocale::ZhTw)).2, label);
+        }
+
+        model.activate(TaskbarSettingId::HighContrast).unwrap().apply_to(&mut settings).unwrap();
+        assert!(settings.accessibility.high_contrast);
+        assert!(settings.accessibility.reduce_motion);
+        assert_eq!(settings.taskbar, original.taskbar);
+        assert_eq!(settings.theme, original.theme);
     }
 
     #[test]

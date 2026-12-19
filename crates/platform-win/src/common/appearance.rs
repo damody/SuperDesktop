@@ -72,8 +72,13 @@ impl DesktopAppearance {
     }
 }
 
-pub fn set_desktop_appearance_preferences(theme: ThemePreference, high_contrast: bool) {
-    PREFERENCES.set((theme, high_contrast));
+pub fn set_desktop_appearance_preferences(theme: ThemePreference, high_contrast: bool) -> bool {
+    let preferences = (theme, high_contrast);
+    let changed = PREFERENCES.replace(preferences) != preferences;
+    if changed {
+        SYSTEM_APPEARANCE_CHANGED.set(true);
+    }
+    changed
 }
 
 pub(crate) fn invalidate_system_appearance() {
