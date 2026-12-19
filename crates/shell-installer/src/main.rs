@@ -20,11 +20,10 @@ struct Arguments {
 
 fn main() -> ExitCode {
     let raw_arguments = std::env::args().skip(1).collect::<Vec<_>>();
-    if raw_arguments
-        .first()
-        .is_some_and(|argument| argument == "quiesce")
+    if let Some(command @ ("quiesce" | "quiesce-uninstall")) =
+        raw_arguments.first().map(String::as_str)
     {
-        return run_quiesce(&raw_arguments);
+        return run_quiesce(&raw_arguments, command == "quiesce-uninstall");
     }
     if raw_arguments
         .first()
@@ -101,9 +100,9 @@ fn run_close_explorer(arguments: &[String]) -> ExitCode {
     }
 }
 
-fn run_quiesce(arguments: &[String]) -> ExitCode {
+fn run_quiesce(arguments: &[String], removing: bool) -> ExitCode {
     let install_directory = match arguments {
-        [command, option, directory] if command == "quiesce" && option == "--install-dir" => {
+        [_, option, directory] if option == "--install-dir" => {
             PathBuf::from(directory)
         }
         _ => {
@@ -112,13 +111,18 @@ fn run_quiesce(arguments: &[String]) -> ExitCode {
                 json!({
                     "disposition": "failed",
                     "operation": "quiesce",
-                    "error": "usage: shell-installer quiesce --install-dir PATH"
+                    "error": "usage: shell-installer <quiesce|quiesce-uninstall> --install-dir PATH"
                 })
             );
             return ExitCode::from(2);
         }
     };
-    match shell_installer::quiesce_installation(&install_directory) {
+    let result = if removing {
+        shell_installer::quiesce_for_uninstall(&install_directory)
+    } else {
+        shell_installer::quiesce_installation(&install_directory)
+    };
+    match result {
         Ok(summary) => {
             println!(
                 "{}",

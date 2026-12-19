@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 mod process_quiescence;
 mod windows_registry;
-pub use process_quiescence::quiesce_installation;
+pub use process_quiescence::{quiesce_for_uninstall, quiesce_installation};
 pub use windows_registry::WindowsShellRegistry;
 
 pub const SHELL_TARGET: &str = r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell";
