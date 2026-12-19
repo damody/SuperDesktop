@@ -11,7 +11,7 @@ use futures::{
     lock::Mutex,
 };
 use gpui::BackgroundExecutor;
-use platform_win::common::start_search::search_provider;
+use platform_win::common::start_search::{resolve_launcher_path, search_provider};
 use shell_provider_protocol::{
     SearchBatch, SearchProvider, SearchProviderState, SearchQuery, Validate,
 };
@@ -64,9 +64,18 @@ impl StartSearch {
                 Some(gate) => Some(gate.lock().await),
                 None => None,
             };
-            let results = search_provider(&query, provider, || {
-                state() == SearchProviderState::Complete
-            });
+            let path =
+                if provider == SearchProvider::Files && state() == SearchProviderState::Complete {
+                    resolve_launcher_path(&query.text)
+                } else {
+                    None
+                };
+            let results = match path {
+                Some(path) => vec![path],
+                None => search_provider(&query, provider, || {
+                    state() == SearchProviderState::Complete
+                }),
+            };
             let state = state();
             SearchBatch {
                 generation,

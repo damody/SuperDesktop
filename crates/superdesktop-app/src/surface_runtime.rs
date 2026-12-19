@@ -1283,10 +1283,17 @@ fn send_notification_event(
 
 fn activate_start_command(command: &CommandDescriptor) {
     let id = command.id.0.as_str();
+    if let Some(path) = id.strip_prefix("folder:") {
+        launch_superexplorer_at(Some(Path::new(path)));
+        return;
+    }
     let outcome = if let Some(uri) = id.strip_prefix("settings:") {
         platform_win::common::desktop::launch_settings_uri(uri).is_ok()
     } else if let Some(path) = id.strip_prefix("open:") {
-        platform_win::common::desktop::launch_association(Path::new(path)).is_ok()
+        matches!(
+            platform_win::common::desktop::launch_association(Path::new(path)),
+            Ok(platform_win::common::desktop::AssociationAdmission::Launched)
+        )
     } else {
         false
     };

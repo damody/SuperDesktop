@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use shell_provider_protocol::{
     CommandDescriptor, CommandId, CommandRisk, SearchCategory, SearchProvider, SearchQuery,
@@ -70,6 +70,45 @@ pub fn search_files(
         .into_iter()
         .map(|path| result_for_path(path, SearchCategory::File))
         .collect()
+}
+
+/// Resolves a path explicitly entered in the desktop launcher.
+pub fn resolve_launcher_path(input: &str) -> Option<SearchResult> {
+    let text = input.trim();
+    let text = text
+        .strip_prefix('"')
+        .and_then(|text| text.strip_suffix('"'))
+        .unwrap_or(text);
+    let path = Path::new(text);
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return None;
+    };
+    if !path.is_absolute() || !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
+        return None;
+    }
+
+    let metadata = fs::symlink_metadata(path).ok()?;
+    use std::os::windows::fs::MetadataExt;
+    if metadata.file_attributes() & 0x400 != 0 {
+        return None;
+    }
+    let canonical = path.canonicalize().ok()?;
+    let (command, identity) = if metadata.is_dir() {
+        ("folder", "folder")
+    } else if metadata.is_file() {
+        ("open", "path")
+    } else {
+        return None;
+    };
+    let canonical = canonical.to_str()?;
+    Some(SearchResult {
+        id: format!("{identity}:{}", canonical.to_lowercase()),
+        title: input.trim().into(),
+        subtitle: None,
+        category: SearchCategory::File,
+        score_milli: 0,
+        activation: activation(format!("{command}:{canonical}")),
+    })
 }
 
 pub fn search_provider(
@@ -288,6 +327,29 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn launcher_resolves_explicit_local_folders_and_files() {
+        let directory = std::env::temp_dir().join(format!(
+            "SuperDesktop 資料 {}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&directory).unwrap();
+        let file = directory.join("測試資料.txt");
+        fs::write(&file, b"fixture").unwrap();
+        let quoted_directory = format!("\"{}\\\"", directory.display());
+        let folder_result = resolve_launcher_path(&quoted_directory).unwrap();
+        let file_result = resolve_launcher_path(file.to_str().unwrap()).unwrap();
+        fs::remove_file(&file).unwrap();
+        fs::remove_dir(&directory).unwrap();
+        assert!(folder_result.activation.id.0.starts_with("folder:"));
+        assert!(file_result.activation.id.0.starts_with("open:"));
+        assert!(resolve_launcher_path(file.to_str().unwrap()).is_none());
+        assert!(resolve_launcher_path(r"C:relative.txt").is_none());
+        assert!(resolve_launcher_path(r"\\server\share\file.txt").is_none());
+        assert!(resolve_launcher_path(r"\\.\NUL").is_none());
+    }
 
     #[test]
     fn providers_are_bounded_cancellable_and_stable() {
