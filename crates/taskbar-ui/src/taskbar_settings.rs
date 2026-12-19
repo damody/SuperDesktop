@@ -285,6 +285,7 @@ pub enum TaskbarContextCommand {
     ShowDesktop,
     ToggleLockTaskbar,
     OpenTaskManager,
+    OpenSystemPerformance,
     OpenTaskbarSettings,
     ReturnToDefaultExplorer,
     ClosePreview,
@@ -303,12 +304,13 @@ pub struct TaskbarContextModel {
 }
 
 impl TaskbarContextModel {
-    pub const COMMANDS: [TaskbarContextCommand; 7] = [
+    pub const COMMANDS: [TaskbarContextCommand; 8] = [
         TaskbarContextCommand::OpenTaskbarSettings,
         TaskbarContextCommand::CycleSearchMode,
         TaskbarContextCommand::ToggleTaskView,
         TaskbarContextCommand::ShowDesktop,
         TaskbarContextCommand::OpenTaskManager,
+        TaskbarContextCommand::OpenSystemPerformance,
         TaskbarContextCommand::ToggleLockTaskbar,
         TaskbarContextCommand::ReturnToDefaultExplorer,
     ];
@@ -409,7 +411,7 @@ impl Render for TaskbarContextView {
             .left_0()
             .top_0()
             .w(px(220.))
-            .h(px(244.))
+            .h(px(crate::WindowsGuiMetrics::TASKBAR_CONTEXT_HEIGHT))
             .p(px(4.))
             .rounded(px(8.))
             .border_1()
@@ -456,6 +458,7 @@ impl Render for TaskbarContextView {
                             }
                         }
                         TaskbarContextCommand::OpenTaskManager => "▥",
+                        TaskbarContextCommand::OpenSystemPerformance => "▤",
                         TaskbarContextCommand::OpenTaskbarSettings => "⚙",
                         TaskbarContextCommand::ReturnToDefaultExplorer => "↩",
                         TaskbarContextCommand::ClosePreview => "×",
@@ -530,6 +533,7 @@ fn taskbar_context_label(
         TaskbarContextCommand::ToggleTaskView => catalog.t("desktop-context-task-view"),
         TaskbarContextCommand::ShowDesktop => catalog.t("desktop-context-show-desktop"),
         TaskbarContextCommand::OpenTaskManager => catalog.t("desktop-context-task-manager"),
+        TaskbarContextCommand::OpenSystemPerformance => catalog.t("desktop-performance-title"),
         TaskbarContextCommand::ToggleLockTaskbar => catalog.t("desktop-context-lock-taskbar"),
         TaskbarContextCommand::OpenTaskbarSettings => catalog.t("desktop-context-taskbar-settings"),
         TaskbarContextCommand::ReturnToDefaultExplorer => {
@@ -1516,17 +1520,17 @@ mod tests {
         );
         model.move_selection(1);
         assert_eq!(model.selected(), 0);
-        assert_eq!(TaskbarContextModel::COMMANDS.len(), 7);
+        assert_eq!(TaskbarContextModel::COMMANDS.len(), 8);
         assert_eq!(
             TaskbarContextModel::COMMANDS[0],
             TaskbarContextCommand::OpenTaskbarSettings
         );
         assert_eq!(
-            TaskbarContextModel::COMMANDS[5],
+            TaskbarContextModel::COMMANDS[6],
             TaskbarContextCommand::ToggleLockTaskbar
         );
         assert_eq!(
-            TaskbarContextModel::COMMANDS[6],
+            TaskbarContextModel::COMMANDS[7],
             TaskbarContextCommand::ReturnToDefaultExplorer
         );
     }

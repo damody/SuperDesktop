@@ -18,6 +18,7 @@ mod status;
 mod surface;
 mod system_control_context;
 mod system_flyout;
+mod system_performance;
 mod task_view;
 mod taskbar_settings;
 mod tracker;
@@ -70,6 +71,7 @@ pub use system_flyout::{
     NotificationCenterAction, NotificationCenterActionHandler, SystemFlyoutAction,
     SystemFlyoutDismiss, SystemFlyoutPresentation, SystemFlyoutTheme, SystemFlyoutView,
 };
+pub use system_performance::SystemPerformanceView;
 pub use task_view::{
     DesktopCard, TaskViewAccessibleNode, TaskViewEffect, TaskViewModel, TaskViewSurface,
     VirtualDesktopSnapshot,

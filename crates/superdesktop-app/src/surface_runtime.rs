@@ -61,7 +61,7 @@ use taskbar_ui::{
     StartPowerAction, StartResizeLimits, StartSnapshot, StartView, StatusRegion,
     SystemControlContextCommand, SystemControlContextKind, SystemControlContextView,
     SystemFlyoutKind, SystemFlyoutPresentation, SystemFlyoutTheme, SystemFlyoutView,
-    SystemStatusAction, TaskAction, TaskFlyoutView, TaskViewEffect, TaskViewModel, TaskViewSurface,
+    SystemPerformanceView, SystemStatusAction, TaskAction, TaskFlyoutView, TaskViewEffect, TaskViewModel, TaskViewSurface,
     TaskbarCallbacks, TaskbarContextCommand, TaskbarContextView, TaskbarLayout, TaskbarSettingId,
     TaskbarSettingsEffect, TaskbarSettingsView, TaskbarView, TestClock, WindowsGuiMetrics,
     auto_hide_endpoints_for_edge, live_desktop_catalog, reduce_auto_hide, resolve_desktop_locale,
@@ -3543,9 +3543,7 @@ fn taskbar_context_options(
     rows: u8,
     anchor: gpui::Point<gpui::Pixels>,
 ) -> WindowOptions {
-    let (left, top, _, _) = taskbar_context_placement(monitor, shell, rows, anchor);
-    let width = WindowsGuiMetrics::TASKBAR_CONTEXT_WIDTH;
-    let height = 244.0;
+    let (left, top, width, height) = taskbar_context_placement(monitor, shell, rows, anchor);
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: point(px(left), px(top)),
@@ -3618,7 +3616,7 @@ fn taskbar_context_placement(
 ) -> (f32, f32, f32, f32) {
     let scale = monitor.dpi_x as f32 / 96.0;
     let width = WindowsGuiMetrics::TASKBAR_CONTEXT_WIDTH;
-    let height = 244.0;
+    let height = WindowsGuiMetrics::TASKBAR_CONTEXT_HEIGHT;
     let monitor_left = monitor.bounds.left as f32 / scale;
     let monitor_right = monitor.bounds.right as f32 / scale;
     let monitor_top = monitor.bounds.top as f32 / scale;
@@ -3633,6 +3631,63 @@ fn taskbar_context_placement(
         .clamp(monitor_left, (monitor_right - width).max(monitor_left));
     let top = (taskbar_top - height - WindowsGuiMetrics::POPUP_GAP).max(monitor_top);
     (left, top, width, height)
+}
+
+fn system_performance_options(monitor: &MonitorRecord, catalog: Catalog) -> WindowOptions {
+    let scale = monitor.dpi_x as f32 / 96.0;
+    let work = &monitor.work_area;
+    let work_width = (work.right - work.left) as f32 / scale;
+    let work_height = (work.bottom - work.top) as f32 / scale;
+    let width = work_width.clamp(1.0, 420.0);
+    let height = work_height.clamp(1.0, 236.0);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(
+                px(work.left as f32 / scale + (work_width - width) / 2.0),
+                px(work.top as f32 / scale + (work_height - height) / 2.0),
+            ),
+            size: size(px(width), px(height)),
+        })),
+        titlebar: Some(gpui::TitlebarOptions {
+            title: Some(catalog.t("desktop-performance-title").into()),
+            ..Default::default()
+        }),
+        window_background: WindowBackgroundAppearance::Opaque,
+        is_minimizable: false,
+        ..Default::default()
+    }
+}
+
+fn open_system_performance(
+    app: &mut App,
+    slot: &RefCell<Option<gpui::WindowHandle<SystemPerformanceView>>>,
+    monitor: &MonitorRecord,
+    catalog: Catalog,
+    visible: bool,
+) {
+    let existing = *slot.borrow();
+    if let Some(existing) = existing
+        && existing.update(app, |_, window, _| {
+            if visible {
+                window.activate_window();
+            }
+        }).is_ok()
+    {
+        return;
+    }
+    *slot.borrow_mut() = None;
+    let mut options = system_performance_options(monitor, catalog);
+    options.show = visible;
+    options.focus = visible;
+    match app.open_window(options, move |_, cx| {
+        cx.new(|cx| SystemPerformanceView::new(catalog, cx))
+    }) {
+        Ok(window) => {
+            *slot.borrow_mut() = Some(window);
+            trace_action("performance:opened");
+        }
+        Err(error) => report_error("performance:open", error),
+    }
 }
 
 fn taskbar_settings_options(monitor: &MonitorRecord) -> WindowOptions {
@@ -4222,8 +4277,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     let indexed_search_verification =
         verification_surface.as_deref() == Some("start-indexed-search");
     let monitor_discovery_verification = verification_surface.as_deref() == Some("taskbar-hotplug");
-    let hidden_start_verification =
-        start_latency_verification || indexed_search_verification || monitor_discovery_verification;
+    let performance_verification = verification_surface.as_deref() == Some("system-performance");
+    let hidden_start_verification = start_latency_verification
+        || indexed_search_verification
+        || monitor_discovery_verification
+        || performance_verification;
     let interactive = verification_surface.is_some()
         && !auto_hide_verification
         && !idle_desktop_verification
@@ -4647,6 +4705,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             let factory_status_reconciler = Rc::clone(&status_reconciler);
             let factory_taskbar_context_window = Rc::clone(&taskbar_context_window);
             let factory_taskbar_settings_window = Rc::clone(&taskbar_settings_window);
+            let system_performance_window = Rc::new(RefCell::new(None));
+            let performance_window_for_factory = Rc::clone(&system_performance_window);
             let factory_provider_refresh_stop = Arc::clone(&provider_refresh_stop);
             let factory_provider_refresh_worker = Rc::clone(&provider_refresh_worker);
             let factory_start_search = start_search.clone();
@@ -4775,6 +4835,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let system_context_start = Rc::clone(&start_window);
                 let context_window_for_taskbar = Rc::clone(&taskbar_context_window);
                 let settings_window_for_context = Rc::clone(&taskbar_settings_window);
+                let performance_window_for_context = Rc::clone(&performance_window_for_factory);
                 let context_monitor = Arc::clone(&auto_hide_monitor);
                 let context_settings_store = Rc::clone(&settings_store);
                 let context_settings_target = Rc::clone(&settings_target);
@@ -5567,6 +5628,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let context_slot = Rc::clone(&context_window_for_taskbar);
                                 let owner = Rc::clone(&settings_owner);
                                 let settings_slot = Rc::clone(&settings_window_for_context);
+                                let performance_slot = Rc::clone(&performance_window_for_context);
                                 let settings_monitor = Arc::clone(&context_monitor);
                                 let Some(context_monitor) = current_taskbar_monitor(&context_monitor) else {
                                     return;
@@ -5651,6 +5713,13 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                         } else {
                                                             "taskbar:task-manager-rejected"
                                                         });
+                                                    }
+                                                    TaskbarContextCommand::OpenSystemPerformance => {
+                                                        if let Some(monitor) =
+                                                            current_taskbar_monitor(&monitor_for_action)
+                                                        {
+                                                            open_system_performance(app, &performance_slot, &monitor, active_catalog, true);
+                                                        }
                                                     }
                                                     TaskbarContextCommand::OpenTaskbarSettings => {
                                                         let existing_settings = *settings_slot_for_action.borrow();
@@ -6343,6 +6412,37 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         trace_action("start:latency-verification-complete");
                     })
                     .detach();
+            }
+
+            if performance_verification
+                && let Some(monitor) = snapshot.monitors.iter().find(|monitor| monitor.primary)
+            {
+                open_system_performance(cx, &system_performance_window, monitor, active_catalog, false);
+                let first = *system_performance_window.borrow();
+                open_system_performance(cx, &system_performance_window, monitor, active_catalog, false);
+                let reused = *system_performance_window.borrow();
+                if let (Some(first), Some(reused)) = (first, reused)
+                    && first.window_id() == reused.window_id()
+                {
+                    let background = cx.background_executor().clone();
+                    let application = cx.to_async();
+                    cx.foreground_executor().spawn(async move {
+                        background.timer(Duration::from_millis(2400)).await;
+                        let sampled = application.try_update(|app| {
+                            first.update(app, |view, window, _| {
+                                let available = view.has_measurements();
+                                window.remove_window();
+                                available
+                            })
+                        });
+                        if matches!(sampled, Ok(Ok(true))) {
+                            background.timer(Duration::from_millis(120)).await;
+                            if matches!(application.try_update(|app| first.update(app, |_, _, _| ())), Ok(Err(_))) {
+                                trace_action("performance:verification-complete");
+                            }
+                        }
+                    }).detach();
+                }
             }
 
             if indexed_search_verification && let Some(surface) = live_taskbars.borrow().first() {
@@ -8913,8 +9013,8 @@ mod live_parity_tests {
             super::taskbar_context_placement(&monitor, false, 2, point(px(9_999.), px(0.)));
         assert!(left >= -1280.0);
         assert!(left + width <= 0.0);
-        assert_eq!(top, 361.3333);
-        assert_eq!(height, 244.0);
+        assert_eq!(top, 325.3333);
+        assert_eq!(height, super::WindowsGuiMetrics::TASKBAR_CONTEXT_HEIGHT);
         let settings = super::taskbar_settings_options(&monitor);
         let Some(WindowBounds::Windowed(settings)) = settings.window_bounds else {
             panic!("bounds")

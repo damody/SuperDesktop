@@ -19,6 +19,7 @@ pub mod power;
 pub mod settings_file;
 pub mod shell_hotkey;
 pub mod start_search;
+pub mod system_performance;
 pub mod system_status;
 pub mod taskbar;
 pub mod taskbar_preview;
