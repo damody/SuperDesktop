@@ -26,16 +26,20 @@ $verificationEnvironment = @{
 $process = $null
 try {
     if ($VerifyPlacement) {
-        if (-not ('SuperDesktopPlacementFixture' -as [type])) {
-            Add-Type -Path (Join-Path $PSScriptRoot 'StartPlacementFixture.cs')
+        if (-not ('SuperDesktopPrivatePreview' -as [type])) {
+            Add-Type -Path (Join-Path $PSScriptRoot 'PrivateDesktopFixture.cs')
         }
         $fixtureEnvironment = [Collections.Generic.Dictionary[string,string]]::new()
         foreach ($name in $verificationEnvironment.Keys) {
             $fixtureEnvironment.Add($name, $verificationEnvironment[$name])
         }
-        $exitCode = [SuperDesktopPlacementFixture]::Run($exe, (Split-Path -Parent $exe), $fixtureEnvironment)
-        if ($exitCode -ne 0) {
-            throw "Start placement preview exited with code $exitCode. See $runDirectory."
+        $preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), 12000, $fixtureEnvironment)
+        try {
+            if (!$preview.WaitForExit(23000) -or $preview.ExitCode -ne 0) {
+                throw "Start placement preview did not exit normally. See $runDirectory."
+            }
+        } finally {
+            $preview.Dispose()
         }
     } else {
         $process = Start-Process -FilePath $exe -ArgumentList '--verification-capture-ms', '12000' `
