@@ -11,6 +11,18 @@ $superExplorer = (Resolve-Path -LiteralPath $SuperExplorerPath).Path
 if (-not (Test-Path -LiteralPath $superExplorer -PathType Leaf)) {
     throw 'SuperExplorerPath must identify a regular file.'
 }
+$superExplorerDirectory = Split-Path -Parent $superExplorer
+$superExplorerInputs = [ordered]@{
+    'SuperExplorer.exe' = $superExplorer
+    'superexplorer-shell-reveal.exe' = Join-Path $superExplorerDirectory 'superexplorer-shell-reveal.exe'
+    'explorer-extension-broker.exe' = Join-Path $superExplorerDirectory 'explorer-extension-broker.exe'
+    'explorer-extension-worker.exe' = Join-Path $superExplorerDirectory 'explorer-extension-worker.exe'
+}
+foreach ($binary in $superExplorerInputs.Values) {
+    if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
+        throw "Required SuperExplorer binary missing: $binary"
+    }
+}
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
     $OutputDirectory = Join-Path $workspace 'build/SuperDesktop-package'
 }
@@ -19,8 +31,14 @@ if (Test-Path -LiteralPath $output) {
     throw "Package output already exists: $output"
 }
 
-& cargo build --workspace --all-targets --release --locked --offline --manifest-path (Join-Path $workspace 'Cargo.toml')
-if ($LASTEXITCODE -ne 0) { throw 'Release product build failed.' }
+Push-Location -LiteralPath $workspace
+try {
+    & cargo build --workspace --all-targets --release --locked --offline
+    if ($LASTEXITCODE -ne 0) { throw 'Release product build failed.' }
+}
+finally {
+    Pop-Location
+}
 
 $staging = Join-Path ([IO.Path]::GetTempPath()) ("superdesktop-package-{0}" -f [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $staging | Out-Null
@@ -33,7 +51,9 @@ try {
         'notification-area-host.exe' = Join-Path $workspace 'target/release/notification-area-host.exe'
         'system-status-host.exe' = Join-Path $workspace 'target/release/system-status-host.exe'
         'taskbar-state-host.exe' = Join-Path $workspace 'target/release/taskbar-state-host.exe'
-        'SuperExplorer.exe' = $superExplorer
+    }
+    foreach ($entry in $superExplorerInputs.GetEnumerator()) {
+        $inputs.Add($entry.Key, $entry.Value)
     }
     $binaries = @()
     foreach ($entry in $inputs.GetEnumerator()) {
