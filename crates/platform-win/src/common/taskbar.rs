@@ -1477,7 +1477,10 @@ fn prepare_window_for_activation(hwnd: HWND) -> Result<(), String> {
     // These states are sampled from the live window because the taskbar snapshot
     // may predate a minimize or maximize event.
     if unsafe { IsIconic(hwnd).as_bool() } {
-        restore_and_show_window(hwnd)?;
+        // A subsequent SW_SHOWNOACTIVATE would undo a restore to maximized.
+        unsafe { ShowWindowAsync(hwnd, SW_RESTORE) }
+            .ok()
+            .map_err(|error| error.to_string())?;
     } else if !unsafe { IsWindowVisible(hwnd).as_bool() } {
         // SW_SHOWNA reveals the current placement, including a maximized window.
         unsafe { ShowWindowAsync(hwnd, SW_SHOWNA) }
@@ -1928,9 +1931,10 @@ mod tests {
     }
 
     #[test]
-    fn preparing_visible_task_windows_keeps_their_bounds_and_maximized_state() {
+    fn preparing_task_windows_keeps_their_bounds_and_maximized_state() {
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, IsZoomed, WINDOW_STYLE, WS_MAXIMIZE, WS_POPUP,
+            CreateWindowExW, DestroyWindow, DispatchMessageW, IsZoomed, MSG, PM_REMOVE,
+            PeekMessageW, WINDOW_STYLE, WS_MAXIMIZE, WS_POPUP,
         };
 
         for maximized in [false, true] {
@@ -1956,22 +1960,32 @@ mod tests {
                 )
             }
             .expect("create task window");
-            let (before, after, was_maximized, still_maximized, result) = unsafe {
+            unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOWNA);
                 let mut before = RECT::default();
                 GetWindowRect(hwnd, &mut before).expect("read bounds before activation");
-                let was_maximized = IsZoomed(hwnd).as_bool();
-                let result = prepare_window_for_activation(hwnd);
+                assert_eq!(IsZoomed(hwnd).as_bool(), maximized);
+                prepare_window_for_activation(hwnd).expect("prepare visible task window");
                 let mut after = RECT::default();
                 GetWindowRect(hwnd, &mut after).expect("read bounds after activation");
+                assert_eq!(after, before);
+                assert_eq!(IsZoomed(hwnd).as_bool(), maximized);
+
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                assert!(IsIconic(hwnd).as_bool());
+                prepare_window_for_activation(hwnd).expect("prepare minimized task window");
+                let mut message = MSG::default();
+                while PeekMessageW(&mut message, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+                GetWindowRect(hwnd, &mut after).expect("read bounds after restore");
+                let restored = !IsIconic(hwnd).as_bool();
                 let still_maximized = IsZoomed(hwnd).as_bool();
                 DestroyWindow(hwnd).expect("destroy task window");
-                (before, after, was_maximized, still_maximized, result)
-            };
-            result.expect("prepare visible task window");
-            assert_eq!(was_maximized, maximized);
-            assert_eq!(still_maximized, maximized);
-            assert_eq!(after, before);
+                assert!(restored);
+                assert_eq!(still_maximized, maximized);
+                assert_eq!(after, before);
+            }
         }
     }
 
