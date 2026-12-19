@@ -9,7 +9,9 @@ param(
     [Parameter(ParameterSetName = 'Full')]
     [switch]$WithTaskbar,
     [Parameter(ParameterSetName = 'Taskbar')]
-    [switch]$TaskbarOnly
+    [switch]$TaskbarOnly,
+    [Parameter(ParameterSetName = 'WindowsDesktop')]
+    [switch]$WithWindowsDesktop
 )
 
 Set-StrictMode -Version Latest
@@ -17,12 +19,17 @@ $ErrorActionPreference = 'Stop'
 $exe = (Get-Item -LiteralPath $Executable).FullName
 $executableHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
 $runDirectory = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
+if ($WithWindowsDesktop) {
+    $settingsDirectory = New-Item -ItemType Directory -Path (Join-Path $runDirectory 'SuperDesktop')
+    @{ schema_version = 1; taskbar = @{ keep_windows_desktop_in_preview = $true } } |
+        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $settingsDirectory.FullName 'settings.json')
+}
 if (-not ('SuperDesktopPrivatePreview' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot 'PrivateDesktopFixture.cs')
 }
 $environment = [Collections.Generic.Dictionary[string,string]]::new()
 $environment.Add('LOCALAPPDATA', $runDirectory)
-$surface = if ($TaskbarOnly) { 'taskbar-idle' } elseif (!$WithTaskbar) { 'desktop-idle' }
+$surface = if ($TaskbarOnly) { 'taskbar-idle' } elseif (!$WithTaskbar -and !$WithWindowsDesktop) { 'desktop-idle' }
 $environment.Add('SUPERDESKTOP_VERIFICATION_SURFACE', $surface)
 $environment.Add('SUPERDESKTOP_VERIFICATION_STATE_MATRIX', $null)
 $environment.Add('SUPERDESKTOP_VERIFICATION_NOTIFYICON_COMPAT', $null)
@@ -38,8 +45,9 @@ try {
         ConvertFrom-Json -AsHashtable
     $record['preview'] = @{
         desktop = 'private, non-interactive Windows desktop'
-        withTaskbar = [bool]($WithTaskbar -or $TaskbarOnly)
-        withDesktop = !$TaskbarOnly
+        withTaskbar = [bool]($WithTaskbar -or $TaskbarOnly -or $WithWindowsDesktop)
+        withDesktop = !$TaskbarOnly -and !$WithWindowsDesktop
+        usesWindowsDesktopPreference = [bool]$WithWindowsDesktop
         warmupMs = 5000
         captureMs = 30000
         executableSha256 = $executableHash
