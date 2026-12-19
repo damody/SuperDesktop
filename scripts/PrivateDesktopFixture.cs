@@ -38,6 +38,12 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
 
     private delegate bool EnumWindowCallback(IntPtr window, IntPtr parameter);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ScreenPoint
+    {
+        public int X, Y;
+    }
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateDesktop(string name, IntPtr device, IntPtr mode, int flags, uint access, IntPtr security);
     [DllImport("user32.dll", SetLastError = true)]
@@ -68,6 +74,12 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
     private static extern bool IsZoomed(IntPtr window);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool GetWindowRect(IntPtr window, out Rect rectangle);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetClientRect(IntPtr window, out Rect rectangle);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool ScreenToClient(IntPtr window, ref ScreenPoint point);
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")]
     private static extern bool PeekMessage(out Message message, IntPtr window, uint minimum, uint maximum, uint remove);
     [DllImport("user32.dll")]
@@ -340,6 +352,42 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
     // The task fixture hides Search and Task View, leaving the first task at x=44.
     public long ClickFirstTask() { return ClickTaskbar(66); }
 
+    public IntPtr StartMenuHandle()
+    {
+        IntPtr start = IntPtr.Zero;
+        int candidates = 0;
+        if (!EnumDesktopWindows(desktop, (window, _) =>
+        {
+            GetWindowThreadProcessId(window, out int owner);
+            if (owner == Id && IsWindowVisible(window) && GetClientRect(window, out Rect rect)
+                && rect.Right >= 320 && rect.Bottom >= 320)
+            {
+                start = window;
+                candidates++;
+            }
+            return true;
+        }, IntPtr.Zero))
+            throw new Win32Exception();
+        if (candidates != 1) throw new InvalidOperationException("Expected exactly one private Start menu.");
+        return start;
+    }
+
+    public void ClickStartMenuAt(int screenX, int screenY, bool right)
+    {
+        IntPtr start = StartMenuHandle();
+        var position = new ScreenPoint { X = screenX, Y = screenY };
+        IntPtr previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try
+        {
+            if (!ScreenToClient(start, ref position)) throw new Win32Exception();
+        }
+        finally
+        {
+            if (previous != IntPtr.Zero) SetThreadDpiAwarenessContext(previous);
+        }
+        PostMouseClick(start, position.X, position.Y, right);
+    }
+
     private long ClickTaskbar(int xDip)
     {
         const int ExtendedStyle = -20;
@@ -360,18 +408,29 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
             throw new Win32Exception();
         if (candidates != 1) throw new InvalidOperationException("Expected exactly one private taskbar.");
 
-        uint dpi = GetDpiForWindow(taskbar);
-        if (dpi == 0 || GetWindowThreadProcessId(taskbar, out int processId) == 0 || processId != Id)
-            throw new InvalidOperationException("The private taskbar is no longer available.");
+        return PostClick(taskbar, xDip, 22, false);
+    }
+
+    private long PostClick(IntPtr window, int xDip, int yDip, bool right)
+    {
+        uint dpi = GetDpiForWindow(window);
+        if (dpi == 0 || GetWindowThreadProcessId(window, out int processId) == 0 || processId != Id)
+            throw new InvalidOperationException("The private window is no longer available.");
         int x = (int)Math.Round(xDip * dpi / 96.0);
-        int y = (int)Math.Round(22 * dpi / 96.0);
+        int y = (int)Math.Round(yDip * dpi / 96.0);
+        return PostMouseClick(window, x, y, right);
+    }
+
+    private static long PostMouseClick(IntPtr window, int x, int y, bool right)
+    {
         IntPtr position = new IntPtr((y << 16) | x);
-        const uint MouseMove = 0x0200, LeftButtonDown = 0x0201, LeftButtonUp = 0x0202;
-        if (!PostMessage(taskbar, MouseMove, IntPtr.Zero, position)
-            || !PostMessage(taskbar, LeftButtonDown, new IntPtr(1), position))
+        const uint MouseMove = 0x0200, LeftButtonDown = 0x0201, LeftButtonUp = 0x0202,
+            RightButtonDown = 0x0204, RightButtonUp = 0x0205;
+        if (!PostMessage(window, MouseMove, IntPtr.Zero, position)
+            || !PostMessage(window, right ? RightButtonDown : LeftButtonDown, new IntPtr(right ? 2 : 1), position))
             throw new Win32Exception();
         long released = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        if (!PostMessage(taskbar, LeftButtonUp, IntPtr.Zero, position))
+        if (!PostMessage(window, right ? RightButtonUp : LeftButtonUp, IntPtr.Zero, position))
             throw new Win32Exception();
         return released;
     }

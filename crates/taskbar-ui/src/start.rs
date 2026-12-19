@@ -21,10 +21,10 @@ use futures::future::join_all;
 use gpui::{
     AppContext, Bounds, ContentMask, Context, DispatchPhase, ElementInputHandler, EntityInputHandler,
     FocusHandle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, ParentElement, Pixels, Render, RenderImage, ScrollHandle,
+    MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage, ScrollHandle,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, TextAlign, UTF16Selection,
     Window,
-    canvas, div, fill, img, point, prelude::FluentBuilder as _, px, rgb, size,
+    anchored, canvas, div, fill, img, point, prelude::FluentBuilder as _, px, rgb, size,
 };
 use shell_provider_protocol::SearchCategory;
 
@@ -993,6 +993,8 @@ pub struct StartView {
     resize: Rc<dyn Fn(u16, u16) -> bool>,
     resize_limits: StartResizeLimits,
     focus: FocusHandle,
+    item_menu_focus: FocusHandle,
+    item_menu: Option<(SearchResult, Point<Pixels>)>,
     search_caret: Rc<Cell<Option<Bounds<Pixels>>>>,
     composition_cursor: Option<usize>,
     home_scroll: ScrollHandle,
@@ -1044,6 +1046,8 @@ impl StartView {
             resize: actions.resize,
             resize_limits: actions.resize_limits,
             focus: cx.focus_handle(),
+            item_menu_focus: cx.focus_handle(),
+            item_menu: None,
             search_caret: Rc::default(),
             composition_cursor: None,
             home_scroll: ScrollHandle::new(),
@@ -1218,6 +1222,7 @@ impl StartView {
     }
 
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.item_menu = None;
         self.model.dismiss_power();
         window.activate_window();
         window.focus(&self.focus, cx);
@@ -1340,8 +1345,56 @@ impl StartView {
     }
 
     fn close(&mut self) {
+        self.item_menu = None;
         self.active_search = None;
         self.model.close();
+    }
+
+    fn can_pin(&self, result: &SearchResult) -> bool {
+        self.classic_catalog_ready && result.activation.id.0 != COPY_CALCULATION_COMMAND
+    }
+
+    fn toggle_pin(&mut self, result: SearchResult) {
+        if !self.can_pin(&result) {
+            return;
+        }
+        let id = result.id.clone();
+        if !self.model.toggle_pin(result)
+            && let Some(pending) = &mut self.pending_catalog
+        {
+            pending.pinned_ids.retain(|saved| saved != &id);
+        }
+        self.persist_snapshot();
+    }
+
+    fn item_menu_listener(
+        &self,
+        result: &SearchResult,
+        cx: &Context<Self>,
+    ) -> impl Fn(&MouseUpEvent, &mut Window, &mut gpui::App) + 'static {
+        let result = result.clone();
+        cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+            if this.can_pin(&result) {
+                this.model.dismiss_power();
+                this.item_menu = Some((result.clone(), event.position));
+                window.focus(&this.item_menu_focus, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+        })
+    }
+
+    fn dismiss_item_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.item_menu = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn apply_item_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((result, _)) = self.item_menu.take() {
+            self.toggle_pin(result);
+        }
+        self.dismiss_item_menu(window, cx);
     }
 
     fn schedule_search(&mut self, cx: &mut Context<Self>) {
@@ -1607,6 +1660,15 @@ impl StartView {
             .shadow_lg()
             .on_key_down(
                 cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    if this.item_menu.is_some() {
+                        match event.keystroke.key.as_str() {
+                            "escape" => this.dismiss_item_menu(window, cx),
+                            "enter" | "space" => this.apply_item_menu(window, cx),
+                            _ => {}
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
                     match event.keystroke.key.as_str() {
                         "escape" => {
                             if !this.model.dismiss_power() {
@@ -1633,12 +1695,8 @@ impl StartView {
                             }
                         }
                         "p" if event.keystroke.modifiers.control => {
-                            if let Some(result) = this.model.focused_result()
-                                && this.classic_catalog_ready
-                                && result.activation.id.0 != COPY_CALCULATION_COMMAND
-                            {
-                                this.model.toggle_pin(result);
-                                this.persist_snapshot();
+                            if let Some(result) = this.model.focused_result() {
+                                this.toggle_pin(result);
                             }
                         }
                         "backspace" => {
@@ -1749,6 +1807,7 @@ impl StartView {
                                         .focus_visible(move |style| {
                                             style.border_2().border_color(rgb(tokens.focus))
                                         })
+                                        .on_mouse_up(MouseButton::Right, self.item_menu_listener(&result, cx))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.activate_result(activate_result.clone(), cx);
                                             this.close();
@@ -1806,6 +1865,7 @@ impl StartView {
                                         .focus_visible(move |style| {
                                             style.border_2().border_color(rgb(tokens.focus))
                                         })
+                                        .on_mouse_up(MouseButton::Right, self.item_menu_listener(&result, cx))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.activate_result(activate_result.clone(), cx);
                                             this.close();
@@ -1993,6 +2053,7 @@ impl StartView {
                                         .focus_visible(move |style| {
                                             style.border_2().border_color(rgb(tokens.focus))
                                         })
+                                        .on_mouse_up(MouseButton::Right, self.item_menu_listener(&result, cx))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.activate_result(activate_result.clone(), cx);
                                             this.close();
@@ -2170,6 +2231,61 @@ impl StartView {
                             StartPowerAction::ShutDown,
                             cx,
                         )),
+                )
+            })
+            .when_some(self.item_menu.as_ref(), |root, (result, position)| {
+                let pinned = self.model.pinned.iter().any(|item| item.id == result.id);
+                let label = catalog.t(if pinned {
+                    "desktop-start-unpin-item"
+                } else {
+                    "desktop-start-pin-item"
+                });
+                root.child(
+                    div()
+                        .id("start-item-menu-scrim")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dismiss_item_menu(window, cx);
+                        }))
+                        .on_mouse_up(MouseButton::Right, cx.listener(|this, _, window, cx| {
+                            this.dismiss_item_menu(window, cx);
+                        })),
+                )
+                .child(
+                    anchored().position(*position).snap_to_window().child(
+                        div()
+                            .id("start-item-menu")
+                            .role(gpui::Role::Menu)
+                            .aria_label(result.title.clone())
+                            .occlude()
+                            .p_1()
+                            .rounded_lg()
+                            .bg(rgb(tokens.surface))
+                            .border_1()
+                            .border_color(rgb(tokens.border))
+                            .shadow_lg()
+                            .child(
+                                div()
+                                    .id("start-item-menu-pin")
+                                    .role(gpui::Role::MenuItem)
+                                    .aria_label(label.clone())
+                                    .track_focus(&self.item_menu_focus)
+                                    .tab_index(0)
+                                    .w(px(180.))
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(move |style| style.bg(rgb(tokens.hover)))
+                                    .focus_visible(move |style| style.border_2().border_color(rgb(tokens.focus)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.apply_item_menu(window, cx);
+                                    }))
+                                    .child(label),
+                            ),
+                    ),
                 )
             })
     }
