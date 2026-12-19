@@ -76,12 +76,23 @@ mod tests {
     }
     #[test]
     fn explicit_application_spawn_and_raii_handle_cleanup() {
+        let mut spec = cmd_spec();
+        spec.arguments
+            .extend(["/d", "/q", "/c", "exit", "0"].map(std::ffi::OsString::from));
+        let launcher = ProcessLauncher;
+        assert!(matches!(launcher.launch(&spec), LaunchOutcome::Launched { .. }));
+        // Windows and the Rust process runtime can retain handles on the first spawn.
         let before = resource_snapshot().unwrap();
-        let outcome = ProcessLauncher.launch(&cmd_spec());
-        assert!(matches!(outcome, LaunchOutcome::Launched { .. }));
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        for _ in 0..8 {
+            assert!(matches!(launcher.launch(&spec), LaunchOutcome::Launched { .. }));
+        }
         let after = resource_snapshot().unwrap();
-        assert!(i64::from(after.process_handles) - i64::from(before.process_handles) <= 2)
+        assert!(
+            i64::from(after.process_handles) - i64::from(before.process_handles) <= 2,
+            "process handles grew after repeated launches: {} -> {}",
+            before.process_handles,
+            after.process_handles
+        );
     }
     #[test]
     fn removed_or_changed_executable_fails_before_spawn() {
