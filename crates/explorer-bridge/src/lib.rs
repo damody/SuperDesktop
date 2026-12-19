@@ -10,7 +10,9 @@ mod repair;
 mod resolver;
 
 pub use admission::{AdmissionDiagnostic, AdmissionDispatcher, AdmissionTerminal, MonotonicMillis};
-pub use command::{LaunchSpec, build_default_launch, build_folder_launch, build_win_e_launch};
+pub use command::{
+    LaunchSpec, build_default_launch, build_folder_launch, build_reveal_launch, build_win_e_launch,
+};
 pub use launcher::{LaunchOutcome, ProcessLauncher, invoke_completion_callback};
 pub use repair::{RepairAction, RepairModel, redacted_diagnostic, repair_model};
 pub use resolver::{ExecutableCandidate, ExecutableResolver, ResolvedExecutable, ResolverTrace};

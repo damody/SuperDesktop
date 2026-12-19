@@ -597,17 +597,25 @@ impl Drop for DownloadsRevealSupervisor {
 }
 
 fn launch_superexplorer_at(initial_path: Option<&Path>) {
+    launch_superexplorer_with(|resolved| match initial_path {
+        Some(path) => explorer_bridge::build_folder_launch(resolved, path),
+        None => Ok(explorer_bridge::build_default_launch(resolved)),
+    });
+}
+
+fn launch_superexplorer_with(
+    build: impl FnOnce(
+        &explorer_bridge::ResolvedExecutable,
+    ) -> Result<explorer_bridge::LaunchSpec, &'static str>,
+) {
     match resolve_superexplorer() {
         Ok(resolved) => {
-            let spec = match initial_path {
-                Some(path) => match explorer_bridge::build_folder_launch(&resolved, path) {
-                    Ok(spec) => spec,
-                    Err(_) => {
-                        trace_action("superexplorer:folder-validation-failed");
-                        return;
-                    }
-                },
-                None => explorer_bridge::build_default_launch(&resolved),
+            let spec = match build(&resolved) {
+                Ok(spec) => spec,
+                Err(reason) => {
+                    trace_action(&format!("superexplorer:{reason}"));
+                    return;
+                }
             };
             match explorer_bridge::ProcessLauncher.launch(&spec) {
                 explorer_bridge::LaunchOutcome::Launched { .. } => {
@@ -1285,6 +1293,12 @@ fn activate_start_command(command: &CommandDescriptor) {
     let id = command.id.0.as_str();
     if let Some(path) = id.strip_prefix("folder:") {
         launch_superexplorer_at(Some(Path::new(path)));
+        return;
+    }
+    if let Some(path) = id.strip_prefix("reveal:") {
+        launch_superexplorer_with(|resolved| {
+            explorer_bridge::build_reveal_launch(resolved, Path::new(path))
+        });
         return;
     }
     let outcome = if let Some(uri) = id.strip_prefix("settings:") {
@@ -7031,7 +7045,7 @@ mod live_parity_tests {
             "focus_superexplorer_window(",
             "WindowAction::RestoreAndActivate",
             "build_win_e_launch(&resolved)",
-            "build_default_launch(&resolved)",
+            "build_default_launch(resolved)",
             "Some(pending.process_id)",
             "win-e:focus-timeout",
             "ShellHotkeyAction::ShowDesktop",

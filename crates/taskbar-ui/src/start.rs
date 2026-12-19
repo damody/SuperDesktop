@@ -976,7 +976,14 @@ impl StartView {
                         "up" | "left" => this.model.move_focus(-1),
                         "enter" => {
                             if let Some(result) = this.model.focused_result() {
-                                this.activate_result(result, cx);
+                                if event.keystroke.modifiers.control {
+                                    let Some(reveal) = reveal_command(&result) else {
+                                        return;
+                                    };
+                                    (this.activate)(&reveal);
+                                } else {
+                                    this.activate_result(result, cx);
+                                }
                                 this.close();
                                 this.flush_window_size(window);
                                 dismiss_for_key(window, cx);
@@ -1455,6 +1462,16 @@ fn result_path(result: &SearchResult) -> Option<&Path> {
     path.is_file().then_some(path)
 }
 
+fn reveal_command(result: &SearchResult) -> Option<CommandDescriptor> {
+    if result.category != SearchCategory::File || !result.activation.enabled {
+        return None;
+    }
+    let path = result.activation.id.0.strip_prefix("open:")?;
+    let mut command = result.activation.clone();
+    command.id.0 = format!("reveal:{path}");
+    Some(command)
+}
+
 fn start_icon_tile(
     icon: Option<Arc<RenderImage>>,
     category: SearchCategory,
@@ -1720,6 +1737,22 @@ mod tests {
                 children: Vec::new(),
             },
         }
+    }
+
+    #[test]
+    fn file_location_command_preserves_the_selected_path() {
+        let mut item = result(r"D:下載 報告一.txt", "一");
+        assert!(reveal_command(&item).is_none());
+        item.category = SearchCategory::File;
+        assert_eq!(
+            reveal_command(&item).unwrap().id.0,
+            r"reveal:D:下載 報告一.txt"
+        );
+        item.activation.enabled = false;
+        assert!(reveal_command(&item).is_none());
+        item.activation.enabled = true;
+        item.activation.id.0 = r"folder:D:下載 報告".into();
+        assert!(reveal_command(&item).is_none());
     }
 
     #[test]

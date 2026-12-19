@@ -25,6 +25,7 @@ impl ProcessLauncher {
         }
         let mut command = Command::new(&spec.application);
         command
+            .args(&spec.arguments)
             .envs(spec.child_environment.iter())
             .stdin(Stdio::null())
             .stdout(Stdio::null())

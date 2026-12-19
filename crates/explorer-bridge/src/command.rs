@@ -2,6 +2,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs,
+    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -9,11 +10,13 @@ use crate::ResolvedExecutable;
 
 pub const INITIAL_PATH_ENV: &str = "EXPLORER_INITIAL_PATH";
 pub const WIN_E_ENV: &str = "SUPEREXPLORER_WIN_E";
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaunchSpec {
     pub application: PathBuf,
     pub executable_identity: String,
+    pub arguments: Vec<OsString>,
     pub child_environment: BTreeMap<OsString, OsString>,
     pub display_name: &'static str,
     pub claims_this_pc: bool,
@@ -23,6 +26,7 @@ pub fn build_default_launch(executable: &ResolvedExecutable) -> LaunchSpec {
     LaunchSpec {
         application: executable.path.clone(),
         executable_identity: executable.identity.clone(),
+        arguments: Vec::new(),
         child_environment: BTreeMap::new(),
         display_name: "SuperExplorer",
         claims_this_pc: false,
@@ -35,6 +39,7 @@ pub fn build_win_e_launch(executable: &ResolvedExecutable) -> LaunchSpec {
     LaunchSpec {
         application: executable.path.clone(),
         executable_identity: executable.identity.clone(),
+        arguments: Vec::new(),
         child_environment,
         display_name: "SuperExplorer",
         claims_this_pc: true,
@@ -49,9 +54,7 @@ pub fn build_folder_launch(
         return Err("invalid-initial-directory");
     }
     let metadata = fs::symlink_metadata(directory).map_err(|_| "invalid-initial-directory")?;
-    if !metadata.is_dir()
-        || std::os::windows::fs::MetadataExt::file_attributes(&metadata) & 0x400 != 0
-    {
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err("invalid-initial-directory");
     }
     let canonical = directory
@@ -62,9 +65,31 @@ pub fn build_folder_launch(
     Ok(LaunchSpec {
         application: executable.path.clone(),
         executable_identity: executable.identity.clone(),
+        arguments: Vec::new(),
         child_environment,
         display_name: "SuperExplorer",
         claims_this_pc: false,
+    })
+}
+
+pub fn build_reveal_launch(
+    executable: &ResolvedExecutable,
+    file: &Path,
+) -> Result<LaunchSpec, &'static str> {
+    const INVALID_TARGET: &str = "invalid-reveal-file";
+    if !file.is_absolute() {
+        return Err(INVALID_TARGET);
+    }
+    let metadata = fs::symlink_metadata(file).map_err(|_| INVALID_TARGET)?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(INVALID_TARGET);
+    }
+    let canonical = file.canonicalize().map_err(|_| INVALID_TARGET)?;
+    Ok(LaunchSpec {
+        // Pass the path separately using the existing SuperExplorer /select
+        // route so Windows can quote Unicode and spaces without a shell.
+        arguments: vec![OsString::from("/select,"), canonical.into_os_string()],
+        ..build_default_launch(executable)
     })
 }
 
@@ -129,5 +154,36 @@ mod tests {
             )
         }
         fs::remove_dir_all(root).unwrap()
+    }
+
+    #[test]
+    fn reveal_passes_an_existing_file_as_a_separate_unicode_argument() {
+        let root = std::env::temp_dir().join(format!("bridge-selection-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("報告 & [,] å.txt");
+        fs::write(&file, "").unwrap();
+        let spec = build_reveal_launch(&executable(), &file).unwrap();
+        assert_eq!(
+            spec.arguments,
+            [
+                OsString::from("/select,"),
+                file.canonicalize().unwrap().into_os_string()
+            ]
+        );
+        assert!(spec.child_environment.is_empty());
+        assert_eq!(
+            build_reveal_launch(&executable(), &root),
+            Err("invalid-reveal-file")
+        );
+        fs::remove_file(&file).unwrap();
+        assert_eq!(
+            build_reveal_launch(&executable(), &file),
+            Err("invalid-reveal-file")
+        );
+        assert_eq!(
+            build_reveal_launch(&executable(), Path::new("relative.txt")),
+            Err("invalid-reveal-file")
+        );
+        fs::remove_dir(root).unwrap();
     }
 }
