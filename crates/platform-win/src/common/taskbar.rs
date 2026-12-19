@@ -22,7 +22,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINEVENT_OUTOFCONTEXT, WS_CHILD,
 };
 use windows::Win32::{
-    Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{
+        CloseHandle, ERROR_OPERATION_ABORTED, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT,
+        SetLastError, WPARAM,
+    },
     Graphics::Gdi::{
         ClientToScreen, CreateRectRgn, DeleteObject, GetMonitorInfoW, HGDIOBJ,
         MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow, SetWindowRgn,
@@ -717,19 +720,29 @@ unsafe extern "system" fn enum_callback(hwnd: HWND, parameter: LPARAM) -> BOOL {
             output.push(window)
         }
     }));
+    if outcome.is_err() {
+        // EnumWindows reports the callback's error when it stops enumeration.
+        unsafe { SetLastError(ERROR_OPERATION_ABORTED) };
+    }
     BOOL(i32::from(outcome.is_ok()))
 }
 
 pub fn snapshot_task_windows() -> Result<Vec<OwnedTaskWindow>, String> {
     let mut windows: Vec<OwnedTaskWindow> = Vec::new();
     // SAFETY: callback and output pointer live for this synchronous enumeration.
-    unsafe {
+    let enumerated = unsafe {
+        SetLastError(ERROR_SUCCESS);
         EnumWindows(
             Some(enum_callback),
             LPARAM((&mut windows as *mut Vec<OwnedTaskWindow>) as isize),
         )
+    };
+    if let Err(error) = enumerated {
+        // An empty desktop can return false without setting a Win32 error.
+        if error.code().0 != 0 || !windows.is_empty() {
+            return Err(error.to_string());
+        }
     }
-    .map_err(|error| error.to_string())?;
     windows.sort_by(|a, b| a.window_identity.cmp(&b.window_identity));
     Ok(windows)
 }

@@ -80,7 +80,7 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
             variables[(string)variable.Key] = (string)variable.Value;
         foreach (var variable in overrides)
         {
-            if (variable.Value == null) variables.Remove(variable.Key);
+            if (string.IsNullOrEmpty(variable.Value)) variables.Remove(variable.Key);
             else variables[variable.Key] = variable.Value;
         }
 
