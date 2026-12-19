@@ -31,7 +31,7 @@ use platform_win::common::{
     taskbar::{
         MinimizedWindowShelf, OwnedTaskWindow, TaskWindowInventory, configure_and_show_taskbar_window,
         move_owned_taskbar_client, owned_taskbar_resize_active, physical_cursor_position,
-        post_owned_taskbar_reveal, promote_owned_popup_topmost, reconcile_owned_taskbar_fullscreen,
+        post_owned_taskbar_reveal, promote_owned_popup_topmost, reconcile_owned_taskbar_visibility,
         set_owned_taskbar_auto_hide_clip,
         snapshot_task_windows, take_owned_taskbar_display_events,
     },
@@ -2485,7 +2485,7 @@ const TASKBAR_MONITOR_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 struct TaskbarAutoHideRuntime {
-    monitor: MonitorRecord,
+    monitor: Arc<Mutex<Option<MonitorRecord>>>,
     state: Rc<RefCell<AutoHideState>>,
     enabled: Rc<RefCell<bool>>,
     visibility_hold: Rc<dyn Fn() -> bool>,
@@ -2494,6 +2494,13 @@ struct TaskbarAutoHideRuntime {
     fast_rows: Arc<AtomicU64>,
     stop_reveal_worker: Arc<AtomicBool>,
     reveal_worker: Rc<RefCell<Option<std::thread::JoinHandle<()>>>>,
+    restore_appbar: Rc<Cell<bool>>,
+}
+
+impl TaskbarAutoHideRuntime {
+    fn current_monitor(&self) -> Option<MonitorRecord> {
+        self.monitor.lock().ok()?.clone()
+    }
 }
 
 fn reconcile_taskbar_auto_hide(
@@ -2508,16 +2515,18 @@ fn reconcile_taskbar_auto_hide(
     window: &mut gpui::Window,
     epoch: Instant,
 ) {
-    let taskbar_height =
-        taskbar_physical_geometry(&runtime.monitor, shell, taskbar_settings.rows).height;
+    let Some(monitor) = runtime.current_monitor() else {
+        return;
+    };
+    let taskbar_height = taskbar_physical_geometry(&monitor, shell, taskbar_settings.rows).height;
     let anchor_bottom = if shell {
-        runtime.monitor.bounds.bottom
+        monitor.bounds.bottom
     } else {
-        runtime.monitor.work_area.bottom
+        monitor.work_area.bottom
     };
     let Some(endpoints) = auto_hide_endpoints(
-        runtime.monitor.bounds.left,
-        runtime.monitor.bounds.right,
+        monitor.bounds.left,
+        monitor.bounds.right,
         anchor_bottom,
         taskbar_height,
     ) else {
@@ -2629,10 +2638,10 @@ fn reconcile_taskbar_auto_hide(
                             if lease
                                 .reserve_bottom(
                                     ScreenRect {
-                                        left: runtime.monitor.bounds.left,
-                                        top: runtime.monitor.bounds.top,
-                                        right: runtime.monitor.bounds.right,
-                                        bottom: runtime.monitor.bounds.bottom,
+                                        left: monitor.bounds.left,
+                                        top: monitor.bounds.top,
+                                        right: monitor.bounds.right,
+                                        bottom: monitor.bounds.bottom,
                                     },
                                     taskbar_height,
                                 )
@@ -2681,27 +2690,102 @@ fn taskbar_physical_geometry(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AttachedTaskbarMonitor {
+    monitor: MonitorRecord,
+    placement: Option<TaskbarPhysicalGeometry>,
+}
+
 fn taskbar_geometry_updates(
     monitors: &[MonitorRecord],
     taskbar_monitors: &[String],
     applied_geometries: &mut [Option<TaskbarPhysicalGeometry>],
     shell: bool,
     rows: u8,
-) -> Vec<Option<TaskbarPhysicalGeometry>> {
+) -> Vec<Option<AttachedTaskbarMonitor>> {
     taskbar_monitors
         .iter()
         .zip(applied_geometries)
         .map(|(device_name, applied)| {
-            let next = monitors
+            let Some(monitor) = monitors
                 .iter()
                 .find(|monitor| monitor.device_name == *device_name)
-                .map(|monitor| taskbar_physical_geometry(monitor, shell, rows));
-            if next.is_none() {
+            else {
                 *applied = None;
-            }
-            next.filter(|geometry| Some(*geometry) != *applied)
+                return None;
+            };
+            let geometry = taskbar_physical_geometry(monitor, shell, rows);
+            Some(AttachedTaskbarMonitor {
+                monitor: monitor.clone(),
+                placement: (Some(geometry) != *applied).then_some(geometry),
+            })
         })
         .collect()
+}
+
+fn apply_taskbar_monitor_update(
+    runtime: &TaskbarAutoHideRuntime,
+    raw: isize,
+    attached: Option<&AttachedTaskbarMonitor>,
+    applied: &mut Option<TaskbarPhysicalGeometry>,
+    leases: &mut [ControlledShellCapability],
+    auto_hide_enabled: bool,
+) -> Result<(), String> {
+    let Some(attached) = attached else {
+        *runtime.monitor.lock().map_err(|_| "taskbar-monitor-lock")? = None;
+        if let Some(lease) = leases.iter_mut().find(|lease| lease.owns_window(raw))
+            && lease.appbar_registered()
+        {
+            runtime.restore_appbar.set(true);
+            lease.remove_appbar()?;
+        }
+        return Ok(());
+    };
+
+    if let Some(geometry) = attached.placement {
+        let moved = move_owned_taskbar_client(
+            raw,
+            geometry.left,
+            geometry.top,
+            geometry.width,
+            geometry.height,
+        )?;
+        if runtime.current_monitor().is_none() {
+            set_owned_taskbar_auto_hide_clip(raw, false)?;
+            *runtime.state.borrow_mut() = AutoHideState::Visible;
+            runtime.fast_hidden.store(false, Ordering::Release);
+            if runtime.restore_appbar.replace(false)
+                && !auto_hide_enabled
+                && let Some(lease) = leases.iter_mut().find(|lease| lease.owns_window(raw))
+            {
+                let bounds = &attached.monitor.bounds;
+                if lease
+                    .register_appbar()
+                    .and_then(|()| {
+                        lease.reserve_bottom(
+                            ScreenRect {
+                                left: bounds.left,
+                                top: bounds.top,
+                                right: bounds.right,
+                                bottom: bounds.bottom,
+                            },
+                            geometry.height,
+                        )
+                    })
+                    .is_err()
+                {
+                    let _ = lease.remove_appbar();
+                    trace_action("taskbar:reattached-appbar-unavailable");
+                }
+            }
+        }
+        *applied = Some(geometry);
+        if moved {
+            trace_action("taskbar:monitor-geometry-reconciled");
+        }
+    }
+    *runtime.monitor.lock().map_err(|_| "taskbar-monitor-lock")? = Some(attached.monitor.clone());
+    Ok(())
 }
 
 const fn taskbar_uses_monitor_bounds(shell: bool, explorer_shell_present: bool) -> bool {
@@ -4427,14 +4511,14 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let context_settings_target = Rc::clone(&settings_target);
                 let context_persisted_settings = Rc::clone(&persisted_settings);
                 let production_taskbar_settings = persisted_settings.borrow().taskbar.clone();
-                let auto_hide_monitor = taskbar_monitor.clone();
-                let close_monitor = taskbar_monitor.clone();
+                let auto_hide_monitor = Arc::new(Mutex::new(Some(taskbar_monitor.clone())));
+                let close_monitor = Arc::clone(&auto_hide_monitor);
                 let close_settings = Rc::clone(&persisted_settings);
                 let close_worker_stop = Arc::clone(&auto_hide_worker_stop);
                 let close_worker_handle = Rc::clone(&auto_hide_worker_handle);
                 let close_provider_stop = Arc::clone(&provider_refresh_stop);
                 let close_provider_worker = Rc::clone(&provider_refresh_worker);
-                let worker_monitor = taskbar_monitor.clone();
+                let worker_monitor = Arc::clone(&auto_hide_monitor);
                 let worker_hidden = Arc::clone(&auto_hide_fast_hidden);
                 let worker_enabled = Arc::clone(&auto_hide_fast_enabled);
                 let worker_rows = Arc::clone(&auto_hide_fast_rows);
@@ -4494,12 +4578,14 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         if let Some(worker) = close_provider_worker.borrow_mut().take() {
                             let _ = worker.join();
                         }
-                        let close_geometry = taskbar_physical_geometry(
-                            &close_monitor,
-                            shell,
-                            close_settings.borrow().taskbar.rows,
-                        );
-                        if let Ok(raw) = hwnd(window) {
+                        if let Ok(raw) = hwnd(window)
+                            && let Some(monitor) = close_monitor.lock().ok().and_then(|monitor| monitor.clone())
+                        {
+                            let close_geometry = taskbar_physical_geometry(
+                                &monitor,
+                                shell,
+                                close_settings.borrow().taskbar.rows,
+                            );
                             let _ = move_owned_taskbar_client(
                                 raw,
                                 close_geometry.left,
@@ -4549,29 +4635,30 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             height,
                         )
                         .map_err(|_| "taskbar-window-configure")?;
-                        let worker_anchor_bottom = if shell {
-                            worker_monitor.bounds.bottom
-                        } else {
-                            worker_monitor.work_area.bottom
-                        };
                         let reveal_worker = std::thread::Builder::new()
                             .name("superdesktop-auto-hide-reveal".into())
                             .spawn(move || {
                                 while !worker_stop.load(Ordering::Acquire) {
                                     if worker_enabled.load(Ordering::Acquire)
                                         && worker_hidden.load(Ordering::Acquire)
+                                        && let Some(monitor) = worker_monitor.lock().ok().and_then(|monitor| monitor.clone())
                                     {
+                                        let worker_anchor_bottom = if shell {
+                                            monitor.bounds.bottom
+                                        } else {
+                                            monitor.work_area.bottom
+                                        };
                                         let rows = worker_rows.load(Ordering::Acquire).clamp(1, 3)
                                             as u8;
                                         let height = taskbar_physical_geometry(
-                                            &worker_monitor,
+                                            &monitor,
                                             shell,
                                             rows,
                                         )
                                         .height;
                                         if let Some(endpoints) = auto_hide_endpoints(
-                                            worker_monitor.bounds.left,
-                                            worker_monitor.bounds.right,
+                                            monitor.bounds.left,
+                                            monitor.bounds.right,
                                             worker_anchor_bottom,
                                             height,
                                         ) && let Ok((x, y)) = physical_cursor_position()
@@ -5804,6 +5891,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     fast_rows: auto_hide_fast_rows,
                     stop_reveal_worker: auto_hide_worker_stop,
                     reveal_worker: auto_hide_worker_handle,
+                    restore_appbar: Rc::new(Cell::new(false)),
                 });
                 taskbar_monitor_names.push(taskbar_monitor_name);
                 taskbar_handles.push(taskbar);
@@ -5993,14 +6081,12 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let refresh_minimized_window_shelf = Rc::clone(&minimized_window_shelf);
                 let refresh_attention = Rc::clone(&attention_runtime);
                 let refresh_shell_hotkeys = Rc::clone(&shell_hotkeys);
-                let refresh_auto_hide_context = Rc::clone(&taskbar_context_window);
-                let refresh_auto_hide_settings_window = Rc::clone(&taskbar_settings_window);
-                let refresh_auto_hide_leases = Rc::clone(&leases);
+                let refresh_taskbar_displays = taskbar_auto_hide.clone();
+                let refresh_taskbar_leases = Rc::clone(&leases);
                 let refresh_alt_tab_window = Rc::clone(&alt_tab_window);
                 let refresh_alt_tab_monitor = alt_tab_monitor.clone();
                 refresh_foreground
                     .spawn(async move {
-                        let auto_hide_epoch = Instant::now();
                         let mut notification_tick = 0u8;
                         let mut pending_superexplorer_focus = None::<PendingSuperExplorerFocus>;
                         let mut task_windows = TaskWindowInventory::subscribe();
@@ -6008,7 +6094,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let mut tasks = Vec::new();
                         let mut last_monitor_geometries =
                             vec![None::<TaskbarPhysicalGeometry>; refresh_handles.len()];
-                        let mut applied_fullscreen_monitors = vec![None; refresh_handles.len()];
+                        let mut applied_taskbar_visibility = vec![None; refresh_handles.len()];
                         let mut next_monitor_refresh = Instant::now();
                         loop {
                             refresh_background.timer(Duration::from_millis(50)).await;
@@ -6061,7 +6147,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 // Windows may move a taskbar HWND while changing the topology,
                                 // even when its intended geometry did not change.
                                 last_monitor_geometries.fill(None);
-                                applied_fullscreen_monitors.fill(None);
                                 task_windows.invalidate(now);
                                 next_monitor_refresh = now;
                             }
@@ -6377,212 +6462,50 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 }
                                 let mut alive = false;
                                 for (index, handle) in refresh_handles.iter().enumerate() {
-                                    let auto_hide = None::<TaskbarAutoHideRuntime>;
-                                    let refreshed_geometry = refreshed_geometries
-                                        .get(index)
-                                        .copied()
-                                        .flatten();
+                                    let monitor_update = refreshed_geometries.get(index);
                                     if handle
                                         .update(app, |view, window, cx| {
                                             alive = true;
-                                            if let Some(geometry) = refreshed_geometry {
-                                                let moved = hwnd(window).map_err(str::to_owned).and_then(|raw| {
-                                                    move_owned_taskbar_client(
-                                                        raw,
-                                                        geometry.left,
-                                                        geometry.top,
-                                                        geometry.width,
-                                                        geometry.height,
-                                                    )
-                                                });
-                                                match moved {
-                                                    Ok(moved) => {
-                                                        last_monitor_geometries[index] = Some(geometry);
-                                                        if moved {
-                                                            trace_action("taskbar:monitor-geometry-reconciled");
-                                                        }
-                                                    }
-                                                    Err(error) => {
-                                                        next_monitor_refresh = next_monitor_refresh
-                                                            .min(now + TASKBAR_MONITOR_RETRY_INTERVAL);
-                                                        report_error("taskbar:monitor-geometry", error);
-                                                    }
-                                                }
-                                            }
-                                            if applied_fullscreen_monitors[index] != Some(fullscreen_monitor)
-                                                || refreshed_geometry.is_some()
+                                            if let Some(runtime) = refresh_taskbar_displays.get(index)
+                                                && let Ok(raw) = hwnd(window)
                                             {
-                                                let result = hwnd(window).map_err(str::to_owned).and_then(|raw| {
-                                                    reconcile_owned_taskbar_fullscreen(raw, fullscreen_monitor)
-                                                });
-                                                match result {
-                                                    Ok(visibility_changed) => {
-                                                        applied_fullscreen_monitors[index] = Some(fullscreen_monitor);
-                                                        if let Some(hidden) = visibility_changed {
-                                                            trace_action(if hidden {
-                                                                "taskbar:fullscreen-hidden"
-                                                            } else {
-                                                                "taskbar:fullscreen-restored"
-                                                            });
-                                                        }
-                                                    }
-                                                    Err(error) => report_error("taskbar:fullscreen-visibility", error),
+                                                if let Some(update) = monitor_update
+                                                    && let Err(error) = apply_taskbar_monitor_update(
+                                                        runtime,
+                                                        raw,
+                                                        update.as_ref(),
+                                                        &mut last_monitor_geometries[index],
+                                                        &mut refresh_taskbar_leases.borrow_mut(),
+                                                        taskbar_settings.auto_hide,
+                                                    )
+                                                {
+                                                    next_monitor_refresh = next_monitor_refresh
+                                                        .min(now + TASKBAR_MONITOR_RETRY_INTERVAL);
+                                                    report_error("taskbar:monitor-geometry", error);
                                                 }
-                                            }
-                                            if let Some(runtime) = &auto_hide {
-                                                let taskbar_height = taskbar_physical_geometry(
-                                                    &runtime.monitor,
-                                                    shell,
-                                                    taskbar_settings.rows,
-                                                )
-                                                .height;
-                                                let anchor_bottom = if shell {
-                                                    runtime.monitor.bounds.bottom
-                                                } else {
-                                                    runtime.monitor.work_area.bottom
-                                                };
-                                                if let Some(endpoints) = auto_hide_endpoints(
-                                                    runtime.monitor.bounds.left,
-                                                    runtime.monitor.bounds.right,
-                                                    anchor_bottom,
-                                                    taskbar_height,
-                                                ) {
-                                                    let attention_hold = !attention_windows.is_empty()
-                                                        || view.overlays.values().any(|overlay| {
-                                                            overlay.attention
-                                                                || overlay.attention_phase_on
-                                                                || overlay.attention_steady
-                                                        });
-                                                    let cursor = physical_cursor_position()
-                                                        .ok()
-                                                        .map(|(x, y)| {
-                                                            taskbar_ui::PhysicalPoint { x, y }
-                                                        });
-                                                    if cursor.is_none() {
-                                                        trace_action(
-                                                            "taskbar:auto-hide-cursor-unavailable",
-                                                        );
-                                                    }
-                                                    let enabled = taskbar_settings.auto_hide;
-                                                    let was_enabled = *runtime.enabled.borrow();
-                                                    let transition_pending = was_enabled != enabled;
-                                                    let visibility_hold =
-                                                        (runtime.visibility_hold)()
-                                                            || refresh_auto_hide_context
-                                                                .borrow()
-                                                                .is_some()
-                                                            || refresh_auto_hide_settings_window
-                                                                .borrow()
-                                                                .is_some()
-                                                            || view
-                                                                .keyboard_focus
-                                                                .as_ref()
-                                                                .is_some_and(|focus| {
-                                                                    focus.is_focused(window)
-                                                                })
-                                                            || attention_hold
-                                                            || owned_taskbar_resize_active()
-                                                            || transition_pending;
-                                                    let prior = *runtime.state.borrow();
-                                                    let (next, effect) = reduce_auto_hide(
-                                                        prior,
-                                                        AutoHideInput {
-                                                            enabled,
-                                                            now_ms: auto_hide_epoch
-                                                                .elapsed()
-                                                                .as_millis()
-                                                                as u64,
-                                                            pointer: cursor,
-                                                            visibility_hold,
-                                                            endpoints,
-                                                        },
-                                                    );
-                                                    let endpoint = match effect {
-                                                        AutoHideEffect::Show => Some(endpoints.visible),
-                                                        AutoHideEffect::Hide => Some(endpoints.hidden),
-                                                        AutoHideEffect::NoChange => None,
-                                                    };
-                                                    let applied = endpoint.is_none_or(|rect| {
-                                                        hwnd(window).is_ok_and(|raw| {
-                                                            move_owned_taskbar_client(
-                                                                raw,
-                                                                rect.left,
-                                                                rect.top,
-                                                                rect.width(),
-                                                                rect.height(),
-                                                            )
-                                                            .is_ok()
-                                                        })
-                                                    });
-                                                    if applied {
-                                                        *runtime.state.borrow_mut() = next;
-                                                        if effect == AutoHideEffect::Show {
-                                                            trace_action("taskbar:auto-hide-shown");
-                                                        } else if effect == AutoHideEffect::Hide {
-                                                            trace_action("taskbar:auto-hide-hidden");
-                                                        }
-                                                    } else {
-                                                        trace_action("taskbar:auto-hide-endpoint-rejected");
-                                                    }
-                                                    if was_enabled != enabled {
-                                                        let mut transition_ok = !shell;
-                                                        if shell {
-                                                            if let Ok(raw) = hwnd(window) {
-                                                                let mut leases = refresh_auto_hide_leases
-                                                                    .borrow_mut();
-                                                                if let Some(lease) = leases
-                                                                    .iter_mut()
-                                                                    .find(|lease| lease.owns_window(raw))
-                                                                {
-                                                                    transition_ok = if enabled {
-                                                                        match lease.remove_appbar() {
-                                                                            Ok(_) => {
-                                                                                trace_action("taskbar:auto-hide-appbar-removed");
-                                                                                true
-                                                                            }
-                                                                            Err(_) => {
-                                                                                trace_action("taskbar:auto-hide-appbar-remove-rejected");
-                                                                                false
-                                                                            }
-                                                                        }
-                                                                    } else {
-                                                                        match lease.register_appbar() {
-                                                                            Err(_) => {
-                                                                                trace_action("taskbar:auto-hide-owned-workarea-restored");
-                                                                                true
-                                                                            }
-                                                                            Ok(()) if lease
-                                                                                .reserve_bottom(
-                                                                                    ScreenRect {
-                                                                                        left: runtime.monitor.bounds.left,
-                                                                                        top: runtime.monitor.bounds.top,
-                                                                                        right: runtime.monitor.bounds.right,
-                                                                                        bottom: runtime.monitor.bounds.bottom,
-                                                                                    },
-                                                                                    taskbar_height,
-                                                                                )
-                                                                                .is_ok() =>
-                                                                            {
-                                                                                trace_action("taskbar:auto-hide-appbar-restored");
-                                                                                true
-                                                                            }
-                                                                            Ok(()) => {
-                                                                                let _ = lease.remove_appbar();
-                                                                                trace_action("taskbar:auto-hide-appbar-restore-rejected");
-                                                                                false
-                                                                            }
-                                                                        }
-                                                                    };
+                                                let attached = runtime.monitor.lock()
+                                                    .is_ok_and(|monitor| monitor.is_some());
+                                                let visibility = (attached, fullscreen_monitor);
+                                                let previous = applied_taskbar_visibility[index];
+                                                if previous != Some(visibility) || monitor_update.is_some() {
+                                                    match reconcile_owned_taskbar_visibility(
+                                                        raw, attached, fullscreen_monitor,
+                                                    ) {
+                                                        Ok(changed) => {
+                                                            applied_taskbar_visibility[index] = Some(visibility);
+                                                            if !attached && previous.is_none_or(|(was_attached, _)| was_attached) {
+                                                                trace_action("taskbar:monitor-detached");
+                                                            } else if attached && previous.is_some_and(|(was_attached, _)| !was_attached) {
+                                                                trace_action("taskbar:monitor-reattached");
+                                                            } else if let Some(hidden) = changed {
+                                                                trace_action(if hidden {
+                                                                    "taskbar:fullscreen-hidden"
                                                                 } else {
-                                                                    trace_action("taskbar:auto-hide-lease-missing");
-                                                                }
-                                                            } else {
-                                                                trace_action("taskbar:auto-hide-hwnd-rejected");
+                                                                    "taskbar:fullscreen-restored"
+                                                                });
                                                             }
                                                         }
-                                                        if transition_ok {
-                                                            *runtime.enabled.borrow_mut() = enabled;
-                                                        }
+                                                        Err(error) => report_error("taskbar:display-visibility", error),
                                                     }
                                                 }
                                             }
@@ -6829,8 +6752,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 if let Some(worker) = runtime.reveal_worker.borrow_mut().take() {
                                     let _ = worker.join();
                                 }
-                                let geometry =
-                                    taskbar_physical_geometry(&runtime.monitor, shell, rows);
+                                let Some(monitor) = runtime.current_monitor() else {
+                                    continue;
+                                };
+                                let geometry = taskbar_physical_geometry(&monitor, shell, rows);
                                 let _ = handle.update(app, |_, window, _| {
                                     if let Ok(raw) = hwnd(window)
                                         && move_owned_taskbar_client(
@@ -8136,17 +8061,56 @@ mod live_parity_tests {
             super::taskbar_geometry_updates(&topology.snapshot().monitors, &names, applied, false, 1)
         };
 
-        assert_eq!(updates(&topology, &mut applied), [None]);
+        let unchanged = updates(&topology, &mut applied)[0].clone().unwrap();
+        assert_eq!(unchanged.monitor, secondary);
+        assert_eq!(unchanged.placement, None);
         topology.remove(&secondary.device_name).unwrap();
         assert_eq!(updates(&topology, &mut applied), [None]);
         assert_eq!(applied, [None]);
-        topology.add(secondary.clone()).unwrap();
-        assert_eq!(updates(&topology, &mut applied), [Some(original)]);
-        assert_eq!(updates(&topology, &mut applied), [Some(original)]);
-        applied[0] = Some(original);
+        let runtime = super::TaskbarAutoHideRuntime {
+            monitor: std::sync::Arc::new(std::sync::Mutex::new(Some(secondary.clone()))),
+            state: std::rc::Rc::new(std::cell::RefCell::new(taskbar_ui::AutoHideState::Visible)),
+            enabled: Default::default(),
+            visibility_hold: std::rc::Rc::new(|| false),
+            fast_hidden: Default::default(),
+            fast_enabled: Default::default(),
+            fast_rows: Default::default(),
+            stop_reveal_worker: Default::default(),
+            reveal_worker: Default::default(),
+            restore_appbar: Default::default(),
+        };
+        super::apply_taskbar_monitor_update(&runtime, 0, None, &mut applied[0], &mut [], false)
+            .unwrap();
+        assert!(runtime.current_monitor().is_none());
+        let mut reconnected = secondary.clone();
+        reconnected.bounds.left = 1920;
+        reconnected.bounds.right = 3840;
+        reconnected.work_area.left = 1920;
+        reconnected.work_area.right = 3840;
+        let new_placement = taskbar_physical_geometry(&reconnected, false, 1);
+        topology.add(reconnected.clone()).unwrap();
+        for _ in 0..2 {
+            let restored = updates(&topology, &mut applied)[0].clone().unwrap();
+            assert_eq!(restored.monitor, reconnected);
+            assert_eq!(restored.placement, Some(new_placement));
+            assert!(super::apply_taskbar_monitor_update(
+                &runtime,
+                0,
+                Some(&restored),
+                &mut applied[0],
+                &mut [],
+                false,
+            ).is_err());
+            assert!(runtime.current_monitor().is_none());
+        }
+        applied[0] = Some(new_placement);
         topology.set_dpi(&secondary.device_name, 168, 168).unwrap();
-        let resized = updates(&topology, &mut applied)[0].unwrap();
-        assert_eq!((resized.left, resized.top, resized.height), (-1920, 970, 70));
+        let resized = updates(&topology, &mut applied)[0]
+            .as_ref()
+            .unwrap()
+            .placement
+            .unwrap();
+        assert_eq!((resized.left, resized.top, resized.height), (1920, 970, 70));
     }
 
     #[test]

@@ -69,7 +69,7 @@ const TASKBAR_RESIZE_SUBCLASS_ID: usize = 0x5253_5a45;
 static TASKBAR_AUTO_HIDE_REVEAL_MESSAGE: OnceLock<u32> = OnceLock::new();
 thread_local! {
     static TASKBAR_RESIZE_SESSIONS: RefCell<BTreeSet<isize>> = const { RefCell::new(BTreeSet::new()) };
-    static TASKBARS_HIDDEN_FOR_FULLSCREEN: RefCell<BTreeSet<isize>> = const { RefCell::new(BTreeSet::new()) };
+    static SUPPRESSED_TASKBARS: RefCell<BTreeSet<isize>> = const { RefCell::new(BTreeSet::new()) };
     static TASKBAR_DISPLAY_EVENTS: Cell<TaskbarDisplayEvents> =
         const { Cell::new(TaskbarDisplayEvents { geometry_changed: false, resumed: false }) };
 }
@@ -166,7 +166,7 @@ unsafe extern "system" fn taskbar_resize_subclass_proc(
         });
     }));
     if message == WM_NCDESTROY {
-        let _ = TASKBARS_HIDDEN_FOR_FULLSCREEN
+        let _ = SUPPRESSED_TASKBARS
             .try_with(|taskbars| taskbars.borrow_mut().remove(&(hwnd.0 as isize)));
         unsafe {
             let _ = RemoveWindowSubclass(hwnd, Some(taskbar_resize_subclass_proc), id);
@@ -997,10 +997,15 @@ fn read_foreground_fullscreen_monitor() -> Option<FullscreenMonitor> {
     }
 }
 
-/// Hide only the taskbar covered by the foreground fullscreen window.
-/// Its placement and z-order survive both transitions.
-pub fn reconcile_owned_taskbar_fullscreen(
+fn taskbar_is_suppressed(hwnd_identity: isize) -> bool {
+    SUPPRESSED_TASKBARS.with(|taskbars| taskbars.borrow().contains(&hwnd_identity))
+}
+
+/// Hides an owned taskbar while its display is disconnected or covered by the
+/// foreground fullscreen window. Visibility changes preserve placement and z-order.
+pub fn reconcile_owned_taskbar_visibility(
     hwnd_identity: isize,
+    monitor_attached: bool,
     fullscreen_monitor: Option<FullscreenMonitor>,
 ) -> Result<Option<bool>, String> {
     let hwnd = HWND(hwnd_identity as *mut c_void);
@@ -1011,17 +1016,17 @@ pub fn reconcile_owned_taskbar_fullscreen(
             || GetWindowThreadProcessId(hwnd, Some(&mut owner_pid)) == 0
             || owner_pid != GetCurrentProcessId()
         {
-            return Err("taskbar-fullscreen-hwnd-invalid-or-foreign".into());
+            return Err("taskbar-visibility-hwnd-invalid-or-foreign".into());
         }
-        let covered = fullscreen_monitor.is_some_and(|monitor| {
-            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).0 as isize == monitor.0
-        });
-        let was_covered = TASKBARS_HIDDEN_FOR_FULLSCREEN
-            .with(|taskbars| taskbars.borrow().contains(&hwnd_identity));
-        if covered == was_covered {
+        let hidden = !monitor_attached
+            || fullscreen_monitor.is_some_and(|monitor| {
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).0 as isize == monitor.0
+            });
+        let was_hidden = taskbar_is_suppressed(hwnd_identity);
+        if hidden == was_hidden && (!hidden || !IsWindowVisible(hwnd).as_bool()) {
             return Ok(None);
         }
-        let visibility = if covered {
+        let visibility = if hidden {
             SWP_HIDEWINDOW
         } else {
             SWP_SHOWWINDOW
@@ -1036,14 +1041,14 @@ pub fn reconcile_owned_taskbar_fullscreen(
             visibility | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
         )
         .map_err(|error| error.to_string())?;
-        TASKBARS_HIDDEN_FOR_FULLSCREEN.with(|taskbars| {
-            if covered {
+        SUPPRESSED_TASKBARS.with(|taskbars| {
+            if hidden {
                 taskbars.borrow_mut().insert(hwnd_identity);
             } else {
                 taskbars.borrow_mut().remove(&hwnd_identity);
             }
         });
-        Ok(Some(covered))
+        Ok(Some(hidden))
     }
 }
 
@@ -1142,9 +1147,7 @@ pub fn configure_and_show_taskbar_window(
 ) -> Result<(), String> {
     let hwnd = HWND(hwnd_identity as *mut c_void);
     let mut owner_pid = 0;
-    let covered =
-        TASKBARS_HIDDEN_FOR_FULLSCREEN.with(|taskbars| taskbars.borrow().contains(&hwnd_identity));
-    let (insert_after, flags) = if covered {
+    let (insert_after, flags) = if taskbar_is_suppressed(hwnd_identity) {
         (None, SWP_NOACTIVATE | SWP_NOZORDER)
     } else {
         (Some(HWND_TOPMOST), SWP_NOACTIVATE | SWP_SHOWWINDOW)
@@ -1418,7 +1421,7 @@ mod tests {
     }
 
     #[test]
-    fn owned_taskbar_fullscreen_visibility_preserves_bounds_and_monitor_scope() {
+    fn owned_taskbar_visibility_preserves_bounds_and_monitor_scope() {
         use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
 
         let hwnd = unsafe {
@@ -1450,7 +1453,7 @@ mod tests {
         let visible = || unsafe { IsWindowVisible(hwnd) }.as_bool();
         let original = bounds();
         assert_eq!(
-            reconcile_owned_taskbar_fullscreen(raw, Some(FullscreenMonitor(-1))).unwrap(),
+            reconcile_owned_taskbar_visibility(raw, true, Some(FullscreenMonitor(-1))).unwrap(),
             None
         );
         assert!(visible());
@@ -1458,7 +1461,7 @@ mod tests {
         assert!(!monitor.is_invalid());
         let covered = Some(FullscreenMonitor(monitor.0 as isize));
         assert_eq!(
-            reconcile_owned_taskbar_fullscreen(raw, covered).unwrap(),
+            reconcile_owned_taskbar_visibility(raw, true, covered).unwrap(),
             Some(true)
         );
         assert!(!visible());
@@ -1466,15 +1469,55 @@ mod tests {
         configure_and_show_taskbar_window(raw, 40, 40, 160, 40).unwrap();
         assert!(!visible());
         assert_eq!(
-            reconcile_owned_taskbar_fullscreen(raw, covered).unwrap(),
+            reconcile_owned_taskbar_visibility(raw, false, None).unwrap(),
+            None
+        );
+        assert!(!visible());
+        assert_eq!(
+            reconcile_owned_taskbar_visibility(raw, true, covered).unwrap(),
             None
         );
         assert_eq!(
-            reconcile_owned_taskbar_fullscreen(raw, None).unwrap(),
+            reconcile_owned_taskbar_visibility(raw, true, None).unwrap(),
             Some(false)
         );
         assert!(visible());
         assert_eq!(bounds(), original);
+        let foreground = unsafe { GetForegroundWindow() };
+        assert_eq!(
+            reconcile_owned_taskbar_visibility(raw, false, None).unwrap(),
+            Some(true)
+        );
+        assert!(!visible());
+        assert_eq!(bounds(), original);
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        }
+        .unwrap();
+        assert!(visible());
+        assert_eq!(
+            reconcile_owned_taskbar_visibility(raw, false, None).unwrap(),
+            Some(true)
+        );
+        move_owned_taskbar_client(raw, 70, 80, 150, 45).unwrap();
+        assert!(!visible());
+        let new_bounds = bounds();
+        assert_ne!(new_bounds, original);
+        assert_eq!(
+            reconcile_owned_taskbar_visibility(raw, true, None).unwrap(),
+            Some(false)
+        );
+        assert!(visible());
+        assert_eq!(bounds(), new_bounds);
+        assert_eq!(unsafe { GetForegroundWindow() }, foreground);
         unsafe { DestroyWindow(hwnd) }.unwrap();
     }
     use crate::common::ffi_boundary::CallbackFence;

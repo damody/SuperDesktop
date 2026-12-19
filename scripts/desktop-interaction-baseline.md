@@ -67,13 +67,19 @@ An owned taskbar window coalesces display, DPI, work-area, and resume messages
 until the next 50 ms foreground reconciliation tick. Resume triggers a full
 window inventory refresh. A two-second geometry reconciliation covers missed
 messages, and a failed geometry update retries after 500 ms. The last applied
-geometry is recorded only after the native move succeeds.
+geometry is recorded only after the native move succeeds. An existing taskbar
+is hidden when its display is missing from a successful topology snapshot.
+The taskbar stays hidden until it has been repositioned on the returning
+display. Its auto-hide worker uses the refreshed monitor geometry.
 
 The native subclass test uses a private window and sends synthetic display,
 work-area, and power messages to it. A separate virtual topology test removes
 and restores a secondary display, retries an unacknowledged geometry update,
-and checks the height after a DPI change. Physical hot-plug, actual sleep and
-resume, and creation of taskbars for newly attached displays remain separate
+and checks the height after a DPI change. The reconnect fixture moves the
+secondary display to the other side of the primary display. A native window
+test verifies that a suppressed taskbar stays hidden during repositioning and
+restores without changing foreground focus. Physical hot-plug, actual sleep and
+resume, and creation of taskbars for newly discovered displays remain separate
 checks.
 
 ## Preview notification refresh
