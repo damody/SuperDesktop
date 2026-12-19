@@ -6990,8 +6990,8 @@ mod live_parity_tests {
 
     #[test]
     fn owned_shell_shelves_minimized_windows_before_grouping_and_retains_task_models() {
-        let source = include_str!("surface_runtime.rs");
-        let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let source = include_str!("surface_runtime.rs").replace("\r\n", "\n");
+        let production = source.split("#[cfg(test)]").next().unwrap_or(&source);
         let visible = production
             .split("fn visible_tasks(")
             .nth(1)
