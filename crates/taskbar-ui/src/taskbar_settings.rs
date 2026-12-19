@@ -287,6 +287,7 @@ pub enum TaskbarContextCommand {
     OpenTaskManager,
     OpenTaskbarSettings,
     ReturnToDefaultExplorer,
+    ClosePreview,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -298,6 +299,7 @@ pub enum TaskbarContextEffect {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TaskbarContextModel {
     selected: usize,
+    preview: bool,
 }
 
 impl TaskbarContextModel {
@@ -320,8 +322,17 @@ impl TaskbarContextModel {
             (self.selected as i32 + delta).rem_euclid(Self::COMMANDS.len() as i32) as usize;
     }
 
+    fn commands(&self) -> [TaskbarContextCommand; Self::COMMANDS.len()] {
+        let mut commands = Self::COMMANDS;
+        if self.preview {
+            *commands.last_mut().expect("taskbar context has a session action") =
+                TaskbarContextCommand::ClosePreview;
+        }
+        commands
+    }
+
     pub fn activate(&self) -> TaskbarContextEffect {
-        TaskbarContextEffect::Command(Self::COMMANDS[self.selected])
+        TaskbarContextEffect::Command(self.commands()[self.selected])
     }
 }
 
@@ -375,6 +386,13 @@ impl TaskbarContextView {
     }
 }
 
+impl TaskbarContextView {
+    pub fn with_shell_mode(mut self, owns_shell: bool) -> Self {
+        self.model.preview = !owns_shell;
+        self
+    }
+}
+
 impl Render for TaskbarContextView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.focus(&self.focus, cx);
@@ -422,7 +440,7 @@ impl Render for TaskbarContextView {
                     cx.notify();
                 }),
             )
-            .children(TaskbarContextModel::COMMANDS.into_iter().enumerate().map(
+            .children(self.model.commands().into_iter().enumerate().map(
                 |(index, command)| {
                     let action = self.action.clone();
                     let dismiss = self.dismiss.clone();
@@ -440,6 +458,7 @@ impl Render for TaskbarContextView {
                         TaskbarContextCommand::OpenTaskManager => "▥",
                         TaskbarContextCommand::OpenTaskbarSettings => "⚙",
                         TaskbarContextCommand::ReturnToDefaultExplorer => "↩",
+                        TaskbarContextCommand::ClosePreview => "×",
                     };
                     let label = taskbar_context_label(command, self.search_mode, self.catalog);
                     let checked =
@@ -516,6 +535,7 @@ fn taskbar_context_label(
         TaskbarContextCommand::ReturnToDefaultExplorer => {
             catalog.t("desktop-context-return-explorer")
         }
+        TaskbarContextCommand::ClosePreview => catalog.t("desktop-context-close-preview"),
     }
 }
 
@@ -1509,6 +1529,18 @@ mod tests {
             TaskbarContextModel::COMMANDS[6],
             TaskbarContextCommand::ReturnToDefaultExplorer
         );
+    }
+
+    #[test]
+    fn preview_context_closes_the_preview_through_keyboard_and_pointer_commands() {
+        let mut model = TaskbarContextModel { preview: true, ..Default::default() };
+        model.move_selection(-1);
+        assert_eq!(
+            model.activate(),
+            TaskbarContextEffect::Command(TaskbarContextCommand::ClosePreview)
+        );
+        assert!(!model.commands().contains(&TaskbarContextCommand::ReturnToDefaultExplorer));
+        assert_eq!(model.commands().last(), Some(&TaskbarContextCommand::ClosePreview));
     }
 
     #[test]

@@ -4805,8 +4805,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         true
                     }
                 };
+                let owns_shell = shell;
                 let taskbar_bounds_mode =
-                    taskbar_uses_monitor_bounds(shell, explorer_shell_present_at_open);
+                    taskbar_uses_monitor_bounds(owns_shell, explorer_shell_present_at_open);
                 // Once Explorer is absent, every owned surface and worker must use the
                 // same physical monitor anchor as the taskbar itself. Mixing the raw
                 // preview flag with the effective taskbar mode creates a full native-
@@ -5739,7 +5740,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                             trace_action("taskbar:settings-opened");
                                                         }
                                                     }
-                                                    TaskbarContextCommand::ReturnToDefaultExplorer => {
+                                                    TaskbarContextCommand::ReturnToDefaultExplorer if owns_shell => {
                                                         match crate::restore_default_explorer_registration().and_then(|_| {
                                                             platform_win::common::explorer_recovery::recover_explorer_shell()
                                                                 .map(|_| ())
@@ -5755,6 +5756,12 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                             ),
                                                         }
                                                     }
+                                                    TaskbarContextCommand::ClosePreview if !owns_shell => {
+                                                        trace_action("taskbar:preview-closed");
+                                                        app.quit();
+                                                    }
+                                                    TaskbarContextCommand::ReturnToDefaultExplorer
+                                                    | TaskbarContextCommand::ClosePreview => {}
                                                 }),
                                                 Rc::new(move |window, _| {
                                                     window.remove_window();
@@ -5763,6 +5770,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 window,
                                                 cx,
                                             )
+                                            .with_shell_mode(owns_shell)
                                             .with_catalog(active_catalog)
                                         })
                                     },
