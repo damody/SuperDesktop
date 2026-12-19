@@ -11,6 +11,7 @@ mod launcher_calculation;
 mod layout;
 mod notification_area;
 mod notification_overflow;
+mod process_memory_view;
 mod show_desktop;
 mod start;
 mod start_search;

@@ -3638,8 +3638,8 @@ fn system_performance_options(monitor: &MonitorRecord, catalog: Catalog) -> Wind
     let work = &monitor.work_area;
     let work_width = (work.right - work.left) as f32 / scale;
     let work_height = (work.bottom - work.top) as f32 / scale;
-    let width = work_width.clamp(1.0, 420.0);
-    let height = work_height.clamp(1.0, 236.0);
+    let width = work_width.clamp(1.0, 650.0);
+    let height = work_height.clamp(1.0, 500.0);
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: point(
@@ -6427,10 +6427,13 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     let background = cx.background_executor().clone();
                     let application = cx.to_async();
                     cx.foreground_executor().spawn(async move {
+                        let _ = application.try_update(|app| {
+                            first.update(app, |view, _, cx| view.show_process_memory(cx))
+                        });
                         background.timer(Duration::from_millis(2400)).await;
                         let sampled = application.try_update(|app| {
-                            first.update(app, |view, window, _| {
-                                let available = view.has_measurements();
+                            first.update(app, |view, window, cx| {
+                                let available = view.has_measurements() && view.has_process_memory(cx);
                                 window.remove_window();
                                 available
                             })

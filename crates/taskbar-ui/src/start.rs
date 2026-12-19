@@ -743,8 +743,6 @@ fn start_scroll_area(
         .overflow_y_scroll()
         .scrollbar_width(scrollbar_width)
         .track_scroll(scroll);
-    let scroll = scroll.clone();
-    let drag = drag.clone();
     div()
         .relative()
         .flex()
@@ -752,8 +750,18 @@ fn start_scroll_area(
         .flex_1()
         .min_h_0()
         .child(viewport)
-        .child(
-            canvas(
+        .child(desktop_scrollbar(scroll, drag, tokens.hover, tokens.secondary_text))
+}
+
+pub(crate) fn desktop_scrollbar(
+    scroll: &ScrollHandle,
+    drag: &Rc<Cell<Option<Pixels>>>,
+    track_color: u32,
+    thumb_color: u32,
+) -> impl IntoElement {
+    let scroll = scroll.clone();
+    let drag = drag.clone();
+    canvas(
                 |_, _, _| (),
                 move |bounds, _, window, _| {
                     // The viewport preceding this overlay has already measured and clamped its scroll.
@@ -773,9 +781,9 @@ fn start_scroll_area(
                         origin: track.origin + point(px(2.0), px(geometry.thumb_top)),
                         size: size(px(8.0), px(geometry.thumb_height)),
                     };
-                    window.paint_quad(fill(track, rgb(tokens.hover)).corner_radii(px(6.0)));
+                    window.paint_quad(fill(track, rgb(track_color)).corner_radii(px(6.0)));
                     window.paint_quad(
-                        fill(thumb, rgb(tokens.secondary_text)).corner_radii(px(4.0)),
+                        fill(thumb, rgb(thumb_color)).corner_radii(px(4.0)),
                     );
 
                     let view = window.current_view();
@@ -828,8 +836,7 @@ fn start_scroll_area(
             .right_0()
             .top_0()
             .bottom_0()
-            .w(scrollbar_width),
-        )
+            .w(px(16.0))
 }
 
 pub struct StartActions {
