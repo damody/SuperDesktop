@@ -24,10 +24,13 @@ with `--subscribed-taskbar` to check initial delivery, idle traffic and clean
 shutdown. A separate Windows test creates, renames and destroys a private hidden
 window while checking that the inventory changes between full reconciliations.
 
-The host reconnect check runs the Windows provider as a private child, requests
-its shutdown, then waits for the production client to resubscribe. One run
-received a newer full snapshot 1,027 ms after disconnect, including the
-one-second restart delay. Set `SUPERDESKTOP_TEST_TASKBAR_HOST` to the absolute
+The host reconnect check runs the Windows provider as a private child, forcibly
+terminates it, then waits for the production client to resubscribe. A Windows 11
+build 26300 run received a replacement full snapshot 1,030 ms after disconnect,
+including the one-second restart delay. A regression test gives the replacement
+host an earlier wall-clock generation and confirms that its snapshot replaces
+the previous state. An idle probe on the same machine observed one subscription
+and zero updates across five seconds. Set `SUPERDESKTOP_TEST_TASKBAR_HOST` to the absolute
 path to the built `taskbar-state-host.exe` and run
 `cargo test -p superdesktop-app --lib real_host_resubscribes_after_disconnect -- --ignored --nocapture`.
 

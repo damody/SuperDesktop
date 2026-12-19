@@ -17,8 +17,15 @@ pub struct TaskbarStateClient {
     child: Option<Child>,
     input: Option<ChildStdin>,
     stream: Option<Arc<Mutex<SnapshotStream>>>,
+    connection_id: u64,
     retry_at: Instant,
     initial_deadline: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct TaskbarStateUpdate {
+    connection_id: u64,
+    snapshot: TaskbarStateSnapshot,
 }
 
 #[derive(Default)]
@@ -39,12 +46,13 @@ impl TaskbarStateClient {
             child: None,
             input: None,
             stream: None,
+            connection_id: 0,
             retry_at: Instant::now(),
             initial_deadline: None,
         })
     }
 
-    pub fn take_update(&mut self) -> Option<Result<TaskbarStateSnapshot, &'static str>> {
+    pub fn take_update(&mut self) -> Option<Result<TaskbarStateUpdate, &'static str>> {
         let now = Instant::now();
         if self.child.is_none() {
             if now < self.retry_at {
@@ -65,7 +73,10 @@ impl TaskbarStateClient {
             .unwrap_or((true, None));
         if !closed && let Some(snapshot) = snapshot {
             self.initial_deadline = None;
-            return Some(Ok(snapshot));
+            return Some(Ok(TaskbarStateUpdate {
+                connection_id: self.connection_id,
+                snapshot,
+            }));
         }
         if closed
             || self
@@ -81,6 +92,10 @@ impl TaskbarStateClient {
 
     fn start(&mut self) -> Result<(), &'static str> {
         self.retry_at = Instant::now() + Duration::from_secs(1);
+        let connection_id = self
+            .connection_id
+            .checked_add(1)
+            .ok_or("taskbar-state-connection-limit")?;
         if !self.executable.is_file() {
             return Err("taskbar-state-executable-missing");
         }
@@ -131,6 +146,7 @@ impl TaskbarStateClient {
         self.child = Some(child);
         self.input = Some(input);
         self.stream = Some(stream);
+        self.connection_id = connection_id;
         Ok(())
     }
 
@@ -163,23 +179,29 @@ impl Drop for TaskbarStateClient {
 
 #[derive(Default)]
 pub struct TaskbarStateReconciler {
+    connection_id: u64,
     host_generation: u64,
     snapshot_generation: u64,
     windows: BTreeMap<(isize, u32), TaskbarWindowState>,
 }
 
 impl TaskbarStateReconciler {
-    pub fn apply(&mut self, snapshot: TaskbarStateSnapshot) -> bool {
+    pub fn apply(&mut self, update: TaskbarStateUpdate) -> bool {
+        let TaskbarStateUpdate {
+            connection_id,
+            snapshot,
+        } = update;
+        // The pipe identifies the child. Its reported wall-clock generation can
+        // go backward when Windows corrects its clock between hosts.
         if snapshot.validate().is_err()
-            || snapshot.host_generation < self.host_generation
-            || (snapshot.host_generation == self.host_generation
-                && snapshot.snapshot_generation <= self.snapshot_generation)
+            || connection_id < self.connection_id
+            || (connection_id == self.connection_id
+                && (snapshot.host_generation != self.host_generation
+                    || snapshot.snapshot_generation <= self.snapshot_generation))
         {
             return false;
         }
-        if snapshot.host_generation != self.host_generation {
-            self.windows.clear();
-        }
+        self.connection_id = connection_id;
         self.host_generation = snapshot.host_generation;
         self.snapshot_generation = snapshot.snapshot_generation;
         self.windows = snapshot
@@ -216,8 +238,8 @@ mod tests {
         TaskbarAttentionState, TaskbarProgressState, TaskbarWindowIdentity,
     };
 
-    fn snapshot(host: u64, generation: u64) -> TaskbarStateSnapshot {
-        TaskbarStateSnapshot {
+    fn update(connection_id: u64, host: u64, generation: u64) -> TaskbarStateUpdate {
+        let snapshot = TaskbarStateSnapshot {
             host_generation: host,
             snapshot_generation: generation,
             windows: vec![TaskbarWindowState {
@@ -231,17 +253,25 @@ mod tests {
                 attention: TaskbarAttentionState::none(),
             }],
             overflowed: false,
+        };
+        TaskbarStateUpdate {
+            connection_id,
+            snapshot,
         }
     }
 
     #[test]
     fn reconciler_rejects_stale_and_clears_across_restart() {
         let mut reconciler = TaskbarStateReconciler::default();
-        assert!(reconciler.apply(snapshot(10, 2)));
-        assert!(!reconciler.apply(snapshot(10, 1)));
-        assert!(!reconciler.apply(snapshot(9, 99)));
-        assert!(reconciler.apply(snapshot(11, 1)));
+        assert!(reconciler.apply(update(1, 10, 2)));
+        assert!(!reconciler.apply(update(1, 10, 1)));
+        assert!(!reconciler.apply(update(1, 11, 99)));
+        let mut replacement = update(2, 9, 1);
+        replacement.snapshot.windows[0].identity.hwnd_identity = 12;
+        assert!(reconciler.apply(replacement));
+        assert!(!reconciler.apply(update(1, 10, 3)));
         assert_eq!(reconciler.windows().len(), 1);
+        assert!(reconciler.windows().contains_key(&(12, 4)));
         assert!(reconciler.provider_unavailable());
         assert!(!reconciler.provider_unavailable());
     }
@@ -267,7 +297,7 @@ mod tests {
     fn real_host_resubscribes_after_disconnect() {
         fn wait_for_update(
             client: &mut TaskbarStateClient,
-        ) -> Result<TaskbarStateSnapshot, &'static str> {
+        ) -> Result<TaskbarStateUpdate, &'static str> {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 if let Some(update) = client.take_update() {
@@ -285,24 +315,23 @@ mod tests {
         .expect("resolve real taskbar host");
         let initial = wait_for_update(&mut client).expect("initial subscribed snapshot");
         let initial_pid = client.child.as_ref().unwrap().id();
-        let input = client.input.as_mut().unwrap();
-        serde_json::to_writer(&mut *input, &TaskbarStateHostRequest::Shutdown).unwrap();
-        input.write_all(b"\n").unwrap();
-        input.flush().unwrap();
+        let child = client.child.as_mut().unwrap();
+        child.kill().expect("terminate test-owned taskbar host");
+        child.wait().expect("reap test-owned taskbar host");
         assert_eq!(
             wait_for_update(&mut client),
             Err("taskbar-state-stream-unavailable")
         );
 
         let mut reconciler = TaskbarStateReconciler::default();
-        let initial_generation = initial.host_generation;
+        let initial_connection = initial.connection_id;
         assert!(reconciler.apply(initial));
         reconciler.provider_unavailable();
         let disconnected = Instant::now();
         assert_eq!(client.take_update(), None);
         let next = wait_for_update(&mut client).expect("snapshot from replacement host");
         assert_ne!(client.child.as_ref().unwrap().id(), initial_pid);
-        assert!(next.host_generation > initial_generation);
+        assert!(next.connection_id > initial_connection);
         assert!(reconciler.apply(next));
         println!(
             "Replacement subscription delivered in {} ms after disconnect",

@@ -47,7 +47,7 @@ use shell_provider_protocol::{
     NotificationEventKind, NotificationHostResponse, NotificationMutation, ProviderRequest,
     ResponseBody, StatusAvailability, SystemStatusCommand,
     SystemStatusCommandRequest, SystemStatusHostRequest, SystemStatusHostResponse,
-    SystemStatusSnapshot, SystemStatusTerminalKind, TaskbarProgressKind, TaskbarStateSnapshot,
+    SystemStatusSnapshot, SystemStatusTerminalKind, TaskbarProgressKind,
     TaskbarWindowState, TerminalKind, reduce_group_progress,
 };
 use explorer_i18n::Catalog;
@@ -70,7 +70,7 @@ use crate::{
     notification_client::NotificationClient,
     provider_client::ProviderClient,
     status_client::{StatusReconciler, SystemStatusClient},
-    taskbar_state_client::{TaskbarStateClient, TaskbarStateReconciler},
+    taskbar_state_client::{TaskbarStateClient, TaskbarStateReconciler, TaskbarStateUpdate},
 };
 
 static NEXT_PROVIDER_REQUEST: AtomicU64 = AtomicU64::new(1);
@@ -133,7 +133,7 @@ struct AttentionRuntime {
 struct ProviderRefreshBatch {
     notification: Option<Result<NotificationHostResponse, String>>,
     status: Option<Result<SystemStatusHostResponse, String>>,
-    taskbar: Option<Result<TaskbarStateSnapshot, String>>,
+    taskbar: Option<Result<TaskbarStateUpdate, String>>,
 }
 
 impl AttentionRuntime {
@@ -6087,10 +6087,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             }
                             if let Some(result) = taskbar_result {
                                 match result {
-                                    Ok(snapshot) => {
+                                    Ok(update) => {
                                         refresh_taskbar_state_reconciler
                                             .borrow_mut()
-                                            .apply(snapshot);
+                                            .apply(update);
                                     }
                                     Err(_) => {
                                         refresh_taskbar_state_reconciler
