@@ -56,12 +56,13 @@ impl Render for NotificationOverflowView {
         if window.focused(cx).is_none() {
             window.focus(&self.focus, cx);
         }
-        let high_contrast = std::env::var("SUPERDESKTOP_THEME")
-            .is_ok_and(|value| value.eq_ignore_ascii_case("high-contrast"));
-        let panel_background = if high_contrast { 0x000000 } else { 0xf3f3f3 };
-        let panel_border = if high_contrast { 0xffffff } else { 0xd0d0d0 };
-        let hover_background = if high_contrast { 0x1a1a1a } else { 0xe7e7e7 };
-        let pressed_background = if high_contrast { 0x303030 } else { 0xdcdcdc };
+        use platform_win::common::appearance::DesktopAppearance;
+        let (panel_background, panel_border, text, hover_background, pressed_background) =
+            match crate::desktop_appearance(window.appearance()) {
+                DesktopAppearance::Light => (0xf3f3f3, 0xd0d0d0, 0x202020, 0xe7e7e7, 0xdcdcdc),
+                DesktopAppearance::Dark => (0x202020, 0x454545, 0xffffff, 0x323232, 0x3e3e3e),
+                DesktopAppearance::HighContrast => (0x000000, 0xffffff, 0xffffff, 0x1a1a1a, 0x303030),
+            };
         let empty = self.nodes.is_empty();
         let catalog = overflow_catalog();
         let dismiss = self.dismiss.clone();
@@ -78,6 +79,7 @@ impl Render for NotificationOverflowView {
             .border_1()
             .border_color(rgb(panel_border))
             .bg(rgb(panel_background))
+            .text_color(rgb(text))
             .shadow_lg()
             .flex()
             .flex_wrap()
@@ -180,7 +182,7 @@ mod tests {
             ".hover(move |style|",
             ".active(move |style|",
             ".focus_visible(move |style|",
-            "high-contrast",
+            "DesktopAppearance::HighContrast",
             ".w(px(24.))",
         ] {
             assert!(

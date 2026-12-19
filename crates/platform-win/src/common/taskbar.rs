@@ -42,14 +42,15 @@ use windows::Win32::{
             GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
             GetWindowTextW, GetWindowThreadProcessId, HTCLIENT, HTTOP, HWND_TOPMOST, IsIconic,
             IsWindow, IsWindowVisible, PBT_APMRESUMEAUTOMATIC, PostMessageW,
-            RegisterWindowMessageW, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_SETWORKAREA,
-            SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-            SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-            SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
-            ShowWindowAsync, WINDOWPLACEMENT, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
-            WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_POWERBROADCAST,
-            WM_SETTINGCHANGE, WM_SIZING, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WPF_SETMINPOSITION,
-            WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME, WindowFromPoint,
+            RegisterWindowMessageW, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_SETHIGHCONTRAST,
+            SPI_SETWORKAREA, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, SW_SHOWNOACTIVATE,
+            SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+            SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement,
+            SetWindowPos, ShowWindow, ShowWindowAsync, WINDOWPLACEMENT, WM_CLOSE, WM_DISPLAYCHANGE,
+            WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCDESTROY, WM_NCHITTEST,
+            WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_SIZING, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
+            WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WPF_SETMINPOSITION, WS_CAPTION,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME, WindowFromPoint,
         },
     },
 };
@@ -114,6 +115,12 @@ unsafe extern "system" fn taskbar_resize_subclass_proc(
     id: usize,
     ref_data: usize,
 ) -> LRESULT {
+    if matches!(message, WM_SYSCOLORCHANGE | WM_THEMECHANGED)
+        || (message == WM_SETTINGCHANGE
+            && (wparam.0 == 0 || wparam.0 == SPI_SETHIGHCONTRAST.0 as usize))
+    {
+        super::appearance::invalidate_system_appearance();
+    }
     let geometry_changed = matches!(message, WM_DISPLAYCHANGE | WM_DPICHANGED)
         || (message == WM_SETTINGCHANGE && wparam.0 == SPI_SETWORKAREA.0 as usize);
     let resumed = message == WM_POWERBROADCAST && wparam.0 == PBT_APMRESUMEAUTOMATIC as usize;
@@ -1509,16 +1516,21 @@ mod tests {
         .expect("create a private taskbar HWND");
         set_owned_taskbar_resizable(hwnd.0 as isize, false).expect("install production subclass");
         let _ = take_owned_taskbar_display_events();
+        let _ = super::super::appearance::take_system_appearance_change();
         let send = |message, value| {
             unsafe { SendMessageW(hwnd, message, Some(WPARAM(value)), Some(LPARAM(0))) };
         };
 
         send(WM_SETTINGCHANGE, 0);
+        send(WM_SYSCOLORCHANGE, 0);
+        assert!(super::super::appearance::take_system_appearance_change());
+        assert!(!super::super::appearance::take_system_appearance_change());
         assert_eq!(
             take_owned_taskbar_display_events(),
             TaskbarDisplayEvents::default()
         );
         send(WM_SETTINGCHANGE, SPI_SETWORKAREA.0 as usize);
+        assert!(!super::super::appearance::take_system_appearance_change());
         assert_eq!(
             take_owned_taskbar_display_events(),
             TaskbarDisplayEvents {

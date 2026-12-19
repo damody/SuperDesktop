@@ -1,6 +1,7 @@
 use std::{collections::BTreeSet, rc::Rc};
 
 use explorer_i18n::{AppLocale, Catalog, FluentArgs};
+use platform_win::common::appearance::DesktopAppearance;
 use gpui::{
     Context, FocusHandle, InteractiveElement, IntoElement, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Pixels, Render, ScrollHandle, StatefulInteractiveElement, Styled,
@@ -66,10 +67,10 @@ pub(crate) struct CommandSurfaceTokens {
 }
 
 impl CommandSurfaceTokens {
-    pub fn current() -> Self {
-        let theme = std::env::var("SUPERDESKTOP_THEME");
-        let high_contrast = theme.as_deref() == Ok("high-contrast");
-        let dark = theme.as_deref() == Ok("dark");
+    pub fn current(window: &Window) -> Self {
+        let theme = crate::desktop_appearance(window.appearance());
+        let high_contrast = theme == DesktopAppearance::HighContrast;
+        let dark = theme == DesktopAppearance::Dark;
         Self {
             background: if high_contrast {
                 0x000000
@@ -193,11 +194,11 @@ pub(crate) struct TaskbarSettingsTokens {
 }
 
 impl TaskbarSettingsTokens {
-    pub fn current() -> Self {
-        let theme = std::env::var("SUPERDESKTOP_THEME");
+    pub fn current(window: &Window) -> Self {
+        let theme = crate::desktop_appearance(window.appearance());
         Self::for_theme(
-            theme.as_deref() == Ok("dark"),
-            theme.as_deref() == Ok("high-contrast"),
+            theme == DesktopAppearance::Dark,
+            theme == DesktopAppearance::HighContrast,
         )
     }
 
@@ -373,7 +374,7 @@ impl TaskbarContextView {
 impl Render for TaskbarContextView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.focus(&self.focus, cx);
-        let tokens = CommandSurfaceTokens::current();
+        let tokens = CommandSurfaceTokens::current(window);
         let action_for_key = self.action.clone();
         let dismiss_for_key = self.dismiss.clone();
         div()
@@ -1153,7 +1154,7 @@ impl Render for TaskbarSettingsView {
         if window.focused(cx).is_none() {
             window.focus(&self.focus, cx);
         }
-        let tokens = TaskbarSettingsTokens::current();
+        let tokens = TaskbarSettingsTokens::current(window);
         let background = tokens.background;
         let card = tokens.card;
         let foreground = tokens.foreground;

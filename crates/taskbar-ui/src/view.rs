@@ -410,9 +410,9 @@ impl Render for TaskbarView {
             .collect::<Vec<_>>();
         let notification_area_reserved_width =
             visible_notifications.len() as f32 * WindowsGuiMetrics::STATUS_TARGET_SIZE + 32.0;
-        let theme = std::env::var("SUPERDESKTOP_THEME").ok();
-        let high_contrast = theme.as_deref() == Some("high-contrast");
-        let tokens = TaskbarChromeTokens::new(theme.as_deref());
+        let theme = crate::desktop_appearance(window.appearance());
+        let high_contrast = theme == platform_win::common::appearance::DesktopAppearance::HighContrast;
+        let tokens = TaskbarChromeTokens::new(Some(theme.as_str()));
         let catalog = live_desktop_catalog();
         let search_label = taskbar_search_label(catalog);
         let reduced_motion = std::env::var("SUPERDESKTOP_REDUCED_MOTION").as_deref() == Ok("1");
@@ -444,7 +444,7 @@ impl Render for TaskbarView {
         let start_color = if high_contrast {
             rgb(0xffff00)
         } else {
-            rgb(0x000000)
+            rgb(tokens.text)
         };
         if let Some(rendered) = self
             .callbacks

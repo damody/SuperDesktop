@@ -2,6 +2,7 @@
 
 pub mod admission;
 pub mod appbar_shell_hook;
+pub mod appearance;
 pub mod desktop;
 pub mod desktop_operations;
 pub mod elevation;

@@ -1,4 +1,7 @@
-use platform_win::common::monitor_dpi_start::{StartHostProbe, invoke_start_host_controlled};
+use platform_win::common::{
+    appearance::DesktopAppearance,
+    monitor_dpi_start::{StartHostProbe, invoke_start_host_controlled},
+};
 use shell_provider_protocol::{
     CommandDescriptor, SearchBatch, SearchProvider, SearchProviderState, SearchQuery, SearchResult,
     rank_search_results,
@@ -688,9 +691,9 @@ const START_PANEL_PADDING: f32 = 16.0;
 const START_BACK_HEADER_HEIGHT: f32 = 40.0;
 
 impl StartVisualTokens {
-    const fn new(high_contrast: bool) -> Self {
-        if high_contrast {
-            Self {
+    const fn new(appearance: DesktopAppearance) -> Self {
+        match appearance {
+            DesktopAppearance::HighContrast => Self {
                 panel: 0x000000,
                 text: 0xffffff,
                 secondary_text: 0xffffff,
@@ -700,9 +703,19 @@ impl StartVisualTokens {
                 pressed: 0x333333,
                 border: 0xffffff,
                 focus: 0xffff00,
-            }
-        } else {
-            Self {
+            },
+            DesktopAppearance::Dark => Self {
+                panel: 0x202020,
+                text: 0xffffff,
+                secondary_text: 0xcacaca,
+                surface: 0x2b2b2b,
+                subtle_surface: 0x303030,
+                hover: 0x393939,
+                pressed: 0x484848,
+                border: 0x454545,
+                focus: 0x60cdff,
+            },
+            DesktopAppearance::Light => Self {
                 panel: 0xf3f3f3,
                 text: 0x202020,
                 secondary_text: 0x616161,
@@ -712,7 +725,7 @@ impl StartVisualTokens {
                 pressed: 0xdadada,
                 border: 0xd2d2d2,
                 focus: 0x0067c0,
-            }
+            },
         }
     }
 }
@@ -1419,9 +1432,7 @@ impl StartView {
         } else {
             None
         };
-        let high_contrast = std::env::var("SUPERDESKTOP_THEME")
-            .is_ok_and(|value| value.eq_ignore_ascii_case("high-contrast"));
-        let tokens = StartVisualTokens::new(high_contrast);
+        let tokens = StartVisualTokens::new(crate::desktop_appearance(window.appearance()));
         let account_name =
             std::env::var("USERNAME").unwrap_or_else(|_| strings.user_fallback.clone());
         let account_initial = account_name.chars().next().unwrap_or('U').to_string();
@@ -1592,7 +1603,7 @@ impl StartView {
                                             this.flush_window_size(window);
                                             dismiss(window, cx);
                                         }))
-                                        .child(start_icon_tile(icon, result.category.clone(), 34.0))
+                                        .child(start_icon_tile(icon, result.category.clone(), 34.0, tokens))
                                         .child(
                                             div()
                                                 .w_full()
@@ -1649,7 +1660,7 @@ impl StartView {
                                             this.flush_window_size(window);
                                             dismiss(window, cx);
                                         }))
-                                        .child(start_icon_tile(icon, result.category.clone(), 32.0))
+                                        .child(start_icon_tile(icon, result.category.clone(), 32.0, tokens))
                                         .child(
                                             div().min_w_0().flex_1().child(result.title).when_some(
                                                 result.subtitle,
@@ -1702,7 +1713,7 @@ impl StartView {
                                                     .child(div().text_color(rgb(tokens.secondary_text)).child(count.to_string())))
                                                 .child(div().mt_1().flex().gap_2().children(apps.into_iter().map(|app| {
                                                     let icon = home_icons.get(&app.id).cloned().flatten();
-                                                    start_icon_tile(icon, app.category, 24.0)
+                                                    start_icon_tile(icon, app.category, 24.0, tokens)
                                                 })))
                                         }))
                                 )
@@ -1836,7 +1847,7 @@ impl StartView {
                                             this.flush_window_size(window);
                                             dismiss(window, cx);
                                         }))
-                                        .child(start_icon_tile(icon, result.category.clone(), 32.0))
+                                        .child(start_icon_tile(icon, result.category.clone(), 32.0, tokens))
                                         .child(
                                             div().min_w_0().flex_1().child(result.title).when_some(
                                                 subtitle,
@@ -2032,6 +2043,7 @@ fn start_icon_tile(
     icon: Option<Arc<RenderImage>>,
     category: SearchCategory,
     edge: f32,
+    tokens: StartVisualTokens,
 ) -> impl IntoElement {
     let fallback = match category {
         SearchCategory::Application => "APP",
@@ -2048,8 +2060,8 @@ fn start_icon_tile(
         .flex()
         .items_center()
         .justify_center()
-        .bg(rgb(0xe7eef8))
-        .text_color(rgb(0x245a9a))
+        .bg(rgb(tokens.subtle_surface))
+        .text_color(rgb(tokens.text))
         .text_size(px(9.))
         .when_some(icon, |element, icon| {
             element.child(
@@ -2610,10 +2622,13 @@ mod tests {
 
     #[test]
     fn start_visual_tokens_keep_high_contrast_geometry_distinct() {
-        let light = StartVisualTokens::new(false);
-        let contrast = StartVisualTokens::new(true);
+        let light = StartVisualTokens::new(DesktopAppearance::Light);
+        let dark = StartVisualTokens::new(DesktopAppearance::Dark);
+        let contrast = StartVisualTokens::new(DesktopAppearance::HighContrast);
         assert_ne!(light.panel, light.surface);
         assert_ne!(light.hover, light.pressed);
+        assert_ne!(dark.panel, light.panel);
+        assert_ne!(dark.text, light.text);
         assert_eq!(contrast.panel, 0x000000);
         assert_eq!(contrast.border, 0xffffff);
         assert_eq!(contrast.focus, 0xffff00);

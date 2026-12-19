@@ -115,7 +115,7 @@ impl AltTabView {
 
 impl Render for AltTabView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = preview_tokens();
+        let tokens = preview_tokens(window);
         let scale_factor = window.scale_factor();
         let page_start = self.selected / 12 * 12;
         let page_end = (page_start + 12).min(self.cards.len());
@@ -272,7 +272,7 @@ impl Render for TaskFlyoutView {
         let action_for_key = self.action.clone();
         let dismiss_for_key = self.dismiss.clone();
         let hover_action = self.hover.clone();
-        let tokens = preview_tokens();
+        let tokens = preview_tokens(window);
         let scale_factor = window.scale_factor();
         div()
             .id("task-group-flyout")
@@ -465,9 +465,10 @@ struct PreviewTokens {
     border: u32,
 }
 
-fn preview_tokens() -> PreviewTokens {
-    match std::env::var("SUPERDESKTOP_THEME").as_deref() {
-        Ok("dark") => PreviewTokens {
+fn preview_tokens(window: &Window) -> PreviewTokens {
+    use platform_win::common::appearance::DesktopAppearance;
+    match crate::desktop_appearance(window.appearance()) {
+        DesktopAppearance::Dark => PreviewTokens {
             panel: 0x202020,
             card: 0x2b2b2b,
             text: 0xffffff,
@@ -475,7 +476,7 @@ fn preview_tokens() -> PreviewTokens {
             focus: 0x60cdff,
             border: 0x454545,
         },
-        Ok("high-contrast") => PreviewTokens {
+        DesktopAppearance::HighContrast => PreviewTokens {
             panel: 0x000000,
             card: 0x000000,
             text: 0xffffff,
@@ -483,7 +484,7 @@ fn preview_tokens() -> PreviewTokens {
             focus: 0xffff00,
             border: 0xffffff,
         },
-        _ => PreviewTokens {
+        DesktopAppearance::Light => PreviewTokens {
             panel: 0xf3f3f3,
             card: 0xffffff,
             text: 0x202020,
@@ -914,7 +915,7 @@ impl Render for JumpListView {
                 Some((focus_index, group, index, command.clone(), first_in_group))
             })
             .collect::<Vec<_>>();
-        let tokens = CommandSurfaceTokens::current();
+        let tokens = CommandSurfaceTokens::current(window);
         div()
             .id("task-jump-list")
             .role(gpui::Role::Menu)

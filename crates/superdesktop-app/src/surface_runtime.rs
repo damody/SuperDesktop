@@ -3725,11 +3725,15 @@ fn fixed_label() -> String {
     live_desktop_catalog().t("desktop-superexplorer")
 }
 
-fn system_flyout_presentation(catalog: Catalog) -> SystemFlyoutPresentation {
-    let theme = match std::env::var("SUPERDESKTOP_THEME").as_deref() {
-        Ok("dark") => SystemFlyoutTheme::Dark,
-        Ok("high-contrast") => SystemFlyoutTheme::HighContrast,
-        _ => SystemFlyoutTheme::Light,
+fn system_flyout_presentation(
+    catalog: Catalog,
+    appearance: gpui::WindowAppearance,
+) -> SystemFlyoutPresentation {
+    use platform_win::common::appearance::DesktopAppearance;
+    let theme = match taskbar_ui::desktop_appearance(appearance) {
+        DesktopAppearance::Dark => SystemFlyoutTheme::Dark,
+        DesktopAppearance::HighContrast => SystemFlyoutTheme::HighContrast,
+        DesktopAppearance::Light => SystemFlyoutTheme::Light,
     };
     SystemFlyoutPresentation::new(theme, catalog)
 }
@@ -3893,6 +3897,13 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     gpui::Application::with_platform(Rc::new(platform))
         .with_quit_mode(gpui::QuitMode::Explicit)
         .run(move |cx: &mut App| {
+            {
+                let settings = persisted_settings.borrow();
+                platform_win::common::appearance::set_desktop_appearance_preferences(
+                    settings.theme,
+                    settings.accessibility.high_contrast,
+                );
+            }
             let alt_tab_window = Rc::new(RefCell::new(None::<gpui::WindowHandle<AltTabView>>));
             let alt_tab_monitor = snapshot
                 .monitors
@@ -5469,7 +5480,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let center_snapshot = Rc::clone(&notification_snapshot_for_center);
                                 let dismiss_slot =
                                     Rc::clone(&system_flyout_window_for_taskbar);
-                                let presentation = system_flyout_presentation(active_catalog);
+                                let presentation = system_flyout_presentation(active_catalog, app.window_appearance());
                                 let taskbar_rows =
                                     system_flyout_settings.borrow().taskbar.rows;
                                 let opened = app.open_window(
@@ -5722,9 +5733,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             if let Ok(locale) = std::env::var("SUPERDESKTOP_LOCALE") {
                 trace_action(&format!("locale:{locale}"));
             }
-            if let Ok(theme) = std::env::var("SUPERDESKTOP_THEME") {
-                trace_action(&format!("theme:{theme}"));
-            }
+            let appearance = taskbar_ui::desktop_appearance(cx.window_appearance());
+            trace_action(&format!("theme:{}", appearance.as_str()));
             if wallpaper.is_some() {
                 trace_action("wallpaper:loaded");
             }
@@ -5952,6 +5962,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             notification_tick = notification_tick.wrapping_add(1);
                             let now = Instant::now();
                             let display_events = take_owned_taskbar_display_events();
+                            let appearance_changed = platform_win::common::appearance::take_system_appearance_change();
                             if display_events.resumed {
                                 trace_action("taskbar:resumed");
                             }
@@ -6110,6 +6121,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             let current_system_snapshot =
                                 refresh_status_reconciler.borrow().snapshot().cloned();
                             if let Err(error) = refresh_app.try_update(|app| {
+                                if appearance_changed {
+                                    app.refresh_windows();
+                                }
                                 if let Some(action) = shell_hotkey_action {
                                     match action {
                                         ShellHotkeyAction::OpenExplorer => {}
@@ -6663,14 +6677,18 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         .as_ref()
                                         .map(|(_, handle)| *handle);
                                     if let Some(handle) = handle {
-                                        let updated = handle.update(app, |view, _, cx| {
+                                        let updated = handle.update(app, |view, window, cx| {
                                             let current_notifications =
                                                 refresh_notification_snapshot.borrow().clone();
-                                            if view.reconcile(
+                                            let updated_theme = appearance_changed && view.update_theme(
+                                                system_flyout_presentation(active_catalog, window.appearance()).theme,
+                                            );
+                                            let updated_status = view.reconcile(
                                                 current_system_snapshot.clone(),
                                                 current_status.clone(),
                                                 current_notifications,
-                                            ) {
+                                            );
+                                            if updated_theme || updated_status {
                                                 cx.notify();
                                             }
                                         });
@@ -8743,7 +8761,7 @@ mod live_parity_tests {
         let source = include_str!("surface_runtime.rs");
         let production = source.split("#[cfg(test)]").next().unwrap_or(source);
         for required in [
-            "system_flyout_presentation(active_catalog)",
+            "system_flyout_presentation(active_catalog, app.window_appearance())",
             "SystemFlyoutPresentation::new",
             "resolve_desktop_locale(",
             "system_flyout_geometry(",

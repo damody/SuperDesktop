@@ -86,7 +86,7 @@ fn label(command: SystemControlContextCommand, catalog: Catalog) -> String {
 impl Render for SystemControlContextView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.focus(&self.focus, cx);
-        let tokens = CommandSurfaceTokens::current();
+        let tokens = CommandSurfaceTokens::current(window);
         let catalog = context_catalog();
         let dismiss = self.dismiss.clone();
         div()

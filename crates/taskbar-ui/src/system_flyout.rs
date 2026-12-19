@@ -187,6 +187,12 @@ impl SystemFlyoutView {
         cx.notify();
     }
 
+    pub fn update_theme(&mut self, theme: SystemFlyoutTheme) -> bool {
+        let changed = self.presentation.theme != theme;
+        self.presentation.theme = theme;
+        changed
+    }
+
     pub fn reconcile(
         &mut self,
         snapshot: Option<SystemStatusSnapshot>,

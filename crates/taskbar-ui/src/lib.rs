@@ -90,3 +90,12 @@ pub use view::{
 pub use windows_metrics::WindowsGuiMetrics;
 
 pub const CRATE_ROLE: &str = "taskbar GPUI surface and window-management boundary";
+
+pub fn desktop_appearance(
+    appearance: gpui::WindowAppearance,
+) -> platform_win::common::appearance::DesktopAppearance {
+    platform_win::common::appearance::DesktopAppearance::current(matches!(
+        appearance,
+        gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+    ))
+}

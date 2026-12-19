@@ -555,7 +555,8 @@ impl Render for DesktopView {
         if let Some(action) = &self.rendered_action {
             action();
         }
-        let high_contrast = std::env::var("SUPERDESKTOP_THEME").as_deref() == Ok("high-contrast");
+        use platform_win::common::appearance::DesktopAppearance;
+        let high_contrast = DesktopAppearance::current(false) == DesktopAppearance::HighContrast;
         let background = if self.fallback_background {
             rgb(0x20242b)
         } else {
