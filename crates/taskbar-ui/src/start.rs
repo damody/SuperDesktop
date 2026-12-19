@@ -335,6 +335,7 @@ pub struct StartModel {
     pinned: Vec<SearchResult>,
     recent: Vec<SearchResult>,
     all_apps: Vec<SearchResult>,
+    application_order: Vec<(usize, StartAppCategory)>,
     batches: BTreeMap<SearchProvider, Vec<SearchResult>>,
     states: BTreeMap<SearchProvider, SearchProviderState>,
     calculation: Option<SearchResult>,
@@ -366,7 +367,7 @@ impl StartModel {
     pub fn show_all_apps(&mut self) {
         self.page = StartPage::AllApps;
         self.power_open = false;
-        self.focused_result = (!self.all_apps_results().is_empty()).then_some(0);
+        self.focused_result = (!self.application_order.is_empty()).then_some(0);
     }
 
     fn show_category(&mut self, category: StartAppCategory) {
@@ -389,9 +390,20 @@ impl StartModel {
         recent: Vec<SearchResult>,
         all_apps: Vec<SearchResult>,
     ) {
+        let mut application_order = all_apps
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.category == SearchCategory::Application)
+            .map(|(index, item)| (index, StartAppCategory::classify(item)))
+            .collect::<Vec<_>>();
+        application_order.sort_by_cached_key(|&(index, _)| {
+            let item = &all_apps[index];
+            (item.title.to_lowercase(), item.id.as_str())
+        });
         self.pinned = pinned;
         self.recent = recent;
         self.all_apps = all_apps;
+        self.application_order = application_order;
     }
 
     pub fn composition_changed(&mut self, value: impl Into<String>) {
@@ -481,9 +493,10 @@ impl StartModel {
                     .collect(),
                 StartPage::AllApps => self.all_apps_results(),
                 StartPage::Category(category) => self
-                    .all_apps_results()
-                    .into_iter()
-                    .filter(|app| StartAppCategory::classify(app) == category)
+                    .application_order
+                    .iter()
+                    .filter(|(_, group)| *group == category)
+                    .map(|&(index, _)| &self.all_apps[index])
                     .collect(),
             };
         }
@@ -544,27 +557,19 @@ impl StartModel {
     }
 
     pub fn all_apps_results(&self) -> Vec<&SearchResult> {
-        let mut apps = self
-            .all_apps
+        self.application_order
             .iter()
-            .filter(|item| item.category == shell_provider_protocol::SearchCategory::Application)
-            .collect::<Vec<_>>();
-        apps.sort_by(|left, right| {
-            left.title
-                .to_lowercase()
-                .cmp(&right.title.to_lowercase())
-                .then_with(|| left.id.cmp(&right.id))
-        });
-        apps
+            .map(|&(index, _)| &self.all_apps[index])
+            .collect()
     }
 
     fn application_groups(&self) -> BTreeMap<StartAppCategory, Vec<&SearchResult>> {
         let mut groups = BTreeMap::<_, Vec<_>>::new();
-        for app in self.all_apps_results() {
+        for &(index, category) in &self.application_order {
             groups
-                .entry(StartAppCategory::classify(app))
+                .entry(category)
                 .or_default()
-                .push(app);
+                .push(&self.all_apps[index]);
         }
         groups
     }
@@ -2680,6 +2685,34 @@ mod tests {
         assert_eq!(start.results().len(), 1);
         start.show_all_apps();
         assert_eq!(start.results().len(), 4);
+    }
+
+    #[test]
+    fn application_order_refreshes_when_the_catalog_changes() {
+        let terminal = result("terminal", "Windows Terminal");
+        let browser = result("browser", "Firefox");
+        let mut setting = result("display", "Display");
+        setting.category = SearchCategory::Setting;
+        let mut start = StartModel::default();
+        start.open();
+        start.set_catalogs(Vec::new(), Vec::new(), vec![terminal.clone(), setting.clone()]);
+        start.show_all_apps();
+        assert_eq!(start.results(), vec![&terminal]);
+
+        start.set_catalogs(
+            Vec::new(),
+            Vec::new(),
+            vec![setting.clone(), terminal.clone(), browser.clone()],
+        );
+        assert_eq!(start.results(), vec![&browser, &terminal]);
+        start.show_category(StartAppCategory::Development);
+        assert_eq!(start.results(), vec![&terminal]);
+
+        start.set_catalogs(Vec::new(), Vec::new(), vec![browser.clone(), setting]);
+        assert!(start.results().is_empty());
+        assert!(!start.application_groups().contains_key(&StartAppCategory::Development));
+        start.show_all_apps();
+        assert_eq!(start.results(), vec![&browser]);
     }
 
     #[test]
