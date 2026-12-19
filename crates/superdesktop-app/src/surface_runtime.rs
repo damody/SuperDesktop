@@ -89,6 +89,7 @@ fn run_start_search_verification(
     start_slot: Rc<RefCell<Option<gpui::WindowHandle<StartView>>>>,
     taskbar: gpui::WindowHandle<TaskbarView>,
     expected_folder: Option<String>,
+    expected_application: Option<String>,
 ) {
     let query = if expected_folder.is_some() { "下載" } else { "notepad.exe" };
     let expect_index = expected_folder.is_none()
@@ -127,6 +128,7 @@ fn run_start_search_verification(
             let deadline = started + Duration::from_secs(3);
             let mut local_seen = false;
             let mut index_seen = false;
+            let mut application_seen = expected_application.is_none();
             while Instant::now() < deadline {
                 let result = application.try_update(|app| {
                     start.update(app, |view, _, _| {
@@ -135,8 +137,14 @@ fn run_start_search_verification(
                             let found = results.iter().any(|result| {
                                 result.title == query && result.activation.id.0 == *expected
                             });
-                            return (found, false);
+                            return (found, false, false);
                         }
+                        let application = expected_application.as_ref().is_some_and(|expected| {
+                            results.iter().any(|result| {
+                                result.category == shell_provider_protocol::SearchCategory::Application
+                                    && result.activation.id.0 == *expected
+                            })
+                        });
                         let mut files = results.iter().filter(|result| {
                             result.category == shell_provider_protocol::SearchCategory::File
                         });
@@ -144,11 +152,11 @@ fn run_start_search_verification(
                             .clone()
                             .any(|result| result.title == "notepad.exe.fixture");
                         let indexed = files.any(|result| result.title.eq_ignore_ascii_case(query));
-                        (local, indexed)
+                        (local, indexed, application)
                     })
                     .ok()
                 });
-                let Ok(Some((local, indexed))) = result else {
+                let Ok(Some((local, indexed, application))) = result else {
                     report_error(diagnostic, "could not read results");
                     return;
                 };
@@ -177,13 +185,20 @@ fn run_start_search_verification(
                         started.elapsed().as_millis()
                     ));
                 }
-                if local_seen && index_seen {
+                if application && !application_seen {
+                    application_seen = true;
+                    trace_action(&format!(
+                        "start:application-result-ms:{}",
+                        started.elapsed().as_millis()
+                    ));
+                }
+                if local_seen && index_seen && application_seen {
                     trace_action("start:indexed-search-verification-complete");
                     return;
                 }
                 background.timer(Duration::from_millis(15)).await;
             }
-            if !expect_index && local_seen {
+            if !expect_index && local_seen && application_seen {
                 trace_action("start:indexed-search-verification-complete");
             } else {
                 report_error(diagnostic, "expected results did not arrive");
@@ -6531,7 +6546,21 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 if known_folder_verification && expected_folder.is_none() {
                     report_error("start:known-folder-verification", "fixture Downloads directory is missing");
                 } else {
-                    run_start_search_verification(cx, Rc::clone(&surface.start), surface.handle, expected_folder);
+                    let expected_application = indexed_search_verification
+                        .then(|| std::env::var_os("SUPERDESKTOP_VERIFICATION_APP_SHORTCUT"))
+                        .flatten();
+                    let application_command = expected_application
+                        .as_ref()
+                        .and_then(|path| PathBuf::from(path).canonicalize().ok())
+                        .and_then(|path| path.into_os_string().into_string().ok())
+                        .map(|path| format!("open:{path}"));
+                    if expected_application.is_some() && application_command.is_none() {
+                        report_error("start:indexed-search-verification", "fixture application shortcut is missing");
+                    } else {
+                        run_start_search_verification(
+                            cx, Rc::clone(&surface.start), surface.handle, expected_folder, application_command,
+                        );
+                    }
                 }
             }
             if monitor_discovery_verification

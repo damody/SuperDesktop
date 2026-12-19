@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$Executable,
     [string]$SuperExplorerPath,
-    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-indexed-start-' + [Guid]::NewGuid().ToString('N')))
+    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-indexed-start-' + [Guid]::NewGuid().ToString('N'))),
+    [switch]$VerifyApplication
 )
 
 Set-StrictMode -Version Latest
@@ -33,7 +34,14 @@ $runs = foreach ($scenario in @('indexed', 'index-unavailable')) {
         SUPERDESKTOP_VERIFICATION_SURFACE = 'start-indexed-search'
         SUPERDESKTOP_VERIFICATION_STATE_MATRIX = $null
         SUPERDESKTOP_VERIFICATION_NO_INDEX = $null
+        SUPERDESKTOP_VERIFICATION_APP_SHORTCUT = $null
         SUPERDESKTOP_ACTION_TRACE = $trace
+    }
+    if ($VerifyApplication) {
+        $programs = (New-Item -ItemType Directory -Path (Join-Path $directory 'Microsoft/Windows/Start Menu/Programs')).FullName
+        $shortcut = Join-Path $programs 'notepad.exe 測試工具.lnk'
+        New-Item -ItemType File -Path $shortcut | Out-Null
+        $environment.SUPERDESKTOP_VERIFICATION_APP_SHORTCUT = $shortcut
     }
     if ($scenario -eq 'index-unavailable') {
         $environment.ProgramData = $directory
@@ -53,13 +61,18 @@ $runs = foreach ($scenario in @('indexed', 'index-unavailable')) {
         }
         $local = [regex]::Match($events, 'start:local-result-ms:(\d+)')
         $indexed = [regex]::Match($events, 'start:indexed-result-ms:(\d+)')
+        $application = [regex]::Match($events, 'start:application-result-ms:(\d+)')
         if (!$local.Success -or ($indexed.Success -ne ($scenario -eq 'indexed'))) {
             throw "The preview did not record the expected result timings. See $trace."
+        }
+        if ($VerifyApplication -and !$application.Success) {
+            throw "The preview did not find the application shortcut. See $trace."
         }
         [ordered]@{
             scenario = $scenario
             localResultMs = [long]$local.Groups[1].Value
             indexedResultMs = if ($indexed.Success) { [long]$indexed.Groups[1].Value } else { $null }
+            applicationResultMs = if ($application.Success) { [long]$application.Groups[1].Value } else { $null }
             trace = $trace
         }
     } finally {

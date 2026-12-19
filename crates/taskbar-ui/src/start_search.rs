@@ -25,15 +25,17 @@ pub(crate) const SEARCH_DEBOUNCE: Duration = Duration::from_millis(50);
 pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(2);
 const KNOWN_FOLDER_TIMEOUT: Duration = Duration::from_millis(150);
 const INDEX_QUERY_TIMEOUT: Duration = Duration::from_millis(1400);
+const APPLICATION_CATALOG_LIMIT: usize = 240;
+const APPLICATION_CATALOG_LIFETIME: Duration = Duration::from_secs(30);
 
 type IndexedPaths = dyn Fn(&str, Instant, &AtomicBool) -> Vec<std::path::PathBuf> + Send + Sync;
+type ApplicationCatalog = Option<(Instant, Vec<SearchResult>)>;
 
 #[derive(Clone, Default)]
 pub struct StartSearch {
-    applications: Arc<Mutex<()>>,
+    applications: Arc<Mutex<ApplicationCatalog>>,
     files: Arc<Mutex<()>>,
     known_folders: Arc<Mutex<()>>,
-    catalog: Arc<Mutex<Option<(Instant, Vec<SearchResult>)>>>,
     settings_locale: Option<Catalog>,
     indexed_paths: Option<Arc<IndexedPaths>>,
     index_gate: Arc<Mutex<()>>,
@@ -223,13 +225,11 @@ impl StartSearch {
     }
 
     pub(crate) async fn application_catalog(&self) -> Vec<SearchResult> {
-        let mut catalog = self.catalog.lock().await;
-        if let Some((updated, apps)) = catalog.as_ref()
-            && updated.elapsed() < Duration::from_secs(30)
-        {
-            return apps.clone();
+        let mut catalog = self.applications.lock().await;
+        if let Some(apps) = fresh_application_catalog(&catalog) {
+            return apps.to_vec();
         }
-        let apps = discover_applications(&default_application_roots(), 240);
+        let apps = discover_applications(&default_application_roots(), APPLICATION_CATALOG_LIMIT);
         *catalog = Some((Instant::now(), apps.clone()));
         apps
     }
@@ -250,11 +250,8 @@ impl StartSearch {
                 results: Vec::new(),
             };
         }
-        let gate = match provider {
-            SearchProvider::Applications => Some(Arc::clone(&self.applications)),
-            SearchProvider::Files => Some(Arc::clone(&self.files)),
-            SearchProvider::Settings => None,
-        };
+        let applications = Arc::clone(&self.applications);
+        let files = Arc::clone(&self.files);
         let generation = query.generation;
         let settings_locale = self.settings_locale.unwrap_or(Catalog::new(AppLocale::En));
         let state = move || {
@@ -267,28 +264,34 @@ impl StartSearch {
             }
         };
         let work = background.spawn(async move {
-            // Each filesystem provider admits at most one active scan across
-            // Start windows. Waiting for a cancelled scan never blocks a worker.
-            let _scan = match gate.as_ref() {
-                Some(gate) => Some(gate.lock().await),
-                None => None,
+            let scan = || {
+                search_provider(&query, provider, || state() == SearchProviderState::Complete)
             };
-            let path =
-                if provider == SearchProvider::Files && state() == SearchProviderState::Complete {
-                    resolve_launcher_path(&query.text)
-                } else {
-                    None
-                };
-            let results = match path {
-                Some(path) => vec![path],
-                None if provider == SearchProvider::Settings => {
+            let results = match provider {
+                SearchProvider::Applications => {
+                    // The menu and application searches share a single directory scan.
+                    let catalog = applications.lock().await;
+                    if state() == SearchProviderState::Complete {
+                        fresh_application_catalog(&catalog)
+                            .and_then(|apps| cached_application_results(&query, apps))
+                            .unwrap_or_else(scan)
+                    } else {
+                        Vec::new()
+                    }
+                }
+                SearchProvider::Files => {
+                    let _scan = files.lock().await;
+                    if state() == SearchProviderState::Complete {
+                        resolve_launcher_path(&query.text).map_or_else(scan, |path| vec![path])
+                    } else {
+                        Vec::new()
+                    }
+                }
+                SearchProvider::Settings => {
                     let mut settings = localized_settings(&query.text, settings_locale);
                     settings.truncate(query.max_results);
                     settings
                 }
-                None => search_provider(&query, provider, || {
-                    state() == SearchProviderState::Complete
-                }),
             };
             let state = state();
             SearchBatch {
@@ -319,6 +322,40 @@ impl StartSearch {
             },
         }
     }
+}
+
+fn fresh_application_catalog(catalog: &ApplicationCatalog) -> Option<&[SearchResult]> {
+    let (updated, apps) = catalog.as_ref()?;
+    (updated.elapsed() < APPLICATION_CATALOG_LIFETIME).then_some(apps.as_slice())
+}
+
+fn cached_application_results(
+    query: &SearchQuery,
+    apps: &[SearchResult],
+) -> Option<Vec<SearchResult>> {
+    // A capped menu may omit matches. A miss can also be a newly installed app.
+    if apps.len() >= APPLICATION_CATALOG_LIMIT {
+        return None;
+    }
+    let needle = query.text.trim().to_lowercase();
+    let mut results = apps
+        .iter()
+        .filter(|app| {
+            app.activation
+                .id
+                .0
+                .strip_prefix("open:")
+                .and_then(|path| std::path::Path::new(path).file_name())
+                .is_some_and(|name| name.to_string_lossy().to_lowercase().contains(&needle))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if results.is_empty() {
+        return None;
+    }
+    rank_search_results(&query.text, &mut results, &Default::default());
+    results.truncate(query.max_results);
+    Some(results)
 }
 
 fn known_folder_title(query: &str, catalog: Catalog) -> Option<(&'static str, String)> {
@@ -375,6 +412,44 @@ mod tests {
     use super::*;
     use futures::{executor::block_on, pin_mut};
     use gpui::Platform;
+
+    #[test]
+    fn application_search_reuses_fresh_catalog_matches_and_preserves_shortcut_names() {
+        let platform = gpui_windows::WindowsPlatform::new(true).unwrap();
+        let background = platform.background_executor();
+        let search = StartSearch::default();
+        let mut app = settings_catalog().remove(0);
+        app.id = "path:c:\\fixture\\番茄 筆記.lnk".into();
+        app.title = "番茄 筆記".into();
+        app.category = shell_provider_protocol::SearchCategory::Application;
+        app.activation.id.0 = r"open:C:\fixture\番茄 筆記.lnk".into();
+        *search.applications.try_lock().unwrap() = Some((Instant::now(), vec![app.clone()]));
+
+        let query = Arc::new(SearchQuery {
+            generation: 8,
+            text: "筆記.LNK".into(),
+            max_results: 100,
+            providers: vec![SearchProvider::Applications],
+        });
+        let result = block_on(search.run(
+            Arc::clone(&query),
+            SearchProvider::Applications,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + SEARCH_TIMEOUT,
+            &background,
+        ));
+        assert_eq!(result.state, SearchProviderState::Complete);
+        assert_eq!(result.generation, 8);
+        assert_eq!(result.results.len(), 1);
+        assert_eq!(result.results[0].activation, app.activation);
+
+        let capped = vec![app.clone(); APPLICATION_CATALOG_LIMIT];
+        assert!(cached_application_results(&query, &capped).is_none());
+        let missing = SearchQuery { text: "new application".into(), ..(*query).clone() };
+        assert!(cached_application_results(&missing, std::slice::from_ref(&app)).is_none());
+        let expired = Some((Instant::now() - APPLICATION_CATALOG_LIFETIME, vec![app]));
+        assert!(fresh_application_catalog(&expired).is_none());
+    }
 
     #[test]
     fn known_folder_aliases_are_exact_and_use_the_search_language() {
