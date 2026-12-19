@@ -19,8 +19,15 @@ Include it in a release directory by passing `-SignedIdentityPackage` to
 ```powershell
 ./scripts/register-windows-identity-package.ps1 `
   -PackagePath <SuperDesktop.WindowsShell.msix> `
-  -InstallDirectory <SuperDesktop release directory>
+  -InstallDirectory <SuperDesktop release directory> `
+  -CertificatePath <SuperDesktop.WindowsShell.cer>
 ```
 
 The registration script rejects unsigned packages, mismatched publishers, and directories that
 do not contain `notification-area-host.exe`.
+
+In the NSIS installer, a healthy registration at the same version and
+installation path is reused. A staged payload replaces the files after
+backing up the previous ones. When a reported deployment failure changes the
+registration, the installer attempts to restore the previous identity and
+payload. An incomplete rollback retains the backup directory in the error.
