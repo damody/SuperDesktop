@@ -259,6 +259,7 @@ const fn setting_glyph(id: TaskbarSettingId) -> &'static str {
         TaskbarSettingId::LauncherShortcut => "⌨",
         TaskbarSettingId::Theme => "◐",
         TaskbarSettingId::HighContrast => "◩",
+        TaskbarSettingId::KeepWindowsDesktopInPreview => "▣",
         TaskbarSettingId::Widgets => "▦",
         TaskbarSettingId::PenMenu => "✎",
         TaskbarSettingId::TouchKeyboard => "⌨",
@@ -557,6 +558,7 @@ pub enum TaskbarSettingsSection {
 pub enum TaskbarSettingId {
     Search,
     LauncherShortcut,
+    KeepWindowsDesktopInPreview,
     Theme,
     HighContrast,
     TaskView,
@@ -584,6 +586,7 @@ impl TaskbarSettingId {
         matches!(
             self,
             Self::LauncherShortcut
+                | Self::KeepWindowsDesktopInPreview
                 | Self::HighContrast
                 | Self::TaskView
                 | Self::StartCategories
@@ -773,6 +776,15 @@ impl TaskbarSettingsModel {
                 "High contrast",
                 "Always use high contrast colors in SuperDesktop",
                 on_off(self.high_contrast),
+                true,
+                None,
+            ),
+            row(
+                TaskbarSettingId::KeepWindowsDesktopInPreview,
+                TaskbarSettingsSection::Appearance,
+                "Keep the Windows desktop in preview",
+                "Use Windows desktop icons and wallpaper when you next open the SuperDesktop preview",
+                on_off(s.keep_windows_desktop_in_preview),
                 true,
                 None,
             ),
@@ -972,6 +984,9 @@ impl TaskbarSettingsModel {
             TaskbarSettingId::LauncherShortcut => {
                 candidate.launcher_shortcut_enabled = !candidate.launcher_shortcut_enabled;
             }
+            TaskbarSettingId::KeepWindowsDesktopInPreview => {
+                candidate.keep_windows_desktop_in_preview = !candidate.keep_windows_desktop_in_preview;
+            }
             TaskbarSettingId::Labels => candidate.show_labels = !candidate.show_labels,
             TaskbarSettingId::CombineGroups => candidate.combine_groups = !candidate.combine_groups,
             TaskbarSettingId::Previews => candidate.previews_enabled = !candidate.previews_enabled,
@@ -1054,6 +1069,7 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
         TaskbarSettingId::TaskView => catalog.t("desktop-setting-task-view"),
         TaskbarSettingId::StartCategories => catalog.t("desktop-setting-start-categories"),
         TaskbarSettingId::LauncherShortcut => catalog.t("desktop-setting-launcher-shortcut"),
+        TaskbarSettingId::KeepWindowsDesktopInPreview => catalog.t("desktop-setting-keep-windows-desktop-preview"),
         TaskbarSettingId::Theme => catalog.t("desktop-setting-theme"),
         TaskbarSettingId::HighContrast => catalog.t("desktop-setting-high-contrast"),
         TaskbarSettingId::Widgets => catalog.t("desktop-setting-widgets"),
@@ -1078,6 +1094,7 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
         TaskbarSettingId::TaskView => catalog.t("desktop-setting-task-view-help"),
         TaskbarSettingId::StartCategories => catalog.t("desktop-setting-start-categories-help"),
         TaskbarSettingId::LauncherShortcut => catalog.t("desktop-setting-launcher-shortcut-help"),
+        TaskbarSettingId::KeepWindowsDesktopInPreview => catalog.t("desktop-setting-keep-windows-desktop-preview-help"),
         TaskbarSettingId::Theme => catalog.t("desktop-setting-theme-help"),
         TaskbarSettingId::HighContrast => catalog.t("desktop-setting-high-contrast-help"),
         TaskbarSettingId::Widgets => catalog.t("desktop-setting-widgets-help"),
@@ -1712,6 +1729,23 @@ mod tests {
         assert!(candidate.windows_on_current_monitor);
         model.apply_saved(candidate, 3);
         assert_eq!(model.activate(TaskbarSettingId::WindowsOnCurrentMonitor), None);
+    }
+
+    #[test]
+    fn preview_desktop_setting_preserves_other_settings_when_toggled() {
+        let mut settings = SettingsV1::default();
+        settings.taskbar.edge = TaskbarEdge::Top;
+        let mut model = TaskbarSettingsModel::new(settings.taskbar.clone(), settings.revision);
+        let id = TaskbarSettingId::KeepWindowsDesktopInPreview;
+        let row = model.rows().into_iter().find(|row| row.id == id).unwrap();
+        assert_eq!(localized_row(&row, Catalog::new(AppLocale::ZhTw)).0, "試用時保留 Windows 桌面");
+        assert!(!settings.taskbar.keep_windows_desktop_in_preview);
+        for enabled in [true, false] {
+            model.activate(id).unwrap().apply_to(&mut settings).unwrap();
+            assert_eq!(settings.taskbar.keep_windows_desktop_in_preview, enabled);
+            assert_eq!(settings.taskbar.edge, TaskbarEdge::Top);
+            model.apply_document(settings.clone());
+        }
     }
 
     #[test]

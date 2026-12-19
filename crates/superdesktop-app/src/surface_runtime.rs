@@ -4242,7 +4242,15 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     );
     let active_catalog = Catalog::new(active_locale);
     trace_action(&format!("locale:{}", active_locale.bcp47()));
-    let verification_surface = std::env::var("SUPERDESKTOP_VERIFICATION_SURFACE").ok();
+    let verification_surface = std::env::var("SUPERDESKTOP_VERIFICATION_SURFACE")
+        .ok()
+        .filter(|surface| !surface.is_empty());
+    let keep_windows_desktop = !shell
+        && verification_surface.is_none()
+        && persisted_settings.taskbar.keep_windows_desktop_in_preview;
+    if keep_windows_desktop {
+        trace_action("desktop:using-windows-desktop-in-preview");
+    }
     if verification_surface.is_some()
         && let Ok(rows) = std::env::var("SUPERDESKTOP_VERIFICATION_TASKBAR_ROWS")
         && let Ok(rows) = rows.parse::<u8>()
@@ -4265,7 +4273,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             persisted_settings.taskbar.all_monitors && persisted_settings.taskbar.windows_on_current_monitor,
         );
         visible_tasks(
-            snapshot_task_windows().map_err(|_| "task-window-snapshot")?,
+            snapshot_task_windows().map_err(|error| {
+                report_error("taskbar:initial-window-snapshot", error);
+                "task-window-snapshot"
+            })?,
             &persisted_settings.taskbar.pins,
             persisted_settings.taskbar.combine_groups,
             task_icon_edge.get(),
@@ -4276,10 +4287,14 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             task_window_monitor_name,
         )
     };
-    let wallpaper = std::env::var_os("SUPERDESKTOP_WALLPAPER_PATH")
-        .map(std::path::PathBuf::from)
-        .filter(|path| path.is_file())
-        .or_else(|| current_wallpaper_path().ok());
+    let wallpaper = if keep_windows_desktop {
+        None
+    } else {
+        std::env::var_os("SUPERDESKTOP_WALLPAPER_PATH")
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_file())
+            .or_else(|| current_wallpaper_path().ok())
+    };
     let auto_hide_verification = verification_surface.as_deref() == Some("taskbar-auto-hide");
     let idle_desktop_verification = verification_surface.as_deref() == Some("desktop-idle");
     let idle_taskbar_verification = verification_surface.as_deref() == Some("taskbar-idle");
@@ -4461,7 +4476,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 Rc::new(RefCell::new(None::<gpui::WindowHandle<TaskbarSettingsView>>));
             let init_error = Rc::new(RefCell::new(None::<&'static str>));
             for monitor in snapshot.monitors.clone() {
-                if !matches!(
+                if !keep_windows_desktop && !matches!(
                     verification_surface.as_deref(),
                     Some("taskbar" | "taskbar-auto-hide" | "taskbar-idle")
                 ) && !hidden_start_verification {
@@ -4707,6 +4722,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
 
             }
 
+            trace_action(&format!("desktop:owned-surfaces:{}", desktop_handles.len()));
             let live_taskbars = Rc::new(RefCell::new(Vec::<LiveTaskbar>::new()));
             let factory_leases = Rc::clone(&leases);
             let factory_settings_store = Rc::clone(&settings_store);
@@ -6362,6 +6378,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             {
                 *init_error.borrow_mut() = Some("taskbar-idle-no-taskbars");
             }
+            trace_action(&format!("taskbar:owned-surfaces:{}", live_taskbars.borrow().len()));
             if let Some(error) = init_error.borrow_mut().take() {
                 trace_action(&format!("taskbar:init-error:{error}"));
                 *terminal_for_app.borrow_mut() = Some(Err(error));

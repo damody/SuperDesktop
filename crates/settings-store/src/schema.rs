@@ -109,6 +109,7 @@ pub struct TaskbarSettings {
     pub windows_on_current_monitor: bool,
     pub search_mode: TaskbarSearchMode,
     pub launcher_shortcut_enabled: bool,
+    pub keep_windows_desktop_in_preview: bool,
     pub show_task_view: bool,
     pub start_categories: bool,
     pub alignment: TaskbarAlignment,
@@ -129,6 +130,7 @@ impl Default for TaskbarSettings {
             windows_on_current_monitor: false,
             search_mode: TaskbarSearchMode::Hidden,
             launcher_shortcut_enabled: false,
+            keep_windows_desktop_in_preview: false,
             show_task_view: true,
             start_categories: true,
             alignment: TaskbarAlignment::Left,
@@ -282,6 +284,8 @@ impl SettingsV1 {
                 take_bool(&mut taskbar, "start_categories").unwrap_or(true);
             settings.taskbar.launcher_shortcut_enabled =
                 take_bool(&mut taskbar, "launcher_shortcut_enabled").unwrap_or(false);
+            settings.taskbar.keep_windows_desktop_in_preview =
+                take_bool(&mut taskbar, "keep_windows_desktop_in_preview").unwrap_or(false);
             settings.taskbar.alignment = take_string(&mut taskbar, "alignment")
                 .and_then(|value| match value.as_str() {
                     "left" => Some(TaskbarAlignment::Left),
@@ -452,6 +456,10 @@ impl SettingsV1 {
                 (
                     "launcher_shortcut_enabled".into(),
                     Value::Bool(self.taskbar.launcher_shortcut_enabled),
+                ),
+                (
+                    "keep_windows_desktop_in_preview".into(),
+                    Value::Bool(self.taskbar.keep_windows_desktop_in_preview),
                 ),
                 (
                     "alignment".into(),
@@ -820,6 +828,7 @@ mod tests {
                 .settings;
         assert_eq!(defaults.taskbar.search_mode, TaskbarSearchMode::Hidden);
         assert!(!defaults.taskbar.launcher_shortcut_enabled);
+        assert!(!defaults.taskbar.keep_windows_desktop_in_preview);
         assert!(defaults.taskbar.show_task_view);
         assert_eq!(defaults.taskbar.alignment, TaskbarAlignment::Left);
         assert!(!defaults.taskbar.show_labels);
@@ -828,12 +837,13 @@ mod tests {
         assert_eq!(defaults.taskbar.edge, TaskbarEdge::Bottom);
 
         let configured = SettingsV1::decode(
-            r#"{"schema_version":1,"taskbar":{"rows":3,"locked":false,"auto_hide":true,"edge":"top","search_mode":"box","launcher_shortcut_enabled":true,"show_task_view":false,"alignment":"center","combine_groups":true}}"#,
+            r#"{"schema_version":1,"taskbar":{"rows":3,"locked":false,"auto_hide":true,"edge":"top","search_mode":"box","launcher_shortcut_enabled":true,"keep_windows_desktop_in_preview":true,"show_task_view":false,"alignment":"center","combine_groups":true}}"#,
         )
         .unwrap()
         .settings;
         assert_eq!(configured.taskbar.search_mode, TaskbarSearchMode::Box);
         assert!(configured.taskbar.launcher_shortcut_enabled);
+        assert!(configured.taskbar.keep_windows_desktop_in_preview);
         assert!(!configured.taskbar.show_task_view);
         assert_eq!(configured.taskbar.alignment, TaskbarAlignment::Center);
         assert!(!configured.taskbar.locked);
