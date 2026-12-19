@@ -1,5 +1,8 @@
 //! Bounded local providers for the owned SuperDesktop Start surface.
 
+mod packaged;
+pub use packaged::{activate_packaged_application, packaged_application_icon, packaged_applications};
+
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf, Prefix};

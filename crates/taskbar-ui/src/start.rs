@@ -33,7 +33,7 @@ use explorer_i18n::{AppLocale, Catalog};
 use crate::view::icon_render_image;
 use crate::{
     launcher_calculation::{COPY_CALCULATION_COMMAND, calculation_result},
-    start_search::{SEARCH_DEBOUNCE, SEARCH_TIMEOUT, StartSearch},
+    start_search::{SEARCH_DEBOUNCE, SEARCH_TIMEOUT, StartSearch, matching_packaged_apps},
     taskbar_settings::{
         SETTINGS_SCROLLBAR_TRACK_TOP, live_desktop_catalog, taskbar_settings_offset_for_thumb,
         taskbar_settings_scrollbar_geometry,
@@ -925,6 +925,7 @@ pub struct StartView {
     icon_load_active: bool,
     show_categories: bool,
     pending_catalog: Option<StartSnapshot>,
+    classic_catalog_ready: bool,
     resize_state: StartResizePersistence,
     resize_subscription: Option<Subscription>,
     activation_subscription: Option<Subscription>,
@@ -975,6 +976,7 @@ impl StartView {
             icon_load_active: false,
             show_categories: true,
             pending_catalog: None,
+            classic_catalog_ready: false,
             resize_state: StartResizePersistence::default(),
             resize_subscription: None,
             activation_subscription: None,
@@ -1032,7 +1034,9 @@ impl StartView {
         let search = self.search.clone();
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let (catalog, snapshot) = executor
+            let package_search = search.clone();
+            let packaged = executor.spawn(async move { package_search.packaged_catalog().await });
+            let catalog = executor
                 .spawn(async move {
                     let mut catalog = search.settings_catalog();
                     catalog.extend(search.application_catalog().await);
@@ -1044,17 +1048,56 @@ impl StartView {
                             catalog.push(item);
                         }
                     }
-                    (catalog, snapshot)
+                    catalog
                 })
                 .await;
             this.update(cx, |this, cx| {
                 let focused_id = this.model.focused_result().map(|result| result.id);
-                this.pending_catalog = None;
-                Self::apply_catalog(&mut this.model, catalog, &snapshot);
+                if let Some(snapshot) = &this.pending_catalog {
+                    Self::apply_catalog(&mut this.model, catalog, snapshot);
+                }
+                this.classic_catalog_ready = true;
                 if !this.model.query.trim().is_empty() || this.model.page != StartPage::Home {
                     this.model.reconcile_result_focus(focused_id);
                 }
                 on_ready();
+                cx.notify();
+            })
+            .ok();
+            let packaged = packaged.await;
+            this.update(cx, |this, cx| {
+                let Some(snapshot) = this.pending_catalog.take() else {
+                    return;
+                };
+                if !packaged.is_empty() {
+                    let focused_id = this.model.focused_result().map(|result| result.id);
+                    let provider = SearchProvider::Applications;
+                    if let Some(&state) = this.model.states.get(&provider) {
+                        let matches = matching_packaged_apps(&this.model.query, &packaged)
+                            .filter(|app| {
+                                !this.model.batches.get(&provider).is_some_and(|existing| {
+                                    existing.iter().any(|result| result.id == app.id)
+                                })
+                            })
+                            .take(100)
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        if !matches.is_empty() {
+                            this.model.accept_batch(SearchBatch {
+                                generation: this.model.generation,
+                                provider,
+                                state,
+                                results: matches,
+                            });
+                        }
+                    }
+                    let mut catalog = std::mem::take(&mut this.model.all_apps);
+                    catalog.extend(packaged);
+                    Self::apply_catalog(&mut this.model, catalog, &snapshot);
+                    if !this.model.query.trim().is_empty() || this.model.page != StartPage::Home {
+                        this.model.reconcile_result_focus(focused_id);
+                    }
+                }
                 cx.notify();
             })
             .ok();
@@ -1277,16 +1320,29 @@ impl StartView {
         }
         (self.activate)(&result.activation);
         self.model.record_recent(result);
+        self.persist_snapshot();
+    }
+
+    fn persist_snapshot(&mut self) {
         let mut snapshot = self.model.snapshot();
-        if let Some(pending) = &self.pending_catalog {
-            snapshot.initialized = pending.initialized;
-            snapshot.pinned_ids.clone_from(&pending.pinned_ids);
+        if let Some(pending) = &mut self.pending_catalog {
+            if self.classic_catalog_ready {
+                for id in pending.pinned_ids.iter().filter(|id| id.starts_with("packaged:")) {
+                    if !snapshot.pinned_ids.contains(id) {
+                        snapshot.pinned_ids.push(id.clone());
+                    }
+                }
+            } else {
+                snapshot.initialized = pending.initialized;
+                snapshot.pinned_ids.clone_from(&pending.pinned_ids);
+            }
             for recent in &pending.recent_ids {
                 if !snapshot.recent_ids.contains(recent) {
                     snapshot.recent_ids.push(recent.clone());
                 }
             }
             snapshot.recent_ids.truncate(20);
+            *pending = snapshot.clone();
         }
         (self.persist)(&snapshot);
     }
@@ -1308,7 +1364,7 @@ impl StartView {
             let pending = results
                 .iter()
                 .filter(|result| !self.icon_cache.contains_key(&result.id))
-                .filter_map(|result| Some((result.id.clone(), result_path(result)?.to_path_buf())))
+                .filter_map(|result| Some((result.id.clone(), StartIconSource::from_result(result)?)))
                 .take(12)
                 .collect::<BTreeMap<_, _>>();
             if !pending.is_empty() {
@@ -1319,17 +1375,7 @@ impl StartView {
                         .spawn(async move {
                             pending
                                 .into_iter()
-                                .map(|(id, path)| {
-                                    let icon = path
-                                        .exists()
-                                        .then(|| {
-                                            platform_win::common::icon::shell_icon_for_path(
-                                                &path, 32,
-                                            )
-                                        })
-                                        .flatten();
-                                    (id, icon)
-                                })
+                                .map(|(id, source)| (id, source.load()))
                                 .collect::<Vec<_>>()
                         })
                         .await;
@@ -1502,11 +1548,11 @@ impl StartView {
                         }
                         "p" if event.keystroke.modifiers.control => {
                             if let Some(result) = this.model.focused_result()
-                                && this.pending_catalog.is_none()
+                                && this.classic_catalog_ready
                                 && result.activation.id.0 != COPY_CALCULATION_COMMAND
                             {
                                 this.model.toggle_pin(result);
-                                (this.persist)(&this.model.snapshot());
+                                this.persist_snapshot();
                             }
                         }
                         "backspace" => {
@@ -1552,7 +1598,7 @@ impl StartView {
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .when(self.pending_catalog.is_some(), |element| {
+                        .when(!self.classic_catalog_ready, |element| {
                             element.child(div().text_size(px(12.)).child(catalog.t("desktop-start-loading-apps")))
                         })
                         .child(
@@ -2050,6 +2096,32 @@ fn result_path(result: &SearchResult) -> Option<&Path> {
         .or_else(|| activation.strip_prefix("folder:"))?;
     let path = Path::new(path);
     path.is_absolute().then_some(path)
+}
+
+enum StartIconSource {
+    File(std::path::PathBuf),
+    Packaged(String),
+}
+
+impl StartIconSource {
+    fn from_result(result: &SearchResult) -> Option<Self> {
+        if let Some(aumid) = result.activation.id.0.strip_prefix("packaged:") {
+            return Some(Self::Packaged(aumid.to_owned()));
+        }
+        result_path(result).map(|path| Self::File(path.to_path_buf()))
+    }
+
+    fn load(self) -> Option<shell_provider_protocol::IconData> {
+        match self {
+            Self::File(path) if path.exists() => {
+                platform_win::common::icon::shell_icon_for_path(&path, 32)
+            }
+            Self::Packaged(aumid) => {
+                platform_win::common::start_search::packaged_application_icon(&aumid, 32)
+            }
+            Self::File(_) => None,
+        }
+    }
 }
 
 fn reveal_command(result: &SearchResult) -> Option<CommandDescriptor> {

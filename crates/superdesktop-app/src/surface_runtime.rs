@@ -84,25 +84,27 @@ const DEFAULT_FLASH_EDGES: u8 = 14;
 
 const MAX_QUEUED_STATUS_COMMANDS: usize = 32;
 
+struct StartShortcutVerification {
+    query: String,
+    command: String,
+    marker: &'static str,
+}
+
 fn run_start_search_verification(
     cx: &App,
     start_slot: Rc<RefCell<Option<gpui::WindowHandle<StartView>>>>,
     taskbar: gpui::WindowHandle<TaskbarView>,
-    expected_folder: Option<String>,
+    shortcut: Option<StartShortcutVerification>,
     expected_application: Option<String>,
 ) {
-    let query = if expected_folder.is_some() { "下載" } else { "notepad.exe" };
-    let expect_index = expected_folder.is_none()
+    let expect_index = shortcut.is_none()
         && std::env::var_os("SUPERDESKTOP_VERIFICATION_NO_INDEX").is_none();
-    let diagnostic = if expected_folder.is_some() {
-        "start:known-folder-verification"
-    } else {
-        "start:indexed-search-verification"
-    };
+    let diagnostic = "start:search-verification";
     let application = cx.to_async();
     let background = cx.background_executor().clone();
     cx.foreground_executor()
         .spawn(async move {
+            let query = shortcut.as_ref().map_or("notepad.exe", |target| target.query.as_str());
             let opened = application.try_update(|app| {
                 let callback = taskbar
                     .update(app, |view, _, _| {
@@ -133,9 +135,9 @@ fn run_start_search_verification(
                 let result = application.try_update(|app| {
                     start.update(app, |view, _, _| {
                         let results = view.search_results();
-                        if let Some(expected) = &expected_folder {
+                        if let Some(target) = &shortcut {
                             let found = results.iter().any(|result| {
-                                result.title == query && result.activation.id.0 == *expected
+                                result.title == query && result.activation.id.0 == target.command
                             });
                             return (found, false, false);
                         }
@@ -172,9 +174,10 @@ fn run_start_search_verification(
                     ));
                 }
                 if local && !local_seen {
-                    if expected_folder.is_some() {
+                    if let Some(target) = &shortcut {
                         trace_action(&format!(
-                            "start:known-folder-result-ms:{}",
+                            "{}:{}",
+                            target.marker,
                             started.elapsed().as_millis()
                         ));
                         return;
@@ -1375,8 +1378,16 @@ fn send_notification_event(
     });
 }
 
-fn activate_start_command(command: &CommandDescriptor) {
+fn activate_start_command(command: &CommandDescriptor, executor: &gpui::BackgroundExecutor) {
     let id = command.id.0.as_str();
+    if let Some(aumid) = id.strip_prefix("packaged:") {
+        let aumid = aumid.to_owned();
+        executor.spawn(async move {
+            let launched = platform_win::common::start_search::activate_packaged_application(&aumid);
+            trace_action(if launched { "start:activation-succeeded" } else { "start:activation-rejected" });
+        }).detach();
+        return;
+    }
     if let Some(path) = id.strip_prefix("folder:") {
         launch_superexplorer_at(Some(Path::new(path)));
         return;
@@ -4326,11 +4337,14 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
         verification_surface.as_deref() == Some("start-indexed-search");
     let known_folder_verification =
         verification_surface.as_deref() == Some("start-known-folder");
+    let packaged_app_verification =
+        verification_surface.as_deref() == Some("start-packaged-application");
     let monitor_discovery_verification = verification_surface.as_deref() == Some("taskbar-hotplug");
     let performance_verification = verification_surface.as_deref() == Some("system-performance");
     let hidden_start_verification = start_latency_verification
         || indexed_search_verification
         || known_folder_verification
+        || packaged_app_verification
         || monitor_discovery_verification
         || performance_verification;
     let interactive = verification_surface.is_some()
@@ -5280,12 +5294,15 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     }
                                     let dismiss_slot = Rc::clone(&dismiss_slot);
                                     cx.new(move |cx| {
+                                        let activation_executor = cx.background_executor().clone();
                                         let mut view = StartView::new(
                                             catalog,
                                             snapshot.clone(),
                                             StartActions {
                                                 search,
-                                                activate: Rc::new(activate_start_command),
+                                                activate: Rc::new(move |command| {
+                                                    activate_start_command(command, &activation_executor);
+                                                }),
                                                 dismiss: Rc::new(move |window, _| {
                                                     window.remove_window();
                                                     *dismiss_slot.borrow_mut() = None;
@@ -6534,17 +6551,31 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 }
             }
 
-            if (indexed_search_verification || known_folder_verification)
+            if (indexed_search_verification || known_folder_verification || packaged_app_verification)
                 && let Some(surface) = live_taskbars.borrow().first()
             {
-                let expected_folder = known_folder_verification
-                    .then(|| std::env::var_os("USERPROFILE"))
-                    .flatten()
-                    .and_then(|profile| PathBuf::from(profile).join("Downloads").canonicalize().ok())
-                    .and_then(|path| path.into_os_string().into_string().ok())
-                    .map(|path| format!("folder:{path}"));
-                if known_folder_verification && expected_folder.is_none() {
-                    report_error("start:known-folder-verification", "fixture Downloads directory is missing");
+                let shortcut = if known_folder_verification {
+                    std::env::var_os("USERPROFILE")
+                        .and_then(|profile| PathBuf::from(profile).join("Downloads").canonicalize().ok())
+                        .and_then(|path| path.into_os_string().into_string().ok())
+                        .map(|path| StartShortcutVerification {
+                            query: "下載".into(),
+                            command: format!("folder:{path}"),
+                            marker: "start:known-folder-result-ms",
+                        })
+                } else if packaged_app_verification {
+                    std::env::var("SUPERDESKTOP_VERIFICATION_PACKAGED_NAME").ok().zip(
+                        std::env::var("SUPERDESKTOP_VERIFICATION_PACKAGED_AUMID").ok()
+                    ).map(|(query, aumid)| StartShortcutVerification {
+                        query,
+                        command: format!("packaged:{aumid}"),
+                        marker: "start:packaged-result-ms",
+                    })
+                } else {
+                    None
+                };
+                if (known_folder_verification || packaged_app_verification) && shortcut.is_none() {
+                    report_error("start:search-verification", "fixture shortcut is missing");
                 } else {
                     let expected_application = indexed_search_verification
                         .then(|| std::env::var_os("SUPERDESKTOP_VERIFICATION_APP_SHORTCUT"))
@@ -6558,7 +6589,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         report_error("start:indexed-search-verification", "fixture application shortcut is missing");
                     } else {
                         run_start_search_verification(
-                            cx, Rc::clone(&surface.start), surface.handle, expected_folder, application_command,
+                            cx, Rc::clone(&surface.start), surface.handle, shortcut, application_command,
                         );
                     }
                 }

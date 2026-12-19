@@ -14,7 +14,7 @@ use futures::{
 use gpui::BackgroundExecutor;
 use platform_win::common::start_search::{
     default_application_roots, discover_applications, indexed_launcher_result, known_launcher_folder,
-    resolve_launcher_path, search_provider, settings_catalog,
+    packaged_applications, resolve_launcher_path, search_provider, settings_catalog,
 };
 use shell_provider_protocol::{
     SearchBatch, SearchProvider, SearchProviderState, SearchQuery, SearchResult, Validate,
@@ -34,6 +34,7 @@ type ApplicationCatalog = Option<(Instant, Vec<SearchResult>)>;
 #[derive(Clone, Default)]
 pub struct StartSearch {
     applications: Arc<Mutex<ApplicationCatalog>>,
+    packaged: Arc<Mutex<ApplicationCatalog>>,
     files: Arc<Mutex<()>>,
     known_folders: Arc<Mutex<()>>,
     settings_locale: Option<Catalog>,
@@ -234,6 +235,16 @@ impl StartSearch {
         apps
     }
 
+    pub(crate) async fn packaged_catalog(&self) -> Vec<SearchResult> {
+        let mut catalog = self.packaged.lock().await;
+        if let Some(apps) = fresh_application_catalog(&catalog) {
+            return apps.to_vec();
+        }
+        let apps = packaged_applications();
+        *catalog = Some((Instant::now(), apps.clone()));
+        apps
+    }
+
     pub(crate) async fn run(
         &self,
         query: Arc<SearchQuery>,
@@ -251,6 +262,7 @@ impl StartSearch {
             };
         }
         let applications = Arc::clone(&self.applications);
+        let packaged = Arc::clone(&self.packaged);
         let files = Arc::clone(&self.files);
         let generation = query.generation;
         let settings_locale = self.settings_locale.unwrap_or(Catalog::new(AppLocale::En));
@@ -272,9 +284,17 @@ impl StartSearch {
                     // The menu and application searches share a single directory scan.
                     let catalog = applications.lock().await;
                     if state() == SearchProviderState::Complete {
-                        fresh_application_catalog(&catalog)
+                        let mut results = fresh_application_catalog(&catalog)
                             .and_then(|apps| cached_application_results(&query, apps))
-                            .unwrap_or_else(scan)
+                            .unwrap_or_else(scan);
+                        if let Some(packaged) = packaged.try_lock()
+                            && let Some(apps) = fresh_application_catalog(&packaged)
+                        {
+                            results.extend(matching_packaged_apps(&query.text, apps).cloned());
+                            rank_search_results(&query.text, &mut results, &Default::default());
+                            results.truncate(query.max_results);
+                        }
+                        results
                     } else {
                         Vec::new()
                     }
@@ -322,6 +342,16 @@ impl StartSearch {
             },
         }
     }
+}
+
+pub(crate) fn matching_packaged_apps<'a>(
+    query: &str,
+    apps: &'a [SearchResult],
+) -> impl Iterator<Item = &'a SearchResult> {
+    let needle = query.trim().to_lowercase();
+    apps.iter().filter(move |app| {
+        !needle.is_empty() && app.title.to_lowercase().contains(&needle)
+    })
 }
 
 fn fresh_application_catalog(catalog: &ApplicationCatalog) -> Option<&[SearchResult]> {

@@ -67,6 +67,7 @@ pub fn run_product_for(
             Ok("desktop-idle") => return Err("desktop-idle-requires-bounded-preview"),
             Ok("taskbar-idle") => return Err("taskbar-idle-requires-bounded-preview"),
             Ok("start-known-folder") => return Err("start-known-folder-requires-bounded-preview"),
+            Ok("start-packaged-application") => return Err("start-packaged-application-requires-bounded-preview"),
             Ok("start-latency" | "start-placement") => return Err("start-latency-requires-bounded-preview"),
             Ok("system-performance") => return Err("system-performance-requires-bounded-preview"),
             _ => {}

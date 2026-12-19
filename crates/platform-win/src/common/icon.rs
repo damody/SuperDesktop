@@ -295,7 +295,7 @@ fn borrowed_window_icon(hwnd: HWND, kind: u32) -> Option<HICON> {
     (delivered.0 != 0 && raw != 0).then_some(HICON(raw as *mut c_void))
 }
 
-fn icon_to_rgba(icon: HICON, edge: u32) -> Option<IconData> {
+pub(super) fn icon_to_rgba(icon: HICON, edge: u32) -> Option<IconData> {
     let edge = edge.clamp(1, MAX_ICON_EDGE);
     let byte_len = edge.checked_mul(edge)?.checked_mul(4)? as usize;
     let info = BITMAPINFO {
