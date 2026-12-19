@@ -2613,8 +2613,12 @@ fn verify_discovered_taskbar(
 
 impl TaskbarAutoHideRuntime {
     fn current_monitor(&self) -> Option<MonitorRecord> {
-        self.monitor.lock().ok()?.clone()
+        current_taskbar_monitor(&self.monitor)
     }
+}
+
+fn current_taskbar_monitor(monitor: &Mutex<Option<MonitorRecord>>) -> Option<MonitorRecord> {
+    monitor.lock().ok()?.clone()
 }
 
 fn reconcile_taskbar_auto_hide(
@@ -4584,8 +4588,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     Rc::new(RefCell::new(None::<gpui::WindowHandle<TaskFlyoutView>>));
                 let flyout_window_for_taskbar = Rc::clone(&flyout_window);
                 let flyout_window_for_hover = Rc::clone(&flyout_window);
-                let flyout_monitor = taskbar_monitor.clone();
-                let flyout_hover_monitor = taskbar_monitor.clone();
+                let flyout_monitor = Arc::clone(&auto_hide_monitor);
+                let flyout_hover_monitor = Arc::clone(&auto_hide_monitor);
                 let hover_preview_controller =
                     Rc::new(RefCell::new(HoverPreviewController::default()));
                 let hover_preview_for_click = Rc::clone(&hover_preview_controller);
@@ -4595,7 +4599,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let jump_list_window =
                     Rc::new(RefCell::new(None::<gpui::WindowHandle<JumpListView>>));
                 let jump_list_window_for_taskbar = Rc::clone(&jump_list_window);
-                let jump_list_monitor = taskbar_monitor.clone();
+                let jump_list_monitor = Arc::clone(&auto_hide_monitor);
                 let jump_list_provider = Rc::clone(&provider_client);
                 let jump_settings_store = Rc::clone(&settings_store);
                 let jump_settings_target = Rc::clone(&settings_target);
@@ -4603,7 +4607,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let task_view_window =
                     Rc::new(RefCell::new(None::<gpui::WindowHandle<TaskViewSurface>>));
                 let task_view_window_for_taskbar = Rc::clone(&task_view_window);
-                let task_view_monitor = taskbar_monitor.clone();
+                let task_view_monitor = Arc::clone(&auto_hide_monitor);
                 let notification_client_for_taskbar = Rc::clone(&notification_client);
                 let notification_client_for_overflow = Rc::clone(&notification_client);
                 let notification_client_for_center = Rc::clone(&notification_client);
@@ -4613,7 +4617,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 >));
                 let notification_overflow_window_for_taskbar =
                     Rc::clone(&notification_overflow_window);
-                let notification_overflow_monitor = taskbar_monitor.clone();
+                let notification_overflow_monitor = Arc::clone(&auto_hide_monitor);
                 let status_for_taskbar = Rc::clone(&status_reconciler);
                 let status_commands_for_taskbar = status_commands.clone();
                 let system_flyout_window = Rc::new(RefCell::new(None::<(
@@ -4622,7 +4626,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 )>));
                 let system_flyout_window_for_taskbar = Rc::clone(&system_flyout_window);
                 let system_flyout_window_for_context = Rc::clone(&system_flyout_window);
-                let system_flyout_monitor = taskbar_monitor.clone();
+                let system_flyout_monitor = Arc::clone(&auto_hide_monitor);
                 let system_flyout_settings = Rc::clone(&persisted_settings);
                 let system_flyout_status = Rc::clone(&status_reconciler);
                 let system_flyout_commands = status_commands.clone();
@@ -4636,13 +4640,13 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let system_context_window_for_taskbar = Rc::clone(&system_context_window);
                 let system_context_window_for_flyout = Rc::clone(&system_context_window);
                 let system_context_generation_for_taskbar = Rc::clone(&system_context_generation);
-                let system_context_monitor = taskbar_monitor.clone();
+                let system_context_monitor = Arc::clone(&auto_hide_monitor);
                 let system_context_settings = Rc::clone(&persisted_settings);
                 let system_context_commands = status_commands.clone();
                 let system_context_start = Rc::clone(&start_window);
                 let context_window_for_taskbar = Rc::clone(&taskbar_context_window);
                 let settings_window_for_context = Rc::clone(&taskbar_settings_window);
-                let context_monitor = taskbar_monitor.clone();
+                let context_monitor = Arc::clone(&auto_hide_monitor);
                 let context_settings_store = Rc::clone(&settings_store);
                 let context_settings_target = Rc::clone(&settings_target);
                 let context_persisted_settings = Rc::clone(&persisted_settings);
@@ -4939,7 +4943,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     }
                                     *start_window_for_taskbar.borrow_mut() = None;
                                 }
-                                let Some(start_monitor) = start_monitor.lock().ok().and_then(|monitor| monitor.clone()) else {
+                                let Some(start_monitor) = current_taskbar_monitor(&start_monitor) else {
                                     return;
                                 };
                                 let catalog = platform_win::common::start_search::settings_catalog();
@@ -5118,6 +5122,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     }
                                     *task_view_window_for_taskbar.borrow_mut() = None;
                                 }
+                                let Some(task_view_monitor) = current_taskbar_monitor(&task_view_monitor) else {
+                                    return;
+                                };
                                 let model = observed_task_view_model(active_catalog);
                                 let dismiss_slot = Rc::clone(&task_view_window_for_taskbar);
                                 let opened = app.open_window(
@@ -5156,6 +5163,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     );
                                     return;
                                 }
+                                let Some(flyout_monitor) = current_taskbar_monitor(&flyout_monitor) else {
+                                    return;
+                                };
                                 open_task_preview(
                                     stable_id,
                                     app,
@@ -5175,6 +5185,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     return;
                                 }
                                 if hovered {
+                                    let Some(flyout_hover_monitor) = current_taskbar_monitor(&flyout_hover_monitor) else {
+                                        return;
+                                    };
                                     trace_action("task-preview:hover-enter");
                                     let token = hover_preview_for_task
                                         .borrow_mut()
@@ -5184,7 +5197,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         stable_id.to_owned(),
                                         Rc::clone(&hover_preview_for_task),
                                         Rc::clone(&flyout_window_for_hover),
-                                        flyout_hover_monitor.clone(),
+                                        flyout_hover_monitor,
                                         true,
                                         taskbar_hwnd_for_hover.get(),
                                         Rc::clone(&active_preview_for_hover),
@@ -5227,6 +5240,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 }
                                 let invoke_minimized_shelf =
                                     Rc::clone(&minimized_shelf_for_jump_list);
+                                let Some(jump_list_monitor) = current_taskbar_monitor(&jump_list_monitor) else {
+                                    return;
+                                };
                                 let Ok(windows) = snapshot_task_windows() else {
                                     return;
                                 };
@@ -5397,7 +5413,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let context_slot = Rc::clone(&context_window_for_taskbar);
                                 let owner = Rc::clone(&settings_owner);
                                 let settings_slot = Rc::clone(&settings_window_for_context);
-                                let settings_monitor = context_monitor.clone();
+                                let settings_monitor = Arc::clone(&context_monitor);
+                                let Some(context_monitor) = current_taskbar_monitor(&context_monitor) else {
+                                    return;
+                                };
                                 let settings_store = Rc::clone(&context_settings_store);
                                 let settings_target = Rc::clone(&context_settings_target);
                                 let live_settings = Rc::clone(&context_persisted_settings);
@@ -5421,7 +5440,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         ));
                                         let dismiss_slot = Rc::clone(&context_slot);
                                         let settings_slot_for_action = Rc::clone(&settings_slot);
-                                        let monitor_for_action = settings_monitor.clone();
+                                        let monitor_for_action = Arc::clone(&settings_monitor);
                                         let store_for_action = Rc::clone(&settings_store);
                                         let target_for_action = Rc::clone(&settings_target);
                                         let live_for_action = Rc::clone(&live_settings);
@@ -5485,6 +5504,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                             }
                                                             *settings_slot_for_action.borrow_mut() = None;
                                                         }
+                                                        let Some(monitor_for_action) = current_taskbar_monitor(&monitor_for_action) else {
+                                                            return;
+                                                        };
                                                         let initial = live_for_action.borrow().clone();
                                                         let save_store = Rc::clone(&store_for_action);
                                                         let save_target = Rc::clone(&target_for_action);
@@ -5601,7 +5623,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 }
                             }),
                             resize_rows: Rc::new(move |rows, window, _| {
-                                let Some(taskbar_resize_monitor) = taskbar_resize_monitor.lock().ok().and_then(|monitor| monitor.clone()) else {
+                                let Some(taskbar_resize_monitor) = current_taskbar_monitor(&taskbar_resize_monitor) else {
                                     return false;
                                 };
                                 let rows = rows.clamp(1, 3);
@@ -5706,6 +5728,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     trace_action("notification:overflow-closed");
                                     return;
                                 }
+                                let Some(notification_overflow_monitor) = current_taskbar_monitor(&notification_overflow_monitor) else {
+                                    return;
+                                };
                                 let dismiss_slot =
                                     Rc::clone(&notification_overflow_window_for_taskbar);
                                 let event_client = Rc::clone(&notification_client_for_overflow);
@@ -5774,6 +5799,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         return;
                                     }
                                 }
+                                let Some(system_flyout_monitor) = current_taskbar_monitor(&system_flyout_monitor) else {
+                                    return;
+                                };
                                 if kind == SystemFlyoutKind::NetworkPower {
                                     apply_system_status_action(
                                         SystemStatusAction::RefreshWifi,
@@ -5903,6 +5931,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     let _ = handle.update(app, |_, window, _| window.remove_window());
                                     trace_action("status:flyout-dismissed-for-context");
                                 }
+                                let Some(system_context_monitor) = current_taskbar_monitor(&system_context_monitor) else {
+                                    return;
+                                };
                                 let generation = system_context_generation_for_taskbar
                                     .get()
                                     .saturating_add(1);
@@ -8310,6 +8341,10 @@ mod live_parity_tests {
         let reconnected_start = start_window_geometry(&reconnected, false, 1, TaskbarAlignment::Left);
         let reconnected_two_rows = start_window_geometry(&reconnected, false, 2, TaskbarAlignment::Left);
         assert!(original_start.left < 0.0 && reconnected_start.left > 0.0);
+        let anchor = gpui::point(gpui::px(24.0), gpui::px(0.0));
+        let (old_context, _, _, _) = super::taskbar_context_placement(&secondary, false, 1, anchor);
+        let (new_context, _, _, _) = super::taskbar_context_placement(&reconnected, false, 1, anchor);
+        assert!(old_context < 0.0 && new_context > 0.0);
         assert!(
             (reconnected_start.top + reconnected_start.height)
                 - (reconnected_two_rows.top + reconnected_two_rows.height)
