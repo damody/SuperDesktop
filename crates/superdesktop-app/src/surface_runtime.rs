@@ -17,8 +17,8 @@ use desktop_ui::{
     DesktopTransferStatus, DesktopView, MenuModel, TransferIntent, execute_desktop_operation,
 };
 use gpui::{
-    App, AppContext, Bounds, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, point, px, size,
+    App, AppContext, Bounds, EntityInputHandler, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowKind, WindowOptions, point, px, size,
 };
 use platform_win::common::{
     appbar_shell_hook::{
@@ -82,6 +82,93 @@ const HSHELL_FLASH: u32 = 0x8006;
 const DEFAULT_FLASH_EDGES: u8 = 14;
 
 const MAX_QUEUED_STATUS_COMMANDS: usize = 32;
+
+fn run_indexed_search_verification(
+    cx: &App,
+    start_slot: Rc<RefCell<Option<gpui::WindowHandle<StartView>>>>,
+    taskbar: gpui::WindowHandle<TaskbarView>,
+) {
+    let query = "notepad.exe";
+    let expect_index = std::env::var_os("SUPERDESKTOP_VERIFICATION_NO_INDEX").is_none();
+    let application = cx.to_async();
+    let background = cx.background_executor().clone();
+    cx.foreground_executor()
+        .spawn(async move {
+            let opened = application.try_update(|app| {
+                let callback = taskbar
+                    .update(app, |view, _, _| {
+                        view.callbacks
+                            .as_ref()
+                            .map(|callbacks| Rc::clone(&callbacks.start))
+                    })
+                    .ok()
+                    .flatten()?;
+                callback(LauncherInvocation::FocusSearch, app);
+                let start = (*start_slot.borrow())?;
+                start.update(app, |view, window, cx| {
+                    view.replace_text_in_range(None, query, window, cx);
+                })
+                .ok()?;
+                Some(start)
+            });
+            let Ok(Some(start)) = opened else {
+                report_error("start:indexed-search-verification", "could not enter query");
+                return;
+            };
+            let started = Instant::now();
+            let deadline = started + Duration::from_secs(3);
+            let mut local_seen = false;
+            while Instant::now() < deadline {
+                let result = application.try_update(|app| {
+                    start.update(app, |view, _, _| {
+                        let results = view.search_results();
+                        let mut files = results.iter().filter(|result| {
+                            result.category == shell_provider_protocol::SearchCategory::File
+                        });
+                        let local = files
+                            .clone()
+                            .any(|result| result.title == "notepad.exe.fixture");
+                        let indexed = files.any(|result| result.title.eq_ignore_ascii_case(query));
+                        (local, indexed)
+                    })
+                    .ok()
+                });
+                let Ok(Some((local, indexed))) = result else {
+                    report_error("start:indexed-search-verification", "could not read results");
+                    return;
+                };
+                if indexed {
+                    if expect_index && local_seen && local {
+                        trace_action(&format!(
+                            "start:indexed-result-ms:{}",
+                            started.elapsed().as_millis()
+                        ));
+                        trace_action("start:indexed-search-verification-complete");
+                    } else {
+                        report_error(
+                            "start:indexed-search-verification",
+                            "unexpected indexed result or delivery order",
+                        );
+                    }
+                    return;
+                }
+                if local && !local_seen {
+                    local_seen = true;
+                    trace_action(&format!(
+                        "start:local-result-ms:{}",
+                        started.elapsed().as_millis()
+                    ));
+                }
+                background.timer(Duration::from_millis(15)).await;
+            }
+            if !expect_index && local_seen {
+                trace_action("start:indexed-search-verification-complete");
+            } else {
+                report_error("start:indexed-search-verification", "expected results did not arrive");
+            }
+        })
+        .detach();
+}
 
 #[derive(Clone)]
 struct SystemStatusCommands {
@@ -3804,10 +3891,13 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     let auto_hide_verification = verification_surface.as_deref() == Some("taskbar-auto-hide");
     let idle_desktop_verification = verification_surface.as_deref() == Some("desktop-idle");
     let start_latency_verification = verification_surface.as_deref() == Some("start-latency");
+    let indexed_search_verification =
+        verification_surface.as_deref() == Some("start-indexed-search");
+    let hidden_start_verification = start_latency_verification || indexed_search_verification;
     let interactive = verification_surface.is_some()
         && !auto_hide_verification
         && !idle_desktop_verification
-        && !start_latency_verification;
+        && !hidden_start_verification;
     let desktop_namespace = Rc::new(RefCell::new(DesktopNamespaceRuntime::default()));
     let desktop_operations = Rc::new(RefCell::new(DesktopOperationController::default()));
     let desktop_transfers = ProductionTransferRuntime::default();
@@ -3962,6 +4052,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             ));
             let mut desktop_handles = Vec::new();
             let mut taskbar_handles = Vec::new();
+            let mut verification_start_window = None;
             let mut taskbar_monitor_names = Vec::new();
             let mut shell_show_desktop_sessions = Vec::new();
             let mut taskbar_auto_hide = Vec::<TaskbarAutoHideRuntime>::new();
@@ -3976,8 +4067,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             for monitor in snapshot.monitors.clone() {
                 if !matches!(
                     verification_surface.as_deref(),
-                    Some("taskbar" | "taskbar-auto-hide" | "start-latency")
-                ) {
+                    Some("taskbar" | "taskbar-auto-hide")
+                ) && !hidden_start_verification {
                     let desktop_monitor = monitor.clone();
                     let desktop_wallpaper = wallpaper.clone();
                     let desktop_error = Rc::clone(&init_error);
@@ -4250,6 +4341,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let auto_hide_worker_handle =
                     Rc::new(RefCell::new(None::<std::thread::JoinHandle<()>>));
                 let start_window = Rc::new(RefCell::new(None::<gpui::WindowHandle<StartView>>));
+                if indexed_search_verification {
+                    verification_start_window = Some(Rc::clone(&start_window));
+                }
                 let start_window_for_taskbar = Rc::clone(&start_window);
                 let start_window_for_status = Rc::clone(&start_window);
                 let show_desktop_session = Rc::new(RefCell::new(ShowDesktopSession::default()));
@@ -4371,7 +4465,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     taskbar_bounds_mode,
                     production_taskbar_settings.rows,
                 );
-                if start_latency_verification {
+                if hidden_start_verification {
                     taskbar_options.show = false;
                     taskbar_options.focus = false;
                 }
@@ -4418,7 +4512,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         true
                     });
                     let configured = hwnd(window).and_then(|value| {
-                        if start_latency_verification {
+                        if hidden_start_verification {
                             return Ok(());
                         }
                         let mut lease = ControlledShellCapability::attach_controlled_window(value)
@@ -4666,12 +4760,12 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     start_width,
                                     start_height,
                                 );
-                                if start_latency_verification {
+                                if hidden_start_verification {
                                     options.show = false;
                                     options.focus = false;
                                 }
                                 let opened = app.open_window(options, move |window, cx| {
-                                    if !start_latency_verification {
+                                    if !hidden_start_verification {
                                         window.activate_window();
                                     }
                                     let dismiss_slot = Rc::clone(&dismiss_slot);
@@ -5681,7 +5775,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     return;
                 };
                 *taskbar_for_settings.borrow_mut() = Some(taskbar);
-                if start_latency_verification {
+                if hidden_start_verification {
                     taskbar_handles.push(taskbar);
                     break;
                 }
@@ -5764,6 +5858,13 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         trace_action("start:latency-verification-complete");
                     })
                     .detach();
+            }
+
+            if let (Some(start), Some(taskbar)) = (
+                verification_start_window,
+                taskbar_handles.first().copied(),
+            ) {
+                run_indexed_search_verification(cx, start, taskbar);
             }
 
             let transfer_handles = desktop_handles.clone();
@@ -5873,7 +5974,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             let refresh_handles = taskbar_handles.clone();
             let refresh_monitor_names = taskbar_monitor_names.clone();
             let refresh_show_desktop_sessions = shell_show_desktop_sessions.clone();
-            if !refresh_handles.is_empty() && !state_matrix && !start_latency_verification {
+            if !refresh_handles.is_empty() && !state_matrix && !hidden_start_verification {
                 let refresh_background = cx.background_executor().clone();
                 let refresh_foreground = cx.foreground_executor().clone();
                 let refresh_app = cx.to_async();

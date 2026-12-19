@@ -933,6 +933,10 @@ impl Drop for ActiveSearch {
 }
 
 impl StartView {
+    pub fn search_results(&self) -> Vec<&SearchResult> {
+        self.model.results()
+    }
+
     pub fn new(
         catalogs: Vec<SearchResult>,
         snapshot: StartSnapshot,

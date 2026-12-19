@@ -50,6 +50,17 @@ Each configuration used seven requests per build. The separate Start UI
 debounce and rendering are outside this timing. The JSON pair is under
 `target/folder-search-compare-7768d015cbeb4617af979a071e4119ff`.
 
+Run `scripts/verify-start-indexed-search.ps1` with the release SuperDesktop
+executable and SuperExplorer executable. Both runs use a hidden taskbar and Start
+window with a private user profile. The fixture invokes the production launcher
+callback and commits text through Start's input handler. The ready system-volume
+index delivered local results after 72–75 ms and indexed results after 804–845 ms
+across two runs. With the index absent, local results arrived in 69–79 ms. These timings are from
+committed input to observation in the Start view and include the 50 ms debounce
+and a polling interval of up to 15 ms. Reports are under
+`target/start-indexed-verification-92b51891de764a27a3b32308db74f18c` and
+`target/start-indexed-verification-cbe9237444f046dc9602e3f2ce22a2e6`.
+
 ### Taskbar display and resume events
 
 An owned taskbar window coalesces display, DPI, work-area, and resume messages
