@@ -2497,6 +2497,120 @@ struct TaskbarAutoHideRuntime {
     restore_appbar: Rc<Cell<bool>>,
 }
 
+struct LiveTaskbar {
+    monitor_name: String,
+    handle: gpui::WindowHandle<TaskbarView>,
+    auto_hide: Option<TaskbarAutoHideRuntime>,
+    start: Rc<RefCell<Option<gpui::WindowHandle<StartView>>>>,
+    show_desktop: Rc<RefCell<ShowDesktopSession>>,
+    system_flyout: Rc<RefCell<Option<(SystemFlyoutKind, gpui::WindowHandle<SystemFlyoutView>)>>>,
+}
+
+impl LiveTaskbar {
+    fn is_attached(&self) -> bool {
+        self.auto_hide.as_ref().is_some_and(|runtime| {
+            runtime.monitor.lock().is_ok_and(|monitor| monitor.is_some())
+        })
+    }
+}
+
+fn admitted_taskbar_monitors(monitors: Vec<MonitorRecord>, all_monitors: bool) -> Vec<MonitorRecord> {
+    monitors
+        .into_iter()
+        .filter(|monitor| all_monitors || monitor.primary)
+        .collect()
+}
+
+type OpenTaskbar = dyn Fn(&mut App, MonitorRecord, Vec<AccessibleTask>, bool)
+    -> Result<LiveTaskbar, &'static str>;
+
+fn open_discovered_taskbars(
+    app: &mut App,
+    taskbars: &RefCell<Vec<LiveTaskbar>>,
+    monitors: &[MonitorRecord],
+    tasks: &[AccessibleTask],
+    open: &OpenTaskbar,
+) {
+    for monitor in monitors {
+        if taskbars
+            .borrow()
+            .iter()
+            .any(|surface| surface.monitor_name == monitor.device_name)
+        {
+            continue;
+        }
+        match open(app, monitor.clone(), tasks.to_vec(), false) {
+            Ok(surface) => {
+                taskbars.borrow_mut().push(surface);
+                trace_action("taskbar:monitor-discovered");
+            }
+            Err(error) => report_error("taskbar:monitor-open", error),
+        }
+    }
+}
+
+fn verify_discovered_taskbar(
+    app: &mut App,
+    taskbars: &RefCell<Vec<LiveTaskbar>>,
+    primary: &MonitorRecord,
+    tasks: &[AccessibleTask],
+    open: &OpenTaskbar,
+) -> Result<(), &'static str> {
+    let first = taskbars
+        .borrow()
+        .first()
+        .map(|surface| surface.handle)
+        .ok_or("taskbar fixture has no primary surface")?;
+    let mut secondary = primary.clone();
+    secondary.primary = false;
+    secondary.device_name = "virtual-hotplug-secondary".into();
+    let width = primary.bounds.right - primary.bounds.left;
+    secondary.bounds.left += width;
+    secondary.bounds.right += width;
+    secondary.work_area.left += width;
+    secondary.work_area.right += width;
+    let displays = vec![primary.clone(), secondary];
+
+    let primary_only = admitted_taskbar_monitors(displays.clone(), false);
+    open_discovered_taskbars(app, taskbars, &primary_only, tasks, open);
+    if taskbars.borrow().len() != 1 {
+        return Err("primary-only discovery created an extra taskbar");
+    }
+
+    let monitors = admitted_taskbar_monitors(displays, true);
+    open_discovered_taskbars(app, taskbars, &monitors, tasks, open);
+    let (new_taskbar, new_start) = {
+        let live = taskbars.borrow();
+        if live.len() != 2 || live[0].handle.window_id() != first.window_id() {
+            return Err("discovery did not preserve the existing taskbar and create a second");
+        }
+        let surface = &live[1];
+        (surface.handle, Rc::clone(&surface.start))
+    };
+    open_discovered_taskbars(app, taskbars, &monitors, tasks, open);
+    if taskbars.borrow().len() != 2 {
+        return Err("repeated discovery created a duplicate taskbar");
+    }
+
+    let open_start = new_taskbar
+        .update(app, |view, _, _| {
+            view.callbacks.as_ref().map(|callbacks| Rc::clone(&callbacks.start))
+        })
+        .ok()
+        .flatten()
+        .ok_or("new taskbar is missing Start callback")?;
+    open_start(LauncherInvocation::FocusSearch, app);
+    if new_start.borrow().is_none() {
+        return Err("new taskbar could not open Start");
+    }
+    open_start(LauncherInvocation::ToggleStart, app);
+    if new_start.borrow().is_some() {
+        return Err("new taskbar could not close Start");
+    }
+    trace_action("taskbar:monitor-discovery-verification-complete");
+    Ok(())
+}
+
 impl TaskbarAutoHideRuntime {
     fn current_monitor(&self) -> Option<MonitorRecord> {
         self.monitor.lock().ok()?.clone()
@@ -3977,7 +4091,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     let start_latency_verification = verification_surface.as_deref() == Some("start-latency");
     let indexed_search_verification =
         verification_surface.as_deref() == Some("start-indexed-search");
-    let hidden_start_verification = start_latency_verification || indexed_search_verification;
+    let monitor_discovery_verification = verification_surface.as_deref() == Some("taskbar-hotplug");
+    let hidden_start_verification =
+        start_latency_verification || indexed_search_verification || monitor_discovery_verification;
     let interactive = verification_surface.is_some()
         && !auto_hide_verification
         && !idle_desktop_verification
@@ -4135,12 +4251,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     .ok(),
             ));
             let mut desktop_handles = Vec::new();
-            let mut taskbar_handles = Vec::new();
-            let mut verification_start_window = None;
-            let mut taskbar_monitor_names = Vec::new();
-            let mut shell_show_desktop_sessions = Vec::new();
-            let mut taskbar_auto_hide = Vec::<TaskbarAutoHideRuntime>::new();
-            let mut system_flyout_windows = Vec::new();
             let leases = Rc::new(RefCell::new(Vec::<ControlledShellCapability>::new()));
             let attention_runtime = Rc::new(RefCell::new(AttentionRuntime::default()));
             let taskbar_context_window =
@@ -4393,17 +4503,47 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     desktop_handles.push(desktop);
                 }
 
-                if verification_surface.as_deref() == Some("desktop") || idle_desktop_verification {
-                    continue;
-                }
-                if !persisted_settings.borrow().taskbar.all_monitors && !monitor.primary {
-                    continue;
-                }
+            }
+
+            let live_taskbars = Rc::new(RefCell::new(Vec::<LiveTaskbar>::new()));
+            let factory_leases = Rc::clone(&leases);
+            let factory_settings_store = Rc::clone(&settings_store);
+            let factory_settings_target = Rc::clone(&settings_target);
+            let factory_persisted_settings = Rc::clone(&persisted_settings);
+            let factory_minimized_window_shelf = Rc::clone(&minimized_window_shelf);
+            let factory_provider_client = Rc::clone(&provider_client);
+            let factory_notification_client = Rc::clone(&notification_client);
+            let factory_notification_snapshot = Rc::clone(&notification_snapshot);
+            let factory_status_reconciler = Rc::clone(&status_reconciler);
+            let factory_taskbar_context_window = Rc::clone(&taskbar_context_window);
+            let factory_taskbar_settings_window = Rc::clone(&taskbar_settings_window);
+            let factory_provider_refresh_stop = Arc::clone(&provider_refresh_stop);
+            let factory_provider_refresh_worker = Rc::clone(&provider_refresh_worker);
+            let factory_start_search = start_search.clone();
+            let factory_status_commands = status_commands.clone();
+            let open_taskbar = move |cx: &mut App, monitor: MonitorRecord, taskbar_tasks: Vec<AccessibleTask>, initial: bool|
+                -> Result<LiveTaskbar, &'static str> {
+                let interactive = interactive && initial;
+                let leases = &factory_leases;
+                let settings_store = &factory_settings_store;
+                let settings_target = &factory_settings_target;
+                let persisted_settings = &factory_persisted_settings;
+                let minimized_window_shelf = &factory_minimized_window_shelf;
+                let provider_client = &factory_provider_client;
+                let notification_client = &factory_notification_client;
+                let notification_snapshot = &factory_notification_snapshot;
+                let status_reconciler = &factory_status_reconciler;
+                let taskbar_context_window = &factory_taskbar_context_window;
+                let taskbar_settings_window = &factory_taskbar_settings_window;
+                let provider_refresh_stop = &factory_provider_refresh_stop;
+                let provider_refresh_worker = &factory_provider_refresh_worker;
+                let start_search = &factory_start_search;
+                let status_commands = &factory_status_commands;
                 let taskbar_monitor = monitor.clone();
                 let auto_hide_monitor = Arc::new(Mutex::new(Some(taskbar_monitor.clone())));
                 let notification_overflow_settings = Rc::clone(&persisted_settings);
-                let taskbar_tasks = initial_tasks.clone();
-                let taskbar_error = Rc::clone(&init_error);
+                let taskbar_error = Rc::new(RefCell::new(None));
+                let factory_error = Rc::clone(&taskbar_error);
                 let taskbar_leases = Rc::clone(&leases);
                 let taskbar_resize_leases = Rc::clone(&leases);
                 let taskbar_resize_store = Rc::clone(&settings_store);
@@ -4426,13 +4566,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let auto_hide_worker_handle =
                     Rc::new(RefCell::new(None::<std::thread::JoinHandle<()>>));
                 let start_window = Rc::new(RefCell::new(None::<gpui::WindowHandle<StartView>>));
-                if indexed_search_verification {
-                    verification_start_window = Some(Rc::clone(&start_window));
-                }
                 let start_window_for_taskbar = Rc::clone(&start_window);
                 let start_window_for_status = Rc::clone(&start_window);
                 let show_desktop_session = Rc::new(RefCell::new(ShowDesktopSession::default()));
-                shell_show_desktop_sessions.push(Rc::clone(&show_desktop_session));
                 let show_desktop_session_for_taskbar = Rc::clone(&show_desktop_session);
                 let show_desktop_session_for_context = Rc::clone(&show_desktop_session);
                 let minimized_shelf_for_taskbar = Rc::clone(&minimized_window_shelf);
@@ -4484,7 +4620,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     SystemFlyoutKind,
                     gpui::WindowHandle<SystemFlyoutView>,
                 )>));
-                system_flyout_windows.push(Rc::clone(&system_flyout_window));
                 let system_flyout_window_for_taskbar = Rc::clone(&system_flyout_window);
                 let system_flyout_window_for_context = Rc::clone(&system_flyout_window);
                 let system_flyout_monitor = taskbar_monitor.clone();
@@ -4518,6 +4653,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let close_worker_handle = Rc::clone(&auto_hide_worker_handle);
                 let close_provider_stop = Arc::clone(&provider_refresh_stop);
                 let close_provider_worker = Rc::clone(&provider_refresh_worker);
+                let close_shared_provider = initial && monitor.primary;
                 let worker_monitor = Arc::clone(&auto_hide_monitor);
                 let worker_hidden = Arc::clone(&auto_hide_fast_hidden);
                 let worker_enabled = Arc::clone(&auto_hide_fast_enabled);
@@ -4574,9 +4710,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         if let Some(worker) = close_worker_handle.borrow_mut().take() {
                             let _ = worker.join();
                         }
-                        close_provider_stop.store(true, Ordering::Release);
-                        if let Some(worker) = close_provider_worker.borrow_mut().take() {
-                            let _ = worker.join();
+                        if close_shared_provider {
+                            close_provider_stop.store(true, Ordering::Release);
+                            if let Some(worker) = close_provider_worker.borrow_mut().take() {
+                                let _ = worker.join();
+                            }
                         }
                         if let Ok(raw) = hwnd(window)
                             && let Some(monitor) = close_monitor.lock().ok().and_then(|monitor| monitor.clone())
@@ -5863,17 +6001,16 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     view
                     })
                 });
-                let Ok(taskbar) = taskbar else {
-                    trace_action("taskbar:init-error:window-open");
-                    *terminal_for_app.borrow_mut() = Some(Err("taskbar-window-open"));
-                    cx.quit();
-                    return;
-                };
-                *taskbar_for_settings.borrow_mut() = Some(taskbar);
-                if hidden_start_verification {
-                    taskbar_handles.push(taskbar);
-                    break;
+                let taskbar = taskbar.map_err(|_| "taskbar-window-open")?;
+                if let Some(error) = factory_error.borrow_mut().take() {
+                    auto_hide_worker_stop.store(true, Ordering::Release);
+                    if let Some(worker) = auto_hide_worker_handle.borrow_mut().take() {
+                        let _ = worker.join();
+                    }
+                    let _ = taskbar.update(cx, |_, window, _| window.remove_window());
+                    return Err(error);
                 }
+                *taskbar_for_settings.borrow_mut() = Some(taskbar);
                 let hold_start = Rc::clone(&start_window);
                 let hold_task_flyout = Rc::clone(&flyout_window);
                 let hold_jump_list = Rc::clone(&jump_list_window);
@@ -5889,7 +6026,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         || hold_system_flyout.borrow().is_some()
                         || auto_hide_resize_settle.borrow().is_some()
                 });
-                taskbar_auto_hide.push(TaskbarAutoHideRuntime {
+                let auto_hide = (!hidden_start_verification).then(|| TaskbarAutoHideRuntime {
                     monitor: auto_hide_monitor,
                     state: auto_hide_state,
                     enabled: auto_hide_enabled,
@@ -5901,8 +6038,30 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     reveal_worker: auto_hide_worker_handle,
                     restore_appbar: Rc::new(Cell::new(false)),
                 });
-                taskbar_monitor_names.push(taskbar_monitor_name);
-                taskbar_handles.push(taskbar);
+                Ok(LiveTaskbar {
+                    monitor_name: taskbar_monitor_name,
+                    handle: taskbar,
+                    auto_hide,
+                    start: start_window,
+                    show_desktop: show_desktop_session,
+                    system_flyout: system_flyout_window,
+                })
+            };
+            if verification_surface.as_deref() != Some("desktop") && !idle_desktop_verification {
+                let all_monitors = !monitor_discovery_verification
+                    && persisted_settings.borrow().taskbar.all_monitors;
+                for monitor in snapshot.monitors.iter().filter(|monitor| all_monitors || monitor.primary) {
+                    match open_taskbar(cx, monitor.clone(), initial_tasks.clone(), true) {
+                        Ok(taskbar) => live_taskbars.borrow_mut().push(taskbar),
+                        Err(error) => {
+                            *init_error.borrow_mut() = Some(error);
+                            break;
+                        }
+                    }
+                    if hidden_start_verification {
+                        break;
+                    }
+                }
             }
             if let Some(error) = init_error.borrow_mut().take() {
                 trace_action(&format!("taskbar:init-error:{error}"));
@@ -5919,7 +6078,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 trace_action("wallpaper:loaded");
             }
 
-            if start_latency_verification && let Some(taskbar) = taskbar_handles.first().copied() {
+            let first_taskbar = live_taskbars.borrow().first().map(|surface| surface.handle);
+            if start_latency_verification && let Some(taskbar) = first_taskbar {
                 let background = cx.background_executor().clone();
                 let foreground = cx.foreground_executor().clone();
                 let application = cx.to_async();
@@ -5956,11 +6116,16 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     .detach();
             }
 
-            if let (Some(start), Some(taskbar)) = (
-                verification_start_window,
-                taskbar_handles.first().copied(),
-            ) {
-                run_indexed_search_verification(cx, start, taskbar);
+            if indexed_search_verification && let Some(surface) = live_taskbars.borrow().first() {
+                run_indexed_search_verification(cx, Rc::clone(&surface.start), surface.handle);
+            }
+            if monitor_discovery_verification
+                && let Some(primary) = snapshot.monitors.iter().find(|monitor| monitor.primary)
+                && let Err(error) = verify_discovered_taskbar(
+                    cx, &live_taskbars, primary, &initial_tasks, &open_taskbar,
+                )
+            {
+                report_error("taskbar:monitor-discovery-verification", error);
             }
 
             let transfer_handles = desktop_handles.clone();
@@ -6016,12 +6181,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     .detach();
             }
 
-            let auto_hide_handles = taskbar_handles.clone();
-            if !auto_hide_handles.is_empty() && !state_matrix {
+            if first_taskbar.is_some() && !state_matrix && !hidden_start_verification {
                 let auto_hide_background = cx.background_executor().clone();
                 let auto_hide_foreground = cx.foreground_executor().clone();
                 let auto_hide_app = cx.to_async();
-                let auto_hide_runtimes = taskbar_auto_hide.clone();
+                let auto_hide_taskbars = Rc::clone(&live_taskbars);
                 let auto_hide_settings = Rc::clone(&persisted_settings);
                 let auto_hide_attention = Rc::clone(&attention_runtime);
                 let auto_hide_context = Rc::clone(&taskbar_context_window);
@@ -6040,11 +6204,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             let context_open = auto_hide_context.borrow().is_some();
                             let settings_open = auto_hide_settings_window.borrow().is_some();
                             if let Err(error) = auto_hide_app.try_update(|app| {
-                                for (index, handle) in auto_hide_handles.iter().enumerate() {
-                                    let Some(runtime) = auto_hide_runtimes.get(index) else {
+                                for surface in auto_hide_taskbars.borrow().iter() {
+                                    let Some(runtime) = &surface.auto_hide else {
                                         continue;
                                     };
-                                    let _ = handle.update(app, |view, window, _| {
+                                    let _ = surface.handle.update(app, |view, window, _| {
                                         reconcile_taskbar_auto_hide(
                                             runtime,
                                             shell,
@@ -6067,10 +6231,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     .detach();
             }
 
-            let refresh_handles = taskbar_handles.clone();
-            let refresh_monitor_names = taskbar_monitor_names.clone();
-            let refresh_show_desktop_sessions = shell_show_desktop_sessions.clone();
-            if !refresh_handles.is_empty() && !state_matrix && !hidden_start_verification {
+            if first_taskbar.is_some() && !state_matrix && !hidden_start_verification {
                 let refresh_background = cx.background_executor().clone();
                 let refresh_foreground = cx.foreground_executor().clone();
                 let refresh_app = cx.to_async();
@@ -6080,7 +6241,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     Rc::new(RefCell::new(None::<gpui::WindowHandle<StartView>>));
                 let refresh_taskbar_state_reconciler = Rc::clone(&taskbar_state_reconciler);
                 let refresh_provider_batch = Arc::clone(&provider_refresh_batch);
-                let refresh_system_flyouts = system_flyout_windows.clone();
+                let refresh_taskbars = Rc::clone(&live_taskbars);
                 let refresh_notification_snapshot = Rc::clone(&notification_snapshot);
                 let refresh_notification_client = Rc::clone(&notification_client);
                 let refresh_settings = Rc::clone(&persisted_settings);
@@ -6089,7 +6250,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let refresh_minimized_window_shelf = Rc::clone(&minimized_window_shelf);
                 let refresh_attention = Rc::clone(&attention_runtime);
                 let refresh_shell_hotkeys = Rc::clone(&shell_hotkeys);
-                let refresh_taskbar_displays = taskbar_auto_hide.clone();
                 let refresh_taskbar_leases = Rc::clone(&leases);
                 let refresh_alt_tab_window = Rc::clone(&alt_tab_window);
                 let refresh_alt_tab_monitor = alt_tab_monitor.clone();
@@ -6100,10 +6260,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let mut task_windows = TaskWindowInventory::subscribe();
                         let mut task_inputs = None;
                         let mut tasks = Vec::new();
-                        let mut last_monitor_geometries =
-                            vec![None::<TaskbarPhysicalGeometry>; refresh_handles.len()];
-                        let mut applied_taskbar_visibility = vec![None; refresh_handles.len()];
+                        let count = refresh_taskbars.borrow().len();
+                        let mut last_monitor_geometries = vec![None::<TaskbarPhysicalGeometry>; count];
+                        let mut applied_taskbar_visibility = vec![None; count];
                         let mut next_monitor_refresh = Instant::now();
+                        let mut all_monitors = refresh_settings.borrow().taskbar.all_monitors;
                         loop {
                             refresh_background.timer(Duration::from_millis(50)).await;
                             if let Some(hotkeys) = refresh_shell_hotkeys.as_ref() {
@@ -6146,6 +6307,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             }
                             notification_tick = notification_tick.wrapping_add(1);
                             let now = Instant::now();
+                            let show_all_monitors = refresh_settings.borrow().taskbar.all_monitors;
+                            if show_all_monitors != all_monitors {
+                                all_monitors = show_all_monitors;
+                                next_monitor_refresh = now;
+                            }
                             let display_events = take_owned_taskbar_display_events();
                             let appearance_changed = platform_win::common::appearance::take_system_appearance_change();
                             if display_events.resumed {
@@ -6184,9 +6350,28 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 "taskbar:icon-source-edge:{next_icon_edge}"
                                             ));
                                         }
+                                        let monitors = admitted_taskbar_monitors(snapshot.monitors, all_monitors);
+                                        if let Err(error) = refresh_app.try_update(|app| {
+                                            open_discovered_taskbars(
+                                                app,
+                                                &refresh_taskbars,
+                                                &monitors,
+                                                &tasks,
+                                                &open_taskbar,
+                                            );
+                                        }) {
+                                            report_error("taskbar:monitor-open", error);
+                                        }
+                                        let names = refresh_taskbars
+                                            .borrow()
+                                            .iter()
+                                            .map(|surface| surface.monitor_name.clone())
+                                            .collect::<Vec<_>>();
+                                        last_monitor_geometries.resize(names.len(), None);
+                                        applied_taskbar_visibility.resize(names.len(), None);
                                         taskbar_geometry_updates(
-                                            &snapshot.monitors,
-                                            &refresh_monitor_names,
+                                            &monitors,
+                                            &names,
                                             &mut last_monitor_geometries,
                                             taskbar_bounds_mode,
                                             refresh_settings.borrow().taskbar.rows,
@@ -6305,6 +6490,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             let current_system_snapshot =
                                 refresh_status_reconciler.borrow().snapshot().cloned();
                             if let Err(error) = refresh_app.try_update(|app| {
+                                let taskbars = refresh_taskbars.borrow();
                                 if appearance_changed {
                                     app.refresh_windows();
                                 }
@@ -6313,7 +6499,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         ShellHotkeyAction::OpenExplorer => {}
                                         ShellHotkeyAction::ShowDesktop => {
                                             if let Some(session) =
-                                                refresh_show_desktop_sessions.first()
+                                                taskbars.iter().find(|surface| surface.is_attached())
+                                                    .map(|surface| &surface.show_desktop)
                                             {
                                                 run_show_desktop_cycle(
                                                     session,
@@ -6362,8 +6549,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 } else {
                                                     (LauncherInvocation::ToggleStart, "shell-hotkey:start-toggle")
                                                 };
-                                            let callback = refresh_handles.iter().find_map(|handle| {
-                                                handle
+                                            let callback = taskbars.iter().filter(|surface| surface.is_attached()).find_map(|surface| {
+                                                surface.handle
                                                     .update(app, |view, _, _| {
                                                         view.callbacks.as_ref().map(|callbacks| {
                                                             Rc::clone(&callbacks.start)
@@ -6404,8 +6591,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                             }
                                         }
                                         ShellHotkeyAction::OpenTaskView => {
-                                            let callback = refresh_handles.iter().find_map(|handle| {
-                                                handle
+                                            let callback = taskbars.iter().filter(|surface| surface.is_attached()).find_map(|surface| {
+                                                surface.handle
                                                     .update(app, |view, _, _| {
                                                         view.callbacks.as_ref().map(|callbacks| {
                                                             Rc::clone(&callbacks.task_view)
@@ -6421,8 +6608,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         }
                                         ShellHotkeyAction::OpenNetworkPower
                                         | ShellHotkeyAction::OpenNotifications => {
-                                            let callback = refresh_handles.iter().find_map(|handle| {
-                                                handle
+                                            let callback = taskbars.iter().filter(|surface| surface.is_attached()).find_map(|surface| {
+                                                surface.handle
                                                     .update(app, |view, _, _| {
                                                         view.callbacks.as_ref().map(|callbacks| {
                                                             Rc::clone(&callbacks.system_flyout)
@@ -6469,12 +6656,12 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     }
                                 }
                                 let mut alive = false;
-                                for (index, handle) in refresh_handles.iter().enumerate() {
+                                for (index, surface) in taskbars.iter().enumerate() {
                                     let monitor_update = refreshed_geometries.get(index);
-                                    if handle
+                                    if surface.handle
                                         .update(app, |view, window, cx| {
                                             alive = true;
-                                            if let Some(runtime) = refresh_taskbar_displays.get(index)
+                                            if let Some(runtime) = &surface.auto_hide
                                                 && let Ok(raw) = hwnd(window)
                                             {
                                                 if let Some(update) = monitor_update
@@ -6692,7 +6879,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         continue;
                                     }
                                 }
-                                for slot in &refresh_system_flyouts {
+                                for surface in taskbars.iter() {
+                                    let slot = &surface.system_flyout;
                                     let handle = slot
                                         .borrow()
                                         .as_ref()
@@ -6737,7 +6925,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let leases_for_timer = Rc::clone(&leases);
                 let context_for_timer = Rc::clone(&taskbar_context_window);
                 let settings_for_timer = Rc::clone(&taskbar_settings_window);
-                let auto_hide_for_timer = taskbar_auto_hide.clone();
+                let taskbars_for_timer = Rc::clone(&live_taskbars);
                 let auto_hide_config_for_timer = Rc::clone(&persisted_settings);
                 let provider_stop_for_timer = Arc::clone(&provider_refresh_stop);
                 let provider_worker_for_timer = Rc::clone(&provider_refresh_worker);
@@ -6752,8 +6940,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let _ = worker.join();
                             }
                             let rows = auto_hide_config_for_timer.borrow().taskbar.rows;
-                            for (index, handle) in taskbar_handles.iter().enumerate() {
-                                let Some(runtime) = auto_hide_for_timer.get(index) else {
+                            let taskbars = taskbars_for_timer.borrow();
+                            for surface in taskbars.iter() {
+                                let Some(runtime) = &surface.auto_hide else {
                                     continue;
                                 };
                                 runtime.stop_reveal_worker.store(true, Ordering::Release);
@@ -6764,7 +6953,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     continue;
                                 };
                                 let geometry = taskbar_physical_geometry(&monitor, shell, rows);
-                                let _ = handle.update(app, |_, window, _| {
+                                let _ = surface.handle.update(app, |_, window, _| {
                                     if let Ok(raw) = hwnd(window)
                                         && move_owned_taskbar_client(
                                             raw,
@@ -6786,11 +6975,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             for handle in &desktop_handles {
                                 let _ = handle.update(app, |_, window, _| window.remove_window());
                             }
-                            for handle in &taskbar_handles {
-                                let _ = handle.update(app, |_, window, _| window.remove_window());
-                            }
-                            for slot in &system_flyout_windows {
-                                if let Some((_, handle)) = slot.borrow_mut().take() {
+                            for surface in taskbars.iter() {
+                                let _ = surface.handle.update(app, |_, window, _| window.remove_window());
+                                if let Some((_, handle)) = surface.system_flyout.borrow_mut().take() {
                                     let _ = handle.update(app, |_, window, _| window.remove_window());
                                 }
                             }

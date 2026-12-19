@@ -79,8 +79,13 @@ and checks the height after a DPI change. The reconnect fixture moves the
 secondary display to the other side of the primary display. A native window
 test verifies that a suppressed taskbar stays hidden during repositioning and
 restores without changing foreground focus. Physical hot-plug, actual sleep and
-resume, and creation of taskbars for newly discovered displays remain separate
-checks.
+resume remain separate checks. Run `scripts/verify-taskbar-monitor-discovery.ps1`
+with the release executable to add a synthetic secondary display through the
+production discovery path in a hidden preview. The fixture verifies that the
+primary-only setting skips the display, enabling all displays creates one new
+taskbar, and repeated discovery keeps both existing windows. It also opens and
+closes Start from the new taskbar. This fixture leaves AppBar registration and
+the physical display configuration untouched.
 
 ## Preview notification refresh
 
