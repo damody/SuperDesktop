@@ -518,6 +518,15 @@ pub struct OwnedTaskWindow {
     pub foreground: bool,
 }
 
+impl OwnedTaskWindow {
+    pub fn is_switchable(&self) -> bool {
+        !self.tool_window
+            && !self.cloaked
+            && !self.owned_transient
+            && (self.visible || self.minimized)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MinimizedShelfOutcome {
     Shelved,
@@ -731,6 +740,13 @@ unsafe extern "system" fn enum_callback(hwnd: HWND, parameter: LPARAM) -> BOOL {
 }
 
 pub fn snapshot_task_windows() -> Result<Vec<OwnedTaskWindow>, String> {
+    let mut windows = enumerate_task_windows()?;
+    windows.sort_by(|a, b| a.window_identity.cmp(&b.window_identity));
+    Ok(windows)
+}
+
+/// Keeps the native enumeration order for window switching.
+pub fn enumerate_task_windows() -> Result<Vec<OwnedTaskWindow>, String> {
     let mut windows: Vec<OwnedTaskWindow> = Vec::new();
     // SAFETY: callback and output pointer live for this synchronous enumeration.
     let enumerated = unsafe {
@@ -746,7 +762,6 @@ pub fn snapshot_task_windows() -> Result<Vec<OwnedTaskWindow>, String> {
             return Err(error.to_string());
         }
     }
-    windows.sort_by(|a, b| a.window_identity.cmp(&b.window_identity));
     Ok(windows)
 }
 
@@ -1558,7 +1573,7 @@ impl TaskPrimaryOutcome {
     }
 }
 
-pub fn activate_taskbar_window(window_identity: &str) -> Result<TaskPrimaryOutcome, String> {
+fn switchable_task_window(window_identity: &str) -> Result<OwnedTaskWindow, String> {
     let (pid, handle) = window_identity
         .strip_prefix("win:")
         .and_then(|identity| identity.split_once(':'))
@@ -1571,13 +1586,22 @@ pub fn activate_taskbar_window(window_identity: &str) -> Result<TaskPrimaryOutco
     if window.process_id != pid || window.window_identity != window_identity {
         return Err("task-window-identity-mismatch".into());
     }
-    if window.tool_window
-        || window.cloaked
-        || window.owned_transient
-        || !(window.visible || window.minimized)
-    {
+    if !window.is_switchable() {
         return Err("task-window-no-longer-eligible".into());
     }
+    Ok(window)
+}
+
+pub fn apply_switchable_window_action(
+    window_identity: &str,
+    action: WindowAction,
+) -> Result<(), String> {
+    let window = switchable_task_window(window_identity)?;
+    apply_window_action(window.hwnd_identity, action)
+}
+
+pub fn activate_taskbar_window(window_identity: &str) -> Result<TaskPrimaryOutcome, String> {
+    let window = switchable_task_window(window_identity)?;
     // Taskbar presentation may lag behind foreground and minimize events.
     let outcome = TaskPrimaryOutcome::for_window(window.foreground, window.minimized);
     let action = match outcome {
@@ -1586,7 +1610,7 @@ pub fn activate_taskbar_window(window_identity: &str) -> Result<TaskPrimaryOutco
             WindowAction::RestoreAndActivate
         }
     };
-    apply_window_action(hwnd_identity, action)?;
+    apply_window_action(window.hwnd_identity, action)?;
     Ok(outcome)
 }
 
@@ -2059,6 +2083,10 @@ mod tests {
                 let stale = format!("win:{wrong_owner}:{:X}", hwnd.0 as usize);
                 assert_eq!(
                     activate_taskbar_window(&stale),
+                    Err("task-window-identity-mismatch".into()),
+                );
+                assert_eq!(
+                    apply_switchable_window_action(&stale, WindowAction::Close),
                     Err("task-window-identity-mismatch".into()),
                 );
                 prepare_window_for_activation(hwnd).expect("prepare visible task window");

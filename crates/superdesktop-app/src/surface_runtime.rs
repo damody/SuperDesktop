@@ -31,7 +31,7 @@ use platform_win::common::{
     shell_hotkey::ShellHotkeyAction,
     taskbar::{
         MinimizedWindowShelf, OwnedTaskWindow, TaskWindowInventory, configure_and_show_taskbar_window,
-        move_owned_taskbar_client, owned_taskbar_resize_active, owned_window_client_rect,
+        enumerate_task_windows, move_owned_taskbar_client, owned_taskbar_resize_active, owned_window_client_rect,
         physical_cursor_position,
         post_owned_taskbar_reveal, promote_owned_popup_topmost, reconcile_owned_taskbar_visibility,
         set_owned_taskbar_auto_hide_clip, set_owned_taskbar_dock, set_owned_taskbar_edge_clip,
@@ -1742,24 +1742,19 @@ fn task_hwnd(stable_id: &str) -> Option<isize> {
 }
 
 fn apply_flyout_action(action: FlyoutAction) {
+    use platform_win::common::taskbar::{WindowAction, apply_switchable_window_action};
+
     let (window_id, action) = match action {
-        FlyoutAction::Activate(window_id) => (
-            window_id,
-            platform_win::common::taskbar::WindowAction::RestoreAndActivate,
-        ),
-        FlyoutAction::Close(window_id) => (
-            window_id,
-            platform_win::common::taskbar::WindowAction::Close,
-        ),
+        FlyoutAction::Activate(window_id) => (window_id, WindowAction::RestoreAndActivate),
+        FlyoutAction::Close(window_id) => (window_id, WindowAction::Close),
     };
-    let outcome = task_hwnd(window_id.as_str())
-        .and_then(|hwnd| platform_win::common::taskbar::apply_window_action(hwnd, action).ok())
-        .is_some();
-    trace_action(if outcome {
-        "task-flyout:action-succeeded"
-    } else {
-        "task-flyout:action-rejected"
-    });
+    trace_action(&format!("task-flyout:identity:{}", window_id.as_str()));
+    let trace = match apply_switchable_window_action(window_id.as_str(), action) {
+        Ok(()) => "task-flyout:action-succeeded",
+        Err(reason) if reason == "task-window-foreground-denied" => "task-flyout:foreground-denied",
+        Err(_) => "task-flyout:action-rejected",
+    };
+    trace_action(trace);
 }
 
 fn apply_task_view_effect(effect: TaskViewEffect) -> bool {
@@ -1823,7 +1818,8 @@ fn preview_cards(
     monitor: &MonitorRecord,
 ) -> Vec<PreviewCard> {
     let group = group_window_ids(stable_id);
-    let selected = if group.is_empty() {
+    let is_group = !group.is_empty();
+    let selected = if !is_group {
         task_hwnd(stable_id).into_iter().collect::<Vec<_>>()
     } else {
         group
@@ -1842,7 +1838,11 @@ fn preview_cards(
     let now = unix_time_ms();
     windows
         .into_iter()
-        .filter(|window| selected.contains(&window.hwnd_identity))
+        .filter(|window| {
+            window.is_switchable()
+                && selected.contains(&window.hwnd_identity)
+                && (is_group || window.window_identity == stable_id)
+        })
         .take(4)
         .filter_map(|window| {
             let window_id = shell_core::WindowId::new(window.window_identity).ok()?;
@@ -1878,12 +1878,19 @@ fn preview_cards(
         .collect()
 }
 
-fn alt_tab_cards() -> Vec<PreviewCard> {
-    let Ok(windows) = snapshot_task_windows() else {
-        return Vec::new();
-    };
-    let now = unix_time_ms();
+fn alt_tab_windows(mut windows: Vec<OwnedTaskWindow>, shell_pid: u32) -> Vec<OwnedTaskWindow> {
+    windows.retain(|window| window.process_id != shell_pid && window.is_switchable());
+    if let Some(foreground) = windows.iter().position(|window| window.foreground) {
+        windows[..=foreground].rotate_right(1);
+    }
     windows
+}
+
+fn alt_tab_cards() -> (Vec<PreviewCard>, bool) {
+    let windows = alt_tab_windows(enumerate_task_windows().unwrap_or_default(), std::process::id());
+    let has_foreground = windows.first().is_some_and(|window| window.foreground);
+    let now = unix_time_ms();
+    let cards = windows
         .into_iter()
         .filter_map(|window| {
             let window_id = shell_core::WindowId::new(window.window_identity).ok()?;
@@ -1909,7 +1916,8 @@ fn alt_tab_cards() -> Vec<PreviewCard> {
                 preview_width: 220,
             })
         })
-        .collect()
+        .collect();
+    (cards, has_foreground)
 }
 
 fn alt_tab_options(monitor: &MonitorRecord, card_count: usize) -> WindowOptions {
@@ -1951,7 +1959,7 @@ fn open_or_cycle_alt_tab(app: &mut App, slot: &AltTabSlot, monitor: &MonitorReco
         return;
     }
     slot.borrow_mut().take();
-    let cards = alt_tab_cards();
+    let (cards, has_foreground) = alt_tab_cards();
     if cards.is_empty() {
         return;
     }
@@ -1967,6 +1975,7 @@ fn open_or_cycle_alt_tab(app: &mut App, slot: &AltTabSlot, monitor: &MonitorReco
                 AltTabView::new(
                     cards,
                     delta,
+                    has_foreground,
                     Rc::new(apply_flyout_action),
                     Rc::new(move |window, _| {
                         window.remove_window();
@@ -2126,6 +2135,7 @@ fn open_task_preview(
             } else {
                 topmost_for_open.set(true);
                 trace_action("task-preview:topmost-established");
+                trace_action(&format!("task-preview:surface:{destination_hwnd:X}"));
             }
             let dismiss_slot = Rc::clone(&dismiss_slot);
             let hover_slot = Rc::clone(&hover_slot);
@@ -10018,7 +10028,8 @@ mod live_parity_tests {
         let production = source.split("#[cfg(test)]").next().unwrap_or(source);
         for required in [
             "fn alt_tab_cards()",
-            "snapshot_task_windows()",
+            "enumerate_task_windows().unwrap_or_default()",
+            "apply_switchable_window_action(window_id.as_str(), action)",
             "AltTabView::new(",
             "ShellHotkeyAction::AltTabForward",
             "ShellHotkeyAction::AltTabCommit",
@@ -10030,6 +10041,37 @@ mod live_parity_tests {
                 "missing Alt+Tab route: {required}"
             );
         }
+    }
+
+    #[test]
+    fn alt_tab_orders_foreground_first_and_admits_only_switchable_application_windows() {
+        let window = |id| super::OwnedTaskWindow {
+            hwnd_identity: id,
+            process_id: 2,
+            window_identity: format!("win:2:{id:X}"),
+            application_identity: "fixture.exe".into(),
+            title: format!("Window {id}"),
+            visible: true,
+            tool_window: false,
+            cloaked: false,
+            owned_transient: false,
+            minimized: false,
+            foreground: false,
+        };
+        let candidates = super::alt_tab_windows(vec![
+            window(5),
+            super::OwnedTaskWindow { tool_window: true, ..window(1) },
+            super::OwnedTaskWindow { visible: false, ..window(2) },
+            super::OwnedTaskWindow { cloaked: true, ..window(3) },
+            super::OwnedTaskWindow { owned_transient: true, ..window(4) },
+            super::OwnedTaskWindow { foreground: true, ..window(6) },
+            super::OwnedTaskWindow { visible: false, minimized: true, ..window(7) },
+            super::OwnedTaskWindow { process_id: 99, ..window(8) },
+        ], 99);
+        let ids = candidates.iter().map(|window| window.hwnd_identity).collect::<Vec<_>>();
+        assert_eq!(ids, vec![6, 5, 7]);
+        assert!(candidates[0].foreground);
+        assert!(candidates[2].minimized);
     }
 
     #[test]

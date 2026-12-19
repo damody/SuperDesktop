@@ -79,15 +79,26 @@ fn alt_tab_next_index(current: usize, count: usize, delta: i32) -> usize {
     (current as i32 + delta).rem_euclid(count as i32) as usize
 }
 
+fn alt_tab_initial_index(count: usize, delta: i32, has_foreground: bool) -> usize {
+    if has_foreground {
+        alt_tab_next_index(0, count, delta.signum())
+    } else if delta < 0 {
+        count.saturating_sub(1)
+    } else {
+        0
+    }
+}
+
 impl AltTabView {
     pub fn new(
         cards: Vec<PreviewCard>,
         initial_delta: i32,
+        has_foreground: bool,
         action: FlyoutWindowAction,
         dismiss: AltTabDismissAction,
         destination_hwnd: isize,
     ) -> Self {
-        let selected = alt_tab_next_index(0, cards.len(), initial_delta.signum());
+        let selected = alt_tab_initial_index(cards.len(), initial_delta, has_foreground);
         Self {
             cards,
             selected,
@@ -1141,6 +1152,10 @@ mod tests {
         assert_eq!(alt_tab_next_index(3, 4, 1), 0);
         assert_eq!(alt_tab_next_index(0, 4, -1), 3);
         assert_eq!(alt_tab_next_index(0, 0, 1), 0);
+        assert_eq!(alt_tab_initial_index(4, 1, true), 1);
+        assert_eq!(alt_tab_initial_index(4, -1, true), 3);
+        assert_eq!(alt_tab_initial_index(4, 1, false), 0);
+        assert_eq!(alt_tab_initial_index(4, -1, false), 3);
     }
 
     #[test]
