@@ -545,6 +545,25 @@ pub enum TaskbarSettingId {
     Notifications,
 }
 
+impl TaskbarSettingId {
+    const fn is_switch(self) -> bool {
+        matches!(
+            self,
+            Self::LauncherShortcut
+                | Self::TaskView
+                | Self::StartCategories
+                | Self::Widgets
+                | Self::Labels
+                | Self::CombineGroups
+                | Self::Previews
+                | Self::AllMonitors
+                | Self::Locked
+                | Self::PenMenu
+                | Self::AutoHide
+        )
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskbarSettingRow {
     pub id: TaskbarSettingId,
@@ -571,7 +590,6 @@ pub struct TaskbarSettingsModel {
     authoritative: TaskbarSettings,
     revision: u64,
     expanded: BTreeSet<TaskbarSettingsSection>,
-    focused_row: usize,
     error: Option<String>,
 }
 
@@ -589,7 +607,6 @@ impl TaskbarSettingsModel {
             ]
             .into_iter()
             .collect(),
-            focused_row: 0,
             error: None,
         }
     }
@@ -606,20 +623,10 @@ impl TaskbarSettingsModel {
     pub fn expanded(&self, section: TaskbarSettingsSection) -> bool {
         self.expanded.contains(&section)
     }
-    pub fn focused_row(&self) -> usize {
-        self.focused_row
-    }
 
     pub fn toggle_section(&mut self, section: TaskbarSettingsSection) {
         if !self.expanded.remove(&section) {
             self.expanded.insert(section);
-        }
-    }
-
-    pub fn move_focus(&mut self, delta: i32) {
-        let length = self.rows().len();
-        if length > 0 {
-            self.focused_row = (self.focused_row as i32 + delta).rem_euclid(length as i32) as usize;
         }
     }
 
@@ -1143,7 +1150,9 @@ impl TaskbarSettingsView {
 
 impl Render for TaskbarSettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        window.focus(&self.focus, cx);
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
         let tokens = TaskbarSettingsTokens::current();
         let background = tokens.background;
         let card = tokens.card;
@@ -1156,6 +1165,7 @@ impl Render for TaskbarSettingsView {
         let value_on = catalog.t("desktop-value-on");
         let dismiss_for_key = self.dismiss.clone();
         let scroll_for_key = self.scroll.clone();
+        let rows = self.model.rows();
         let sections = [
             (
                 TaskbarSettingsSection::Items,
@@ -1188,7 +1198,7 @@ impl Render for TaskbarSettingsView {
             .id("owned-taskbar-settings")
             .role(gpui::Role::Dialog)
             .aria_label(catalog.t("desktop-personalization-taskbar"))
-            .tab_index(0)
+            .tab_group()
             .track_focus(&self.focus)
             .absolute()
             .left_0()
@@ -1201,10 +1211,12 @@ impl Render for TaskbarSettingsView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(move |_, event: &gpui::KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
-                    "up" => this.model.move_focus(-1),
-                    "down" => this.model.move_focus(1),
+                    "up" => window.focus_prev(cx),
+                    "down" => window.focus_next(cx),
+                    "tab" if event.keystroke.modifiers.shift => window.focus_prev(cx),
+                    "tab" => window.focus_next(cx),
                     "pageup" => {
                         let viewport = scroll_for_key.bounds().size.height.as_f32();
                         let next = (scroll_for_key.offset().y.as_f32() + viewport * 0.8).min(0.0);
@@ -1222,11 +1234,6 @@ impl Render for TaskbarSettingsView {
                         px(0.0),
                         -scroll_for_key.max_offset().y,
                     )),
-                    "enter" | "space" => {
-                        if let Some(row) = this.model.rows().get(this.model.focused_row()).cloned()
-                            && let Some(effect) = this.model.activate(row.id)
-                        { this.apply(effect, cx); }
-                    }
                     "escape" => dismiss_for_key(window, cx),
                     _ => return,
                 }
@@ -1275,7 +1282,6 @@ impl Render for TaskbarSettingsView {
                         element.child(div().id("taskbar-settings-error").role(gpui::Role::Alert).aria_label(error.clone()).flex_none().p(px(12.)).rounded(px(8.)).bg(rgb(0x5c1a1a)).text_color(rgb(0xffffff)).child(error))
                     })
                     .children(sections.into_iter().map(|(section, title, description)| {
-                        let rows = self.model.rows().into_iter().filter(|row| row.section == section).collect::<Vec<_>>();
                         let expanded = self.model.expanded(section);
                         div().w_full().min_w_0().flex_none().rounded(px(tokens.card_radius as f32)).border_1().border_color(rgb(border)).bg(rgb(card)).overflow_hidden().flex().flex_col()
                             .child(
@@ -1286,11 +1292,11 @@ impl Render for TaskbarSettingsView {
                                     .child(div().flex_1().flex().flex_col().child(title).child(div().text_size(px(12.)).text_color(rgb(secondary)).child(description)))
                                     .child(if expanded { "⌃" } else { "⌄" }),
                             )
-                            .when(expanded, |element| element.children(rows.into_iter().map(|row| {
+                            .when(expanded, |element| element.children(rows.iter().filter(|row| row.section == section).map(|row| {
                                 let enabled = row.enabled;
                                 let id = row.id;
-                                let (title, description, value) = localized_row(&row, catalog);
-                                let is_switch = matches!(id, TaskbarSettingId::TaskView | TaskbarSettingId::Widgets | TaskbarSettingId::Labels | TaskbarSettingId::CombineGroups | TaskbarSettingId::Previews | TaskbarSettingId::AllMonitors | TaskbarSettingId::Locked | TaskbarSettingId::PenMenu | TaskbarSettingId::AutoHide);
+                                let (title, description, value) = localized_row(row, catalog);
+                                let is_switch = id.is_switch();
                                 let switch_on = value == value_on;
                                 let description = match row.unavailable_reason {
                                     Some("Widgets are not yet owned by SuperDesktop") => {
@@ -1305,7 +1311,8 @@ impl Render for TaskbarSettingsView {
                                     _ => description,
                                 };
                                 let aria = if let Some(reason) = row.unavailable_reason { format!("{title}, unavailable: {reason}") } else { format!("{title}, {value}") };
-                                div().id(format!("taskbar-setting-{id:?}")).role(if is_switch { gpui::Role::CheckBox } else { gpui::Role::Button }).aria_label(aria).tab_index(0)
+                                div().id(format!("taskbar-setting-{id:?}")).role(if is_switch { gpui::Role::CheckBox } else { gpui::Role::Button }).aria_label(aria)
+                                    .when(enabled, |element| element.tab_index(0))
                                     .when(is_switch, |element| element.aria_toggled(Toggled::from(switch_on)))
                                     .min_h(px(tokens.row_height as f32)).px(px(16.)).py(px(10.)).border_t_1().border_color(rgb(border)).flex().items_center().gap(px(16.))
                                     .focus_visible(move |style| style.border_2().border_color(rgb(focus)))

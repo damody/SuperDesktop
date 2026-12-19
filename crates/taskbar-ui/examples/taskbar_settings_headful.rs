@@ -33,7 +33,11 @@ fn options(surface: &str, _cx: &App) -> WindowOptions {
         titlebar: None,
         focus: surface != "preview",
         show: true,
-        kind: WindowKind::PopUp,
+        kind: if surface == "settings-keyboard" {
+            WindowKind::Normal
+        } else {
+            WindowKind::PopUp
+        },
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
@@ -138,6 +142,9 @@ fn main() -> ExitCode {
                     .detach();
             } else {
                 let Ok(handle) = cx.open_window(options(&surface, cx), move |window, cx| {
+                    if surface == "settings-keyboard" {
+                        window.set_window_title("SuperDesktop Taskbar Settings Fixture");
+                    }
                     window.activate_window();
                     cx.new(move |cx| {
                         TaskbarSettingsView::new(
