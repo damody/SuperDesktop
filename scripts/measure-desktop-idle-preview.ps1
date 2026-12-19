@@ -11,7 +11,8 @@ param(
     [Parameter(ParameterSetName = 'Taskbar')]
     [switch]$TaskbarOnly,
     [Parameter(ParameterSetName = 'WindowsDesktop')]
-    [switch]$WithWindowsDesktop
+    [switch]$WithWindowsDesktop,
+    [switch]$TracePresentation
 )
 
 Set-StrictMode -Version Latest
@@ -33,7 +34,9 @@ $surface = if ($TaskbarOnly) { 'taskbar-idle' } elseif (!$WithTaskbar -and !$Wit
 $environment.Add('SUPERDESKTOP_VERIFICATION_SURFACE', $surface)
 $environment.Add('SUPERDESKTOP_VERIFICATION_STATE_MATRIX', $null)
 $environment.Add('SUPERDESKTOP_VERIFICATION_NOTIFYICON_COMPAT', $null)
-$environment.Add('SUPERDESKTOP_ACTION_TRACE', $null)
+$trace = if ($TracePresentation) { Join-Path $runDirectory 'presentation.log' }
+$environment.Add('SUPERDESKTOP_ACTION_TRACE', $trace)
+$environment.Add('SUPERDESKTOP_VERIFICATION_TRACE_PRESENTATION', $(if ($TracePresentation) { '1' }))
 $preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), 30000, $environment)
 
 try {
@@ -51,6 +54,9 @@ try {
         warmupMs = 5000
         captureMs = 30000
         executableSha256 = $executableHash
+    }
+    if ($TracePresentation) {
+        $record.preview['presentationTrace'] = $trace
     }
     $samples = $record | ConvertTo-Json -Depth 8
     $samples | Set-Content -LiteralPath (Join-Path $runDirectory 'samples.json')

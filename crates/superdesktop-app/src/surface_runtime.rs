@@ -36,6 +36,7 @@ use platform_win::common::{
         set_owned_taskbar_auto_hide_clip, set_owned_taskbar_dock, set_owned_taskbar_edge_clip,
         snapshot_task_windows, take_owned_taskbar_display_events, task_window_monitor_name,
     },
+    taskbar_status::{LocalDateTime, local_date_time_with_next_second},
     virtual_desktop::VirtualDesktopMembership,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -3857,7 +3858,36 @@ fn same_taskbar_status(
 }
 
 fn status(snapshot: Option<&SystemStatusSnapshot>) -> StatusRegion {
-    let local = platform_win::common::taskbar_status::local_date_time();
+    status_at(
+        snapshot,
+        platform_win::common::taskbar_status::local_date_time(),
+    )
+}
+
+struct TaskbarClock {
+    local: LocalDateTime,
+    next_sample: Instant,
+}
+
+impl TaskbarClock {
+    fn refresh(
+        &mut self,
+        now: Instant,
+        resync: bool,
+        read: impl FnOnce() -> (LocalDateTime, Duration),
+    ) -> bool {
+        if !resync && now < self.next_sample {
+            return false;
+        }
+        let (local, until_next_second) = read();
+        self.next_sample = now + until_next_second;
+        let changed = self.local != local;
+        self.local = local;
+        changed
+    }
+}
+
+fn status_at(snapshot: Option<&SystemStatusSnapshot>, local: LocalDateTime) -> StatusRegion {
     let network = snapshot.map_or_else(unavailable_status, |snapshot| match &snapshot.network {
         StatusAvailability::Available(network) => ProviderState::Available(if network.internet {
             format!("{} (Internet)", network.display_name)
@@ -6717,7 +6747,15 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let mut next_monitor_refresh = Instant::now();
                         let mut all_monitors = refresh_settings.borrow().taskbar.all_monitors;
                         let mut edge = refresh_settings.borrow().taskbar.edge;
-                        let mut next_clock_refresh = Instant::now();
+                        let (local, until_next_second) = local_date_time_with_next_second();
+                        let mut clock = TaskbarClock {
+                            local,
+                            next_sample: Instant::now() + until_next_second,
+                        };
+                        let mut next_flyout_refresh = Instant::now();
+                        let trace_presentations =
+                            std::env::var_os("SUPERDESKTOP_VERIFICATION_TRACE_PRESENTATION").is_some();
+                        let mut presented_system_status = None;
                         let mut presented_settings = None;
                         let mut presented_fullscreen = None;
                         let mut presented_reduce_motion = None;
@@ -6945,10 +6983,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 *refresh_notification_snapshot.borrow_mut() =
                                     Some(snapshot.clone());
                             }
-                            let providers_changed = notification_update.is_some()
-                                || status_result.is_some()
-                                || taskbar_result.is_some();
-                            if let Some(result) = status_result {
+                            let status_changed = if let Some(result) = status_result {
                                 match result {
                                     Ok(response @ SystemStatusHostResponse::Snapshot(_)) => {
                                         refresh_status_reconciler.borrow_mut().apply(response);
@@ -6962,7 +6997,14 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         }
                                     }
                                 }
-                            }
+                                !same_taskbar_status(
+                                    presented_system_status.as_ref(),
+                                    refresh_status_reconciler.borrow().snapshot(),
+                                )
+                            } else {
+                                false
+                            };
+                            let taskbar_changed = taskbar_result.is_some();
                             if let Some(result) = taskbar_result {
                                 match result {
                                     Ok(update) => {
@@ -6977,32 +7019,44 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     }
                                 }
                             }
-                            // Keep polling event queues at their normal cadence, but enter GPUI
-                            // only when there is something to present or the clock is due.
+                            let clock_changed = clock.refresh(
+                                Instant::now(),
+                                display_events.resumed || display_events.clock_changed,
+                                local_date_time_with_next_second,
+                            );
+                            let flyout_due = now >= next_flyout_refresh
+                                && refresh_taskbars.borrow().iter()
+                                    .any(|surface| surface.system_flyout.borrow().is_some());
                             if !presentation_pending
                                 && !active_animations
                                 && !appearance_changed
                                 && shell_hotkey_action.is_none()
-                                && !providers_changed
+                                && notification_update.is_none()
+                                && !status_changed
+                                && !taskbar_changed
+                                && !clock_changed
+                                && !flyout_due
                                 && !tasks_changed
                                 && refreshed_geometries.is_empty()
                                 && presented_settings.as_ref() == Some(&taskbar_settings)
                                 && presented_fullscreen == fullscreen_monitor
                                 && presented_reduce_motion == Some(reduce_motion)
-                                && now < next_clock_refresh
                             {
                                 continue;
                             }
                             presentation_pending = false;
                             active_animations = false;
-                            next_clock_refresh = now + Duration::from_millis(500);
+                            next_flyout_refresh = now + Duration::from_millis(500);
                             let taskbar_states = refresh_taskbar_state_reconciler
                                 .borrow()
                                 .windows()
                                 .clone();
-                            let current_status = status(refresh_status_reconciler.borrow().snapshot());
                             let current_system_snapshot =
                                 refresh_status_reconciler.borrow().snapshot().cloned();
+                            let current_status = status_at(current_system_snapshot.as_ref(), clock.local);
+                            if trace_presentations {
+                                trace_action("taskbar:presentation");
+                            }
                             if let Err(error) = refresh_app.try_update(|app| {
                                 let taskbars = refresh_taskbars.borrow();
                                 if appearance_changed {
@@ -7445,6 +7499,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 presented_settings = Some(taskbar_settings);
                                 presented_fullscreen = fullscreen_monitor;
                                 presented_reduce_motion = Some(reduce_motion);
+                                presented_system_status = current_system_snapshot;
                             }
                         }
                     })
@@ -8346,6 +8401,49 @@ mod live_parity_tests {
         assert!(product_start_composition_is_owned(include_str!(
             "surface_runtime.rs"
         )));
+    }
+
+    #[test]
+    fn taskbar_clock_samples_on_second_boundaries_and_resynchronizes() {
+        use super::{LocalDateTime, TaskbarClock};
+        use std::time::Duration;
+
+        let start = Instant::now();
+        let initial = LocalDateTime {
+            year: 2026, month: 12, day: 19, hour: 23, minute: 59, second: 59,
+        };
+        let midnight = LocalDateTime {
+            day: 20, hour: 0, minute: 0, second: 0, ..initial
+        };
+        let boundary = start + Duration::from_millis(220);
+        let mut clock = TaskbarClock { local: initial, next_sample: boundary };
+        assert!(!clock.refresh(start, false, || panic!("sampled before the next second")));
+        assert!(clock.refresh(boundary, false, || (midnight, Duration::from_millis(980))));
+        assert_eq!(clock.local, midnight);
+        assert_eq!(clock.next_sample, boundary + Duration::from_millis(980));
+        let system_change = boundary + Duration::from_millis(50);
+        assert!(clock.refresh(system_change, true, || (initial, Duration::from_millis(500))));
+        assert_eq!(clock.local, initial);
+        assert!(!clock.refresh(system_change, true, || (initial, Duration::from_millis(500))));
+    }
+
+    #[test]
+    fn taskbar_status_presents_visible_changes_instead_of_snapshot_timestamps() {
+        let previous = status_snapshot(1, 1);
+        let mut updated = previous.clone();
+        updated.snapshot_generation = 2;
+        let StatusAvailability::Available(clock) = &mut updated.clock else {
+            panic!("missing clock fixture");
+        };
+        clock.unix_ms += 500;
+        assert!(super::same_taskbar_status(Some(&previous), Some(&updated)));
+
+        let StatusAvailability::Available(audio) = &mut updated.audio else {
+            panic!("missing audio fixture");
+        };
+        audio.volume_percent = 41;
+        assert!(!super::same_taskbar_status(Some(&previous), Some(&updated)));
+        assert!(!super::same_taskbar_status(Some(&updated), None));
     }
 
     #[test]

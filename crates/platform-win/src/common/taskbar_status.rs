@@ -1,5 +1,7 @@
 //! Owned, query-only taskbar status values.
 
+use std::time::Duration;
+
 use windows::Win32::{
     Globalization::GetUserDefaultLocaleName, System::SystemInformation::GetLocalTime,
 };
@@ -15,16 +17,22 @@ pub struct LocalDateTime {
 }
 
 pub fn local_date_time() -> LocalDateTime {
+    local_date_time_with_next_second().0
+}
+
+pub fn local_date_time_with_next_second() -> (LocalDateTime, Duration) {
     // SAFETY: GetLocalTime returns an owned SYSTEMTIME value and has no pointer lifetime.
     let value = unsafe { GetLocalTime() };
-    LocalDateTime {
+    let local = LocalDateTime {
         year: i32::from(value.wYear),
         month: value.wMonth as u8,
         day: value.wDay as u8,
         hour: value.wHour as u8,
         minute: value.wMinute as u8,
         second: value.wSecond as u8,
-    }
+    };
+    let until_next_second = Duration::from_millis(1_000 - u64::from(value.wMilliseconds.min(999)));
+    (local, until_next_second)
 }
 
 pub fn user_locale_name() -> Option<String> {

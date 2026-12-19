@@ -51,7 +51,7 @@ use windows::Win32::{
             SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement,
             SetWindowPos, ShowWindow, ShowWindowAsync, WINDOWPLACEMENT, WM_CLOSE, WM_DISPLAYCHANGE,
             WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCDESTROY, WM_NCHITTEST,
-            WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_SIZING, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
+            WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_SIZING, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMECHANGE,
             WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WPF_SETMINPOSITION, WS_CAPTION,
             WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME, WindowFromPoint,
         },
@@ -78,13 +78,14 @@ thread_local! {
     static TASKBAR_RESIZE_SESSIONS: RefCell<BTreeSet<isize>> = const { RefCell::new(BTreeSet::new()) };
     static SUPPRESSED_TASKBARS: RefCell<BTreeSet<isize>> = const { RefCell::new(BTreeSet::new()) };
     static TASKBAR_DISPLAY_EVENTS: Cell<TaskbarDisplayEvents> =
-        const { Cell::new(TaskbarDisplayEvents { geometry_changed: false, resumed: false }) };
+        const { Cell::new(TaskbarDisplayEvents { geometry_changed: false, resumed: false, clock_changed: false }) };
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TaskbarDisplayEvents {
     pub geometry_changed: bool,
     pub resumed: bool,
+    pub clock_changed: bool,
 }
 
 pub fn take_owned_taskbar_display_events() -> TaskbarDisplayEvents {
@@ -131,11 +132,13 @@ unsafe extern "system" fn taskbar_resize_subclass_proc(
     let geometry_changed = matches!(message, WM_DISPLAYCHANGE | WM_DPICHANGED)
         || (message == WM_SETTINGCHANGE && wparam.0 == SPI_SETWORKAREA.0 as usize);
     let resumed = message == WM_POWERBROADCAST && wparam.0 == PBT_APMRESUMEAUTOMATIC as usize;
-    if geometry_changed || resumed {
+    let clock_changed = message == WM_TIMECHANGE;
+    if geometry_changed || resumed || clock_changed {
         let _ = TASKBAR_DISPLAY_EVENTS.try_with(|pending| {
             let mut events = pending.get();
             events.geometry_changed |= geometry_changed;
             events.resumed |= resumed;
+            events.clock_changed |= clock_changed;
             pending.set(events);
         });
     }
@@ -1779,16 +1782,19 @@ mod tests {
             TaskbarDisplayEvents {
                 geometry_changed: true,
                 resumed: false,
+                clock_changed: false,
             }
         );
         send(WM_DISPLAYCHANGE, 32);
         send(WM_DISPLAYCHANGE, 32);
         send(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC as usize);
+        send(WM_TIMECHANGE, 0);
         assert_eq!(
             take_owned_taskbar_display_events(),
             TaskbarDisplayEvents {
                 geometry_changed: true,
                 resumed: true,
+                clock_changed: true,
             }
         );
         assert_eq!(
