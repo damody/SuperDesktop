@@ -72,6 +72,12 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
     private static extern bool PeekMessage(out Message message, IntPtr window, uint minimum, uint maximum, uint remove);
     [DllImport("user32.dll")]
     private static extern IntPtr DispatchMessage(in Message message);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindWindow(string className, string title);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr LoadIcon(IntPtr instance, IntPtr identifier);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool Shell_NotifyIcon(uint operation, ref NotifyIconData data);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -198,6 +204,23 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
         public uint Private;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct NotifyIconData
+    {
+        public uint Size;
+        public IntPtr Window;
+        public uint IconId, Flags, CallbackMessage;
+        public IntPtr Icon;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Tooltip;
+        public uint State, StateMask;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string Info;
+        public uint Version;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string InfoTitle;
+        public uint InfoFlags;
+        public Guid Guid;
+        public IntPtr BalloonIcon;
+    }
+
     public sealed class TaskWindow : IDisposable
     {
         private readonly ManualResetEventSlim stop = new ManualResetEventSlim();
@@ -254,6 +277,7 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
 
         public bool IsMinimized { get { return IsIconic(window); } }
         public bool IsMaximized { get { return IsZoomed(window); } }
+        internal IntPtr Handle { get { return window; } }
 
         public int[] Bounds()
         {
@@ -278,6 +302,38 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
     }
 
     public TaskWindow CreateTaskWindow() { return new TaskWindow(desktop); }
+
+    public bool ChangeTrayIcon(TaskWindow fixture, int expectedHostPid, bool add)
+    {
+        bool accepted = false;
+        Exception failure = null;
+        var worker = new Thread(() =>
+        {
+            try
+            {
+                if (!SetThreadDesktop(desktop)) throw new Win32Exception();
+                var tray = FindWindow("Shell_TrayWnd", null);
+                if (tray == IntPtr.Zero || GetWindowThreadProcessId(tray, out int pid) == 0 || pid != expectedHostPid)
+                    return;
+                var data = new NotifyIconData
+                {
+                    Size = (uint)Marshal.SizeOf<NotifyIconData>(),
+                    Window = fixture.Handle,
+                    IconId = 1,
+                    Flags = 7, // NIF_MESSAGE | NIF_ICON | NIF_TIP
+                    CallbackMessage = 0x8025,
+                    Icon = LoadIcon(IntPtr.Zero, new IntPtr(32512)), // Shared application icon.
+                    Tooltip = "SuperDesktop isolated notification fixture"
+                };
+                accepted = Shell_NotifyIcon(add ? 0u : 2u, ref data);
+            }
+            catch (Exception error) { failure = error; }
+        });
+        worker.Start();
+        worker.Join();
+        if (failure != null) throw failure;
+        return accepted;
+    }
 
     public long ClickStart() { return ClickTaskbar(22); }
 

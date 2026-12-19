@@ -69,7 +69,7 @@ use taskbar_ui::{
 };
 
 use crate::{
-    notification_client::NotificationClient,
+    notification_client::{NotificationClient, NotificationPresentation, NotificationRefresh},
     provider_client::ProviderClient,
     status_client::{StatusReconciler, SystemStatusClient},
     taskbar_state_client::{TaskbarStateClient, TaskbarStateReconciler, TaskbarStateUpdate},
@@ -6735,6 +6735,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 refresh_foreground
                     .spawn(async move {
                         let mut notification_tick = 0u8;
+                        let mut notification_presentation = NotificationPresentation::new(
+                            refresh_notification_client.borrow().connection_generation(),
+                            refresh_notification_snapshot.borrow().as_ref(),
+                        );
+                        let mut pending_notification = None;
                         let mut pending_superexplorer_focus = None::<PendingSuperExplorerFocus>;
                         let mut task_windows = TaskWindowInventory::subscribe();
                         let mut task_inputs = None;
@@ -6894,10 +6899,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             } else {
                                 Vec::new()
                             };
-                            let notification_result = refresh_notification_client
-                                .borrow_mut()
-                                .poll_snapshot(notification_tick.is_multiple_of(10))
-                                .map(|result| result.map_err(ToOwned::to_owned));
+                            let (notification_result, notification_host) = {
+                                let mut client = refresh_notification_client.borrow_mut();
+                                let result = client.poll_snapshot(notification_tick.is_multiple_of(10));
+                                (result, client.connection_generation())
+                            };
                             let now = Instant::now();
                             {
                                 let mut attention = refresh_attention.borrow_mut();
@@ -6971,17 +6977,28 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         )
                                     },
                                 );
-                            let notification_update = notification_result.map(|result| match result {
-                                Ok(NotificationHostResponse::Snapshot(snapshot)) => Some(snapshot),
-                                Ok(_) => None,
-                                Err(reason) => {
-                                    trace_action(&format!("notification:provider-error:{reason}"));
-                                    None
+                            if let Some(result) = notification_result {
+                                let snapshot = match result {
+                                    Ok(NotificationHostResponse::Snapshot(snapshot)) => Some(snapshot),
+                                    Ok(_) => None,
+                                    Err(reason) => {
+                                        trace_action(&format!("notification:provider-error:{reason}"));
+                                        None
+                                    }
+                                };
+                                if let Some(mut update) = notification_presentation.reconcile(
+                                    &mut refresh_notification_snapshot.borrow_mut(),
+                                    notification_host,
+                                    snapshot,
+                                ) {
+                                    if matches!(
+                                        pending_notification,
+                                        Some(NotificationRefresh::Unavailable | NotificationRefresh::Snapshot { replace_host: true, .. })
+                                    ) && let NotificationRefresh::Snapshot { replace_host, .. } = &mut update {
+                                        *replace_host = true;
+                                    }
+                                    pending_notification = Some(update);
                                 }
-                            });
-                            if let Some(Some(snapshot)) = notification_update.as_ref() {
-                                *refresh_notification_snapshot.borrow_mut() =
-                                    Some(snapshot.clone());
                             }
                             let status_changed = if let Some(result) = status_result {
                                 match result {
@@ -7031,7 +7048,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 && !active_animations
                                 && !appearance_changed
                                 && shell_hotkey_action.is_none()
-                                && notification_update.is_none()
+                                && pending_notification.is_none()
                                 && !status_changed
                                 && !taskbar_changed
                                 && !clock_changed
@@ -7436,18 +7453,22 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                             } else if task_visual_changed || settings_changed {
                                                 cx.notify();
                                             }
-                                            if let Some(snapshot) = notification_update.clone() {
-                                                let changed = if let Some(snapshot) = snapshot {
-                                                    view.notification_area
-                                                        .apply_snapshot(snapshot, 5)
-                                                } else if view
-                                                    .notification_area
-                                                    .provider_available()
-                                                {
-                                                    view.notification_area.provider_unavailable();
-                                                    true
-                                                } else {
-                                                    false
+                                            if let Some(update) = &pending_notification {
+                                                let changed = match update {
+                                                    NotificationRefresh::Snapshot { snapshot, replace_host } => {
+                                                        if *replace_host {
+                                                            view.notification_area.provider_unavailable();
+                                                            trace_action("notification:host-reconnected");
+                                                        }
+                                                        view.notification_area.apply_snapshot(snapshot.clone(), 5)
+                                                    }
+                                                    NotificationRefresh::Unavailable => {
+                                                        let available = view.notification_area.provider_available();
+                                                        if available {
+                                                            view.notification_area.provider_unavailable();
+                                                        }
+                                                        available
+                                                    }
                                                 };
                                                 if changed {
                                                     trace_action(
@@ -7500,6 +7521,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 presented_fullscreen = fullscreen_monitor;
                                 presented_reduce_motion = Some(reduce_motion);
                                 presented_system_status = current_system_snapshot;
+                                pending_notification = None;
                             }
                         }
                     })

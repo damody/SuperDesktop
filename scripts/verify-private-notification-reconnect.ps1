@@ -1,0 +1,99 @@
+#Requires -Version 7.0
+param(
+    [Parameter(Mandatory)][string]$Executable,
+    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-notification-reconnect-' + [Guid]::NewGuid().ToString('N')))
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$exe = (Get-Item -LiteralPath $Executable).FullName
+$expectedHost = (Get-Item -LiteralPath (Join-Path (Split-Path -Parent $exe) 'notification-area-host.exe')).FullName
+$root = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
+$trace = Join-Path $root 'notification.log'
+if (-not ('SuperDesktopPrivatePreview' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot 'PrivateDesktopFixture.cs')
+}
+$environment = [Collections.Generic.Dictionary[string,string]]::new()
+$environment.Add('LOCALAPPDATA', $root)
+$environment.Add('SUPERDESKTOP_VERIFICATION_SURFACE', 'taskbar')
+$environment.Add('SUPERDESKTOP_VERIFICATION_STATE_MATRIX', $null)
+$environment.Add('SUPERDESKTOP_VERIFICATION_NOTIFYICON_COMPAT', '1')
+$environment.Add('SUPERDESKTOP_ACTION_TRACE', $trace)
+$environment.Add('SUPERDESKTOP_NOTIFYICON_TRACE', (Join-Path $root 'transport.log'))
+
+function Count-Trace([string]$Pattern) {
+    if (!(Test-Path -LiteralPath $trace)) { return 0 }
+    return @(Select-String -LiteralPath $trace -Pattern $Pattern).Count
+}
+
+function Wait-For([scriptblock]$Condition, [int]$TimeoutMs) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if (& $Condition) { return $true }
+        Start-Sleep -Milliseconds 40
+    } while ($clock.ElapsedMilliseconds -lt $TimeoutMs)
+    return $false
+}
+
+function Get-VerifiedHost([int]$OldId = 0) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($preview.Id) AND Name='notification-area-host.exe'")
+        foreach ($entry in $children) {
+            if ($entry.ExecutablePath -ine $expectedHost) { throw 'Unexpected notification host path.' }
+            if ($entry.ProcessId -ne $OldId) { return $entry }
+        }
+        Start-Sleep -Milliseconds 80
+    } while ($clock.ElapsedMilliseconds -lt 5000)
+    throw "The private notification host did not start. See $trace."
+}
+
+function Set-TestIcon([int]$HostId, [bool]$Present) {
+    $count = Count-Trace ' notification:snapshot-reconciled$'
+    if (!(Wait-For { $preview.ChangeTrayIcon($fixture, $HostId, $Present) } 4000)) {
+        throw "The private notification host did not accept the fixture mutation. See $trace."
+    }
+    if (!(Wait-For { (Count-Trace ' notification:snapshot-reconciled$') -gt $count } 2500)) {
+        throw "The private taskbar did not display the fixture mutation. See $trace."
+    }
+}
+
+$preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), 20000, $environment)
+$fixture = $null
+try {
+    if (!(Wait-For { (Count-Trace ' taskbar:owned-surfaces:1$') -gt 0 } 5000)) {
+        throw "The private taskbar did not start. See $trace."
+    }
+    $fixture = $preview.CreateTaskWindow()
+    $original = Get-VerifiedHost
+    Set-TestIcon $original.ProcessId $true
+    Set-TestIcon $original.ProcessId $false
+    Set-TestIcon $original.ProcessId $true
+    $beforeIdle = Count-Trace ' notification:snapshot-reconciled$'
+    Start-Sleep -Milliseconds 1150
+    if ((Count-Trace ' notification:snapshot-reconciled$') -ne $beforeIdle) {
+        throw "An unchanged tray was reapplied. See $trace."
+    }
+
+    $stopped = Get-VerifiedHost
+    if ($stopped.ProcessId -ne $original.ProcessId) { throw 'The original private host already exited.' }
+    Stop-Process -Id $stopped.ProcessId
+    $restarted = Get-VerifiedHost $stopped.ProcessId
+    if (!(Wait-For { (Count-Trace ' notification:host-reconnected$') -gt 0 } 4000)) {
+        throw "The private taskbar did not admit the replacement host. See $trace."
+    }
+    Set-TestIcon $restarted.ProcessId $true
+    Set-TestIcon $restarted.ProcessId $false
+    if (!$preview.WaitForExit(21000) -or $preview.ExitCode -ne 0) {
+        throw "The private preview did not exit normally. See $trace."
+    }
+    [ordered]@{
+        originalHostPid = $original.ProcessId
+        restartedHostPid = $restarted.ProcessId
+        trayReconciliations = Count-Trace ' notification:snapshot-reconciled$'
+        trace = $trace
+    } | ConvertTo-Json
+} finally {
+    if ($null -ne $fixture) { $fixture.Dispose() }
+    $preview.Dispose()
+}

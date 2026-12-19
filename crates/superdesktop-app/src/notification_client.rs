@@ -7,7 +7,7 @@ use std::{
 };
 
 use shell_provider_protocol::{
-    NotificationHostResponse, NotificationMutation, NotificationSnapshot,
+    NotificationHostResponse, NotificationMutation, NotificationSnapshot, Validate,
 };
 
 const MAX_CONSECUTIVE_RESTARTS: u8 = 3;
@@ -23,6 +23,52 @@ pub struct NotificationClient {
     consecutive_failures: u8,
     retry_at: Option<Instant>,
     snapshot_deadline: Option<Instant>,
+    connection_generation: u64,
+}
+
+pub(crate) enum NotificationRefresh {
+    Snapshot { snapshot: NotificationSnapshot, replace_host: bool },
+    Unavailable,
+}
+
+pub(crate) struct NotificationPresentation {
+    host: u64,
+    generation: Option<u64>,
+}
+
+impl NotificationPresentation {
+    pub(crate) fn new(host: u64, snapshot: Option<&NotificationSnapshot>) -> Self {
+        Self { host, generation: snapshot.map(|snapshot| snapshot.generation) }
+    }
+
+    pub(crate) fn reconcile(
+        &mut self,
+        latest: &mut Option<NotificationSnapshot>,
+        host: u64,
+        snapshot: Option<NotificationSnapshot>,
+    ) -> Option<NotificationRefresh> {
+        if host < self.host {
+            return None;
+        }
+        let Some(snapshot) = snapshot else {
+            return self.generation.take().map(|_| NotificationRefresh::Unavailable);
+        };
+        if snapshot.validate().is_err() {
+            return None;
+        }
+        let replace_host = self.host != host;
+        if !replace_host
+            && (self.generation.is_some_and(|previous| snapshot.generation < previous)
+                || (self.generation == Some(snapshot.generation)
+                    && latest.as_ref() == Some(&snapshot)))
+        {
+            return None;
+        }
+        self.host = host;
+        self.generation = Some(snapshot.generation);
+        *latest = Some(snapshot.clone());
+        Some(NotificationRefresh::Snapshot { snapshot, replace_host })
+    }
 }
 
 impl NotificationClient {
@@ -41,7 +87,12 @@ impl NotificationClient {
             consecutive_failures: 0,
             retry_at: None,
             snapshot_deadline: None,
+            connection_generation: 0,
         })
+    }
+
+    pub(crate) fn connection_generation(&self) -> u64 {
+        self.connection_generation
     }
 
     pub fn request(
@@ -256,6 +307,7 @@ impl NotificationClient {
         self.child = Some(child);
         self.input = Some(input);
         self.responses = Some(receiver);
+        self.connection_generation = self.connection_generation.saturating_add(1);
         Ok(())
     }
 
@@ -278,6 +330,44 @@ impl Drop for NotificationClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_presentation_ignores_repeated_snapshots_and_accepts_restarted_hosts() {
+        let snapshot = |generation| NotificationSnapshot {
+            generation,
+            icons: Vec::new(),
+            notifications: Vec::new(),
+            windows_events: Default::default(),
+        };
+        let mut latest = Some(snapshot(12));
+        let mut presentation = NotificationPresentation::new(3, latest.as_ref());
+        assert!(presentation.reconcile(&mut latest, 3, Some(snapshot(12))).is_none());
+        assert!(presentation.reconcile(&mut latest, 3, Some(snapshot(11))).is_none());
+
+        // A notification-center action can update its data before the next poll.
+        latest = Some(snapshot(13));
+        assert!(matches!(
+            presentation.reconcile(&mut latest, 3, Some(snapshot(13))),
+            Some(NotificationRefresh::Snapshot { replace_host: false, .. })
+        ));
+        assert!(matches!(
+            presentation.reconcile(&mut latest, 3, None),
+            Some(NotificationRefresh::Unavailable)
+        ));
+        assert!(presentation.reconcile(&mut latest, 3, None).is_none());
+        assert!(matches!(
+            presentation.reconcile(&mut latest, 4, Some(snapshot(0))),
+            Some(NotificationRefresh::Snapshot { replace_host: true, .. })
+        ));
+        assert_eq!(latest, Some(snapshot(0)));
+        assert!(presentation.reconcile(&mut latest, 3, Some(snapshot(13))).is_none());
+
+        // A synchronous action can restart the host between periodic polls.
+        assert!(matches!(
+            presentation.reconcile(&mut latest, 5, Some(snapshot(0))),
+            Some(NotificationRefresh::Snapshot { replace_host: true, .. })
+        ));
+    }
 
     #[test]
     fn snapshots_remain_pending_without_blocking_the_ui_or_overlapping() {

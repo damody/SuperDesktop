@@ -32,6 +32,7 @@ pub struct NotificationAreaModel {
     focus: Option<IconKey>,
     latency_samples_ms: Vec<u64>,
     provider_available: bool,
+    visible_capacity: usize,
 }
 
 impl NotificationAreaModel {
@@ -50,17 +51,22 @@ impl NotificationAreaModel {
             .map(|icon| (icon.key.clone(), icon))
             .collect();
         let changed = !self.provider_available
-            || self.generation != next_generation
-            || self.icons != next_icons;
+            || self.icons != next_icons
+            || self.visible_capacity != visible_capacity;
         self.generation = next_generation;
+        if !changed {
+            return false;
+        }
         self.icons = next_icons;
         self.provider_available = true;
+        self.visible_capacity = visible_capacity;
         self.relayout(visible_capacity);
-        changed
+        true
     }
 
     pub fn provider_unavailable(&mut self) {
         self.provider_available = false;
+        self.generation = 0;
         self.icons.clear();
         self.visible.clear();
         self.overflow.clear();
@@ -220,6 +226,30 @@ mod tests {
             },
             always_visible: always,
         }
+    }
+
+    #[test]
+    fn tray_only_updates_visible_changes_and_accepts_a_restarted_generation() {
+        let mut model = NotificationAreaModel::default();
+        let snapshot = |generation, icons| NotificationSnapshot {
+            generation,
+            icons,
+            notifications: Vec::new(),
+            windows_events: Default::default(),
+        };
+        let icons = vec![icon("test", 1, false), icon("test", 2, false)];
+        assert!(model.apply_snapshot(snapshot(8, icons.clone()), 1));
+        assert!(!model.apply_snapshot(snapshot(9, icons.clone()), 1));
+        assert_eq!(model.visible().len(), 1);
+        assert!(!model.apply_snapshot(snapshot(8, Vec::new()), 2));
+        assert!(model.apply_snapshot(snapshot(9, icons), 2));
+        assert_eq!(model.visible().len(), 2);
+        assert!(model.apply_snapshot(snapshot(10, vec![icon("test", 2, false)]), 2));
+        assert_eq!(model.visible()[0].icon_id, 2);
+
+        model.provider_unavailable();
+        assert!(model.apply_snapshot(snapshot(1, vec![icon("test", 3, false)]), 2));
+        assert_eq!(model.visible()[0].icon_id, 3);
     }
 
     #[test]
