@@ -316,10 +316,20 @@ pub fn set_owned_taskbar_edge_clip(
         if width <= 0 || height <= 2 {
             return Err("taskbar-auto-hide-clip-geometry".into());
         }
-        let region = match edge {
-            TaskbarEdge::Bottom => CreateRectRgn(0, height - 2, width, height),
-            TaskbarEdge::Top => CreateRectRgn(0, 0, width, 2),
+        let mut window = RECT::default();
+        let mut origin = POINT::default();
+        GetWindowRect(hwnd, &mut window).map_err(|error| error.to_string())?;
+        if !ClientToScreen(hwnd, &mut origin).as_bool() {
+            return Err("taskbar-auto-hide-clip-origin-unavailable".into());
+        }
+        // Region coordinates start at the outer window, including the resize frame.
+        let left = origin.x - window.left;
+        let client_top = origin.y - window.top;
+        let strip_top = match edge {
+            TaskbarEdge::Bottom => client_top + height - 2,
+            TaskbarEdge::Top => client_top,
         };
+        let region = CreateRectRgn(left, strip_top, left + width, strip_top + 2);
         if region.is_invalid() {
             return Err("taskbar-auto-hide-clip-region".into());
         }
@@ -447,21 +457,12 @@ pub fn physical_cursor_position() -> Result<(i32, i32), String> {
     }
 }
 
-pub fn move_owned_taskbar_client(
-    hwnd_identity: isize,
-    left: i32,
-    top: i32,
-    width: i32,
-    height: i32,
-) -> Result<bool, String> {
-    if hwnd_identity == 0 || width <= 0 || height <= 0 {
-        return Err("taskbar-endpoint-invalid".into());
-    }
+pub fn owned_window_client_rect(hwnd_identity: isize) -> Result<(i32, i32, i32, i32), String> {
     let hwnd = HWND(hwnd_identity as *mut c_void);
     let mut owner_pid = 0;
     let mut client = RECT::default();
     let mut origin = POINT::default();
-    // SAFETY: queries use local output storage and occur before any mutation.
+    // SAFETY: getters use local output storage and only read a live owned window.
     unsafe {
         if !IsWindow(Some(hwnd)).as_bool() {
             return Err("taskbar-endpoint-retired".into());
@@ -476,11 +477,20 @@ pub fn move_owned_taskbar_client(
             return Err("taskbar-endpoint-origin-unavailable".into());
         }
     }
-    if origin.x == left
-        && origin.y == top
-        && client.right - client.left == width
-        && client.bottom - client.top == height
-    {
+    Ok((origin.x, origin.y, client.right - client.left, client.bottom - client.top))
+}
+
+pub fn move_owned_taskbar_client(
+    hwnd_identity: isize,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+) -> Result<bool, String> {
+    if hwnd_identity == 0 || width <= 0 || height <= 0 {
+        return Err("taskbar-endpoint-invalid".into());
+    }
+    if owned_window_client_rect(hwnd_identity)? == (left, top, width, height) {
         return Ok(false);
     }
     configure_and_show_taskbar_window(hwnd_identity, left, top, width, height)?;
@@ -2267,6 +2277,29 @@ mod tests {
             unsafe { windows::Win32::Graphics::Gdi::GetWindowRgnBox(hwnd, &mut region) };
         assert_ne!(region_type.0, 0);
         assert_eq!((region.top, region.bottom), (0, 2));
+        assert!(set_owned_taskbar_auto_hide_clip(hwnd.0 as isize, false).unwrap());
+
+        assert!(set_owned_taskbar_dock(hwnd.0 as isize, true, TaskbarEdge::Top).unwrap());
+        let (client_x, client_y, client_width, client_height) =
+            owned_window_client_rect(hwnd.0 as isize).unwrap();
+        let mut outer = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut outer).unwrap() };
+        let frame_left = client_x - outer.left;
+        let frame_top = client_y - outer.top;
+        assert!(frame_left > 0 && frame_top > 0);
+        for (edge, strip_top) in [
+            (TaskbarEdge::Top, frame_top),
+            (TaskbarEdge::Bottom, frame_top + client_height - 2),
+        ] {
+            assert!(set_owned_taskbar_edge_clip(hwnd.0 as isize, true, edge).unwrap());
+            let region_type =
+                unsafe { windows::Win32::Graphics::Gdi::GetWindowRgnBox(hwnd, &mut region) };
+            assert_ne!(region_type.0, 0);
+            assert_eq!(
+                (region.left, region.top, region.right, region.bottom),
+                (frame_left, strip_top, frame_left + client_width, strip_top + 2),
+            );
+        }
         assert!(set_owned_taskbar_auto_hide_clip(hwnd.0 as isize, false).unwrap());
         unsafe { DestroyWindow(hwnd).unwrap() };
         assert!(move_owned_taskbar_client(hwnd.0 as isize, 0, 0, 640, 70).is_err());

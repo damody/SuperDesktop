@@ -30,7 +30,8 @@ use platform_win::common::{
     shell_hotkey::ShellHotkeyAction,
     taskbar::{
         MinimizedWindowShelf, OwnedTaskWindow, TaskWindowInventory, configure_and_show_taskbar_window,
-        move_owned_taskbar_client, owned_taskbar_resize_active, physical_cursor_position,
+        move_owned_taskbar_client, owned_taskbar_resize_active, owned_window_client_rect,
+        physical_cursor_position,
         post_owned_taskbar_reveal, promote_owned_popup_topmost, reconcile_owned_taskbar_visibility,
         set_owned_taskbar_auto_hide_clip, set_owned_taskbar_dock, set_owned_taskbar_edge_clip,
         snapshot_task_windows, take_owned_taskbar_display_events, task_window_monitor_name,
@@ -4214,7 +4215,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
         .or_else(|| current_wallpaper_path().ok());
     let auto_hide_verification = verification_surface.as_deref() == Some("taskbar-auto-hide");
     let idle_desktop_verification = verification_surface.as_deref() == Some("desktop-idle");
-    let start_latency_verification = verification_surface.as_deref() == Some("start-latency");
+    let start_placement_verification =
+        verification_surface.as_deref() == Some("start-placement");
+    let start_latency_verification = start_placement_verification
+        || verification_surface.as_deref() == Some("start-latency");
     let indexed_search_verification =
         verification_surface.as_deref() == Some("start-indexed-search");
     let monitor_discovery_verification = verification_surface.as_deref() == Some("taskbar-hotplug");
@@ -4819,7 +4823,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     ),
                 );
                 if hidden_start_verification {
-                    taskbar_options.show = false;
+                    taskbar_options.show = start_placement_verification;
                     taskbar_options.focus = false;
                 }
                 let taskbar = cx.open_window(
@@ -4873,6 +4877,16 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     });
                     let configured = hwnd(window).and_then(|value| {
                         if hidden_start_verification {
+                            if start_placement_verification {
+                                configure_and_show_taskbar_window(
+                                    value,
+                                    geometry.left,
+                                    geometry.top,
+                                    geometry.width,
+                                    geometry.height,
+                                )
+                                .map_err(|_| "taskbar-placement-verification")?;
+                            }
                             return Ok(());
                         }
                         let mut lease = ControlledShellCapability::attach_controlled_window(value)
@@ -5129,7 +5143,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     start_height,
                                 ));
                                 if hidden_start_verification {
-                                    options.show = false;
+                                    options.show = start_placement_verification;
                                     options.focus = false;
                                 }
                                 let opened = app.open_window(options, move |window, cx| {
@@ -6266,8 +6280,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 trace_action("wallpaper:loaded");
             }
 
-            let first_taskbar = live_taskbars.borrow().first().map(|surface| surface.handle);
-            if start_latency_verification && let Some(taskbar) = first_taskbar {
+            let first_taskbar = live_taskbars.borrow().first().map(|surface| {
+                (surface.handle, Rc::clone(&surface.start))
+            });
+            if start_latency_verification && let Some((taskbar, ref start_slot)) = first_taskbar {
+                let start_slot = Rc::clone(start_slot);
                 let background = cx.background_executor().clone();
                 let foreground = cx.foreground_executor().clone();
                 let application = cx.to_async();
@@ -6286,6 +6303,22 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     .flatten()
                                     .ok_or("missing launcher callback")?;
                                 callback(LauncherInvocation::ToggleStart, app);
+                                if start_placement_verification && step % 2 == 0 {
+                                    let taskbar_hwnd = taskbar.update(app, |_, window, _| hwnd(window))
+                                        .map_err(|_| "could not read taskbar window")??;
+                                    let start = (*start_slot.borrow()).ok_or("missing Start window")?;
+                                    let start_hwnd = start.update(app, |_, window, _| hwnd(window))
+                                        .map_err(|_| "could not read Start window")??;
+                                    let (_, bar_top, _, bar_height) = owned_window_client_rect(taskbar_hwnd)
+                                        .map_err(|_| "could not read taskbar placement")?;
+                                    let (_, start_top, _, start_height) = owned_window_client_rect(start_hwnd)
+                                        .map_err(|_| "could not read Start placement")?;
+                                    trace_action(&format!(
+                                        "start:anchored-bounds:{bar_top}:{}:{start_top}:{}",
+                                        bar_top + bar_height,
+                                        start_top + start_height,
+                                    ));
+                                }
                                 Ok::<(), &str>(())
                             });
                             if !matches!(result, Ok(Ok(()))) {

@@ -158,6 +158,12 @@ to the Start model. Physical input delivery, compositor presentation, and icon
 loading are outside these timings. Physical click-to-display timing and a
 matched Windows Explorer and WinRust desktop comparison remain to be measured.
 
+For a placement check, add `-VerifyPlacement -TaskbarEdge top`, then repeat with
+`-TaskbarEdge bottom`. The fixture uses real Windows client bounds on a separate
+desktop with seeded task data. It opens Start ten times and checks the gap to
+the taskbar on the selected side. AppBar registration and screen presentation
+are outside this check. Use the default hidden fixture for latency comparisons.
+
 ### Matched release preview on 2026-12-20
 
 Windows 11 build 26300, 32 logical processors. The earlier Start benchmark

@@ -2,6 +2,9 @@
 param(
     [Parameter(Mandatory)]
     [string]$Executable,
+    [ValidateSet("bottom", "top")]
+    [string]$TaskbarEdge = "bottom",
+    [switch]$VerifyPlacement,
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ("superdesktop-start-" + [Guid]::NewGuid().ToString('N')))
 )
 
@@ -10,19 +13,38 @@ $ErrorActionPreference = 'Stop'
 $exe = (Get-Item -LiteralPath $Executable).FullName
 $runDirectory = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
 $trace = Join-Path $runDirectory 'start.log'
-$process = Start-Process -FilePath $exe -ArgumentList '--verification-capture-ms', '12000' `
-    -WorkingDirectory (Split-Path -Parent $exe) -WindowStyle Hidden -PassThru `
-    -Environment @{
-        LOCALAPPDATA = $runDirectory
-        SUPERDESKTOP_VERIFICATION_SURFACE = 'start-latency'
-        SUPERDESKTOP_VERIFICATION_STATE_MATRIX = $null
-        SUPERDESKTOP_ACTION_TRACE = $trace
-    } -RedirectStandardOutput (Join-Path $runDirectory 'stdout.log') `
-    -RedirectStandardError (Join-Path $runDirectory 'stderr.log')
-
+$settingsDirectory = New-Item -ItemType Directory -Path (Join-Path $runDirectory 'SuperDesktop')
+@{ schema_version = 1; taskbar = @{ edge = $TaskbarEdge } } | ConvertTo-Json |
+    Set-Content -LiteralPath (Join-Path $settingsDirectory.FullName 'settings.json')
+$surface = if ($VerifyPlacement) { 'start-placement' } else { 'start-latency' }
+$verificationEnvironment = @{
+    LOCALAPPDATA = $runDirectory
+    SUPERDESKTOP_VERIFICATION_SURFACE = $surface
+    SUPERDESKTOP_VERIFICATION_STATE_MATRIX = if ($VerifyPlacement) { '1' } else { $null }
+    SUPERDESKTOP_ACTION_TRACE = $trace
+}
+$process = $null
 try {
-    if (!$process.WaitForExit(20000) -or $process.ExitCode -ne 0) {
-        throw "Start verification preview did not exit normally. See $runDirectory."
+    if ($VerifyPlacement) {
+        if (-not ('SuperDesktopPlacementFixture' -as [type])) {
+            Add-Type -Path (Join-Path $PSScriptRoot 'StartPlacementFixture.cs')
+        }
+        $fixtureEnvironment = [Collections.Generic.Dictionary[string,string]]::new()
+        foreach ($name in $verificationEnvironment.Keys) {
+            $fixtureEnvironment.Add($name, $verificationEnvironment[$name])
+        }
+        $exitCode = [SuperDesktopPlacementFixture]::Run($exe, (Split-Path -Parent $exe), $fixtureEnvironment)
+        if ($exitCode -ne 0) {
+            throw "Start placement preview exited with code $exitCode. See $runDirectory."
+        }
+    } else {
+        $process = Start-Process -FilePath $exe -ArgumentList '--verification-capture-ms', '12000' `
+            -WorkingDirectory (Split-Path -Parent $exe) -WindowStyle Hidden -PassThru `
+            -Environment $verificationEnvironment -RedirectStandardOutput (Join-Path $runDirectory 'stdout.log') `
+            -RedirectStandardError (Join-Path $runDirectory 'stderr.log')
+        if (!$process.WaitForExit(20000) -or $process.ExitCode -ne 0) {
+            throw "Start verification preview did not exit normally. See $runDirectory."
+        }
     }
     $events = Get-Content -LiteralPath $trace
     $draws = @(
@@ -41,10 +63,27 @@ try {
         !($events -match '^\d+ start:latency-verification-complete$')) {
         throw "Expected ten complete Start open and close cycles. See $trace."
     }
+    $anchorGaps = @(
+        foreach ($event in $events) {
+            if ($event -match '^\d+ start:anchored-bounds:(-?\d+):(-?\d+):(-?\d+):(-?\d+)$') {
+                $barTop = [int]$Matches[1]
+                $barBottom = [int]$Matches[2]
+                $startTop = [int]$Matches[3]
+                $startBottom = [int]$Matches[4]
+                if ($TaskbarEdge -eq 'top') { $startTop - $barBottom }
+                else { $barTop - $startBottom }
+            }
+        }
+    )
+    if ($VerifyPlacement -and ($anchorGaps.Count -ne 10 -or ($anchorGaps | Where-Object { $_ -lt 0 -or $_ -gt 100 }))) {
+        throw "Expected Start to open beside the $TaskbarEdge taskbar on every cycle. See $trace."
+    }
     $warm = @($draws[1..9] | Sort-Object)
     $warmCatalogs = @($catalogs[1..9] | Sort-Object)
     $record = [ordered]@{
-        scenario = 'Hidden preview from launcher callback to first GPUI draw'
+        scenario = if ($VerifyPlacement) { 'Placement on a separate Windows desktop' } else { 'Hidden preview from launcher callback to first GPUI draw' }
+        taskbarEdge = $TaskbarEdge
+        anchorGapsPx = $anchorGaps
         firstOpenMs = $draws[0] / 1000.0
         warmMedianMs = $warm[4] / 1000.0
         warmMaximumMs = $warm[-1] / 1000.0
@@ -58,6 +97,8 @@ try {
     $record | Set-Content -LiteralPath (Join-Path $runDirectory 'samples.json')
     $record
 } finally {
-    if (!$process.HasExited) { $process.Kill() }
-    $process.Dispose()
+    if ($null -ne $process) {
+        if (!$process.HasExited) { $process.Kill() }
+        $process.Dispose()
+    }
 }
