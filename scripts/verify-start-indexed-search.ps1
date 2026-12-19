@@ -9,6 +9,10 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $app = (Get-Item -LiteralPath $Executable).FullName
 $explorerApp = (Get-Item -LiteralPath $SuperExplorerPath).FullName
+$indexedHelper = Join-Path (Split-Path -Parent $explorerApp) 'superexplorer-indexed-search.exe'
+if (!(Test-Path -LiteralPath $indexedHelper -PathType Leaf)) {
+    throw "The indexed search helper is missing next to the selected SuperExplorer executable: $indexedHelper"
+}
 $root = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
 $runs = foreach ($scenario in @('indexed', 'index-unavailable')) {
     $directory = (New-Item -ItemType Directory -Path (Join-Path $root $scenario)).FullName
