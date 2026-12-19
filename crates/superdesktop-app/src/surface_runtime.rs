@@ -52,7 +52,7 @@ use explorer_i18n::Catalog;
 use taskbar_ui::{
     AccessibleTask, AltTabView, AutoHideEffect, AutoHideInput, AutoHideState, CoreStatus,
     FlyoutAction, HOVER_PREVIEW_CLOSE_GRACE_MS, HOVER_PREVIEW_DELAY_MS,
-    HoverPreviewController, JumpListModel, JumpListView, NotificationAreaModel,
+    HoverPreviewController, JumpListModel, JumpListView, LauncherInvocation, NotificationAreaModel,
     NotificationCenterAction, NotificationOverflowView, PreviewCard, ProgressState, ProviderState,
     ShowDesktopObservation, ShowDesktopPlan, ShowDesktopSession, ShowDesktopTarget, StartActions,
     StartPowerAction, StartResizeLimits, StartSnapshot, StartView, StatusRegion,
@@ -4481,20 +4481,31 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         alignment: production_taskbar_settings.alignment,
                         locked: production_taskbar_settings.locked,
                         callbacks: Some(TaskbarCallbacks {
-                            start: Rc::new(move |app| {
+                            start: Rc::new(move |invocation, app| {
                                 guard_ui_action("start", || {
                                 trace_action("start");
                                 let existing_start = *start_window_for_taskbar.borrow();
                                 if let Some(existing) = existing_start {
                                     if existing
-                                        .update(app, |view, window, _| {
-                                            view.flush_window_size(window);
-                                            window.remove_window();
+                                        .update(app, |view, window, cx| {
+                                            match invocation {
+                                                LauncherInvocation::ToggleStart => {
+                                                    view.flush_window_size(window);
+                                                    window.remove_window();
+                                                }
+                                                LauncherInvocation::FocusSearch => {
+                                                    view.focus_search(window, cx);
+                                                }
+                                            }
                                         })
                                         .is_ok()
                                     {
-                                        *start_window_for_taskbar.borrow_mut() = None;
-                                        trace_action("start:closed");
+                                        if invocation == LauncherInvocation::ToggleStart {
+                                            *start_window_for_taskbar.borrow_mut() = None;
+                                            trace_action("start:closed");
+                                        } else {
+                                            trace_action("start:search-focused");
+                                        }
                                         return;
                                     }
                                     *start_window_for_taskbar.borrow_mut() = None;
@@ -5977,7 +5988,13 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 );
                                             }
                                         }
-                                        ShellHotkeyAction::OpenSearch => {
+                                        ShellHotkeyAction::OpenSearch | ShellHotkeyAction::ToggleStart => {
+                                            let (invocation, trace) =
+                                                if action == ShellHotkeyAction::OpenSearch {
+                                                    (LauncherInvocation::FocusSearch, "shell-hotkey:search")
+                                                } else {
+                                                    (LauncherInvocation::ToggleStart, "shell-hotkey:start-toggle")
+                                                };
                                             let callback = refresh_handles.iter().find_map(|handle| {
                                                 handle
                                                     .update(app, |view, _, _| {
@@ -5989,27 +6006,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                     .flatten()
                                             });
                                             if let Some(callback) = callback {
-                                                callback(app);
-                                                trace_action("shell-hotkey:search");
-                                            }
-                                        }
-                                        ShellHotkeyAction::ToggleStart => {
-                                            let callback = refresh_handles.iter().find_map(|handle| {
-                                                handle
-                                                    .update(app, |view, _, _| {
-                                                        view.callbacks.as_ref().map(|callbacks| {
-                                                            Rc::clone(&callbacks.start)
-                                                        })
-                                                    })
-                                                    .ok()
-                                                    .flatten()
-                                            });
-                                            if let Some(callback) = callback {
-                                                callback(app);
-                                                trace_action("shell-hotkey:start-toggle");
+                                                callback(invocation, app);
+                                                trace_action(trace);
                                             } else {
                                                 report_error(
-                                                    "shell-hotkey:start-toggle",
+                                                    trace,
                                                     "no live taskbar Start callback is available",
                                                 );
                                             }
@@ -7743,6 +7744,9 @@ mod live_parity_tests {
             "ShellHotkeyAction::OpenSearch",
             "ShellHotkeyAction::ToggleStart",
             "Rc::clone(&callbacks.start)",
+            "LauncherInvocation::FocusSearch",
+            "view.focus_search(window, cx)",
+            "callback(invocation, app)",
             "shell-hotkey:start-toggle",
             "no live taskbar Start callback is available",
             "taskbar:monitor-geometry-reconciled",

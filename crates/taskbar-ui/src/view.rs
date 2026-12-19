@@ -286,9 +286,15 @@ impl Render for NotificationTooltip {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LauncherInvocation {
+    ToggleStart,
+    FocusSearch,
+}
+
 #[derive(Clone)]
 pub struct TaskbarCallbacks {
-    pub start: Rc<dyn Fn(&mut App)>,
+    pub start: Rc<dyn Fn(LauncherInvocation, &mut App)>,
     pub show_desktop: Rc<dyn Fn(&mut App)>,
     pub task_view: Rc<dyn Fn(&mut App)>,
     pub task: TaskPrimaryCallback,
@@ -398,6 +404,7 @@ impl Render for TaskbarView {
         let system_flyout: Option<SystemFlyoutKind> = None;
         let start_key = start.clone();
         let search_callback = start.clone();
+        let search_key = start.clone();
         let task_view_key = task_view.clone();
         let keyboard_focus = self.keyboard_focus.clone();
         let dismiss_focus = self.keyboard_focus.clone();
@@ -692,14 +699,14 @@ impl Render for TaskbarView {
                     })
                     .on_click(move |_, _, cx| {
                         if let Some(callback) = &start {
-                            callback(cx);
+                            callback(LauncherInvocation::ToggleStart, cx);
                         }
                     })
                     .on_key_down(move |event, _, cx| {
                         if matches!(event.keystroke.key.as_str(), "enter" | "space")
                             && let Some(callback) = &start_key
                         {
-                            callback(cx);
+                            callback(LauncherInvocation::ToggleStart, cx);
                         }
                     })
                     .child(
@@ -715,6 +722,7 @@ impl Render for TaskbarView {
             )
             .when(search_mode != TaskbarSearchMode::Hidden, |element| {
                 let search = search_callback.clone();
+                let search_key = search_key.clone();
                 element.child(
                     div()
                         .id("taskbar-search-control")
@@ -740,7 +748,17 @@ impl Render for TaskbarView {
                             style.border_2().border_color(rgb(tokens.focus))
                         })
                         .on_click(move |_, _, cx| {
-                            if let Some(callback) = &search { callback(cx); }
+                            if let Some(callback) = &search {
+                                callback(LauncherInvocation::FocusSearch, cx);
+                            }
+                        })
+                        .on_key_down(move |event, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                && let Some(callback) = &search_key
+                            {
+                                cx.stop_propagation();
+                                callback(LauncherInvocation::FocusSearch, cx);
+                            }
                         })
                         .child("⌕")
                         .when(search_mode == TaskbarSearchMode::Box, |element| element.child(search_label)),

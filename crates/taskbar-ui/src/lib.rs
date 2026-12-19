@@ -83,9 +83,9 @@ pub use tracker::{
     Eligibility, OwnedWindowEvent, TaskWindow, TrackerPush, WindowObservation, WindowTracker,
 };
 pub use view::{
-    NotificationOverflowCallback, SystemControlContextCallback, SystemFlyoutCallback,
-    TaskHoverCallback, TaskPrimaryCallback, TaskbarBackgroundContextCallback, TaskbarCallbacks,
-    TaskbarResizeCallback, TaskbarView,
+    LauncherInvocation, NotificationOverflowCallback, SystemControlContextCallback,
+    SystemFlyoutCallback, TaskHoverCallback, TaskPrimaryCallback, TaskbarBackgroundContextCallback,
+    TaskbarCallbacks, TaskbarResizeCallback, TaskbarView,
 };
 pub use windows_metrics::WindowsGuiMetrics;
 

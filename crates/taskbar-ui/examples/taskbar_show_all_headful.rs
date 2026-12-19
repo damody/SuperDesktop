@@ -102,7 +102,7 @@ fn main() -> ExitCode {
             ));
             let popup_for_callback = Rc::clone(&popup_slot);
             let callbacks = TaskbarCallbacks {
-                start: Rc::new(|_| {}),
+                start: Rc::new(|_, _| {}),
                 show_desktop: Rc::new(|_| {}),
                 task_view: Rc::new(|_| {}),
                 task: Rc::new(|_, _, _, _| {}),

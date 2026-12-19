@@ -718,6 +718,13 @@ impl StartView {
         self.flush_resize()
     }
 
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.dismiss_power();
+        window.activate_window();
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
     pub fn attach_resize_observers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let initial = self.resize_limits.clamp(Self::logical_window_size(window));
         self.resize_state.initialize(initial);
