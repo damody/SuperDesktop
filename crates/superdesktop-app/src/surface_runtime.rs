@@ -491,16 +491,10 @@ fn resolve_superexplorer() -> Result<explorer_bridge::ResolvedExecutable, String
 struct DownloadsRevealResident(std::process::Child);
 
 impl DownloadsRevealResident {
-    fn start() -> Option<Self> {
+    fn start(executable: &Path) -> Option<Self> {
         use std::process::{Command, Stdio};
 
-        let executable = resolve_superexplorer().ok()?.path;
-        let helper = executable.with_file_name("superexplorer-shell-reveal.exe");
-        let resolved = helper.canonicalize().ok()?;
-        if resolved.parent() != executable.parent() || !resolved.is_file() {
-            return None;
-        }
-        match Command::new(resolved)
+        match Command::new(executable)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -531,6 +525,73 @@ impl Drop for DownloadsRevealResident {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+struct DownloadsRevealSupervisor {
+    shutdown: mpsc::Sender<()>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DownloadsRevealSupervisor {
+    fn start() -> Option<Self> {
+        let executable = resolve_superexplorer().ok()?.path;
+        let helper = executable.with_file_name("superexplorer-shell-reveal.exe");
+        let resolved = helper.canonicalize().ok()?;
+        if resolved.parent() != executable.parent() || !resolved.is_file() {
+            return None;
+        }
+        Self::start_worker(Duration::from_secs(5), move || {
+            DownloadsRevealResident::start(&resolved)
+        })
+    }
+
+    fn start_worker(
+        retry_interval: Duration,
+        mut start: impl FnMut() -> Option<DownloadsRevealResident> + Send + 'static,
+    ) -> Option<Self> {
+        let (shutdown, receiver) = mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("downloads-reveal-supervisor".into())
+            .spawn(move || {
+                let mut resident: Option<DownloadsRevealResident> = None;
+                while matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                    if resident.as_mut().is_some_and(|helper| {
+                        helper.0.try_wait().is_ok_and(|status| status.is_some())
+                    }) {
+                        trace_action("downloads-reveal:resident-exited");
+                        resident = None;
+                    }
+                    if resident.is_none() {
+                        resident = start();
+                    }
+                    if !matches!(
+                        receiver.recv_timeout(retry_interval),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        break;
+                    }
+                }
+            });
+        match worker {
+            Ok(worker) => Some(Self {
+                shutdown,
+                worker: Some(worker),
+            }),
+            Err(error) => {
+                report_error("downloads-reveal:supervisor", error);
+                None
+            }
+        }
+    }
+}
+
+impl Drop for DownloadsRevealSupervisor {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
@@ -3644,7 +3705,7 @@ fn superexplorer_executable() -> Option<PathBuf> {
 pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> {
     enable_per_monitor_v2()?;
     let _downloads_reveal = if shell {
-        DownloadsRevealResident::start()
+        DownloadsRevealSupervisor::start()
     } else {
         None
     };
@@ -6548,6 +6609,63 @@ mod live_parity_tests {
     use std::time::Instant;
     use taskbar_ui::TaskbarContextCommand;
     use taskbar_ui::WindowsGuiMetrics;
+
+    #[test]
+    fn downloads_reveal_supervisor_restarts_an_exited_child_and_closes_its_replacement() {
+        use std::{
+            io::Read as _,
+            process::{Command, Stdio},
+            sync::mpsc,
+            time::Duration,
+        };
+
+        let executable = std::env::current_exe().unwrap();
+        let (launched, observed) = mpsc::channel();
+        let mut launches = 0;
+        let supervisor = super::DownloadsRevealSupervisor::start_worker(
+            Duration::from_millis(20),
+            move || {
+                launches += 1;
+                let mut child = Command::new(&executable)
+                    .args([
+                        "--exact",
+                        "surface_runtime::live_parity_tests::downloads_reveal_stdin_fixture",
+                        "--ignored",
+                        "--nocapture",
+                    ])
+                    .stdin(if launches == 1 {
+                        Stdio::null()
+                    } else {
+                        Stdio::piped()
+                    })
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                launched
+                    .send((child.id(), child.stdout.take().unwrap()))
+                    .unwrap();
+                Some(super::DownloadsRevealResident(child))
+            },
+        )
+        .unwrap();
+
+        let (first, _) = observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (replacement, mut output) = observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(first, replacement);
+        drop(supervisor);
+        let mut response = String::new();
+        output.read_to_string(&mut response).unwrap();
+        assert!(response.contains("reveal owner pipe closed"), "{response}");
+        assert!(observed.try_recv().is_err());
+    }
+
+    #[test]
+    #[ignore = "child process for the Downloads reveal supervisor test"]
+    fn downloads_reveal_stdin_fixture() {
+        std::io::read_to_string(std::io::stdin()).unwrap();
+        println!("reveal owner pipe closed");
+    }
 
     #[test]
     fn shell_attention_flashes_then_holds_until_activation() {
