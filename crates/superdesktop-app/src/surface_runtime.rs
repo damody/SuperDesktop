@@ -1600,56 +1600,23 @@ fn reconcile_minimized_window_shelf_snapshot(shelf: &Rc<RefCell<MinimizedWindowS
 
 fn activate_task(
     stable_id: &str,
-    observed_foreground: bool,
-    observed_minimized: bool,
     minimized_window_shelf: &Rc<RefCell<MinimizedWindowShelf>>,
 ) {
+    use platform_win::common::taskbar::{TaskPrimaryOutcome, activate_taskbar_window};
+
     trace_action("task");
     trace_action(&format!("task:identity:{stable_id}"));
-    let Some(hex) = stable_id.rsplit(':').next() else {
-        return;
-    };
-    let Ok(hwnd) = usize::from_str_radix(hex, 16) else {
-        return;
-    };
-    let Ok(windows) = snapshot_task_windows() else {
-        return;
-    };
-    let Some(window) = windows
-        .into_iter()
-        .find(|window| window.hwnd_identity == hwnd as isize)
-    else {
-        return;
-    };
-    let action = if observed_foreground {
-        platform_win::common::taskbar::WindowAction::Minimize
-    } else {
-        platform_win::common::taskbar::WindowAction::RestoreAndActivate
-    };
-    let trace = match action {
-        platform_win::common::taskbar::WindowAction::Minimize => "task:left-minimized",
-        platform_win::common::taskbar::WindowAction::RestoreAndActivate if observed_minimized => {
-            "task:left-restored-activated"
-        }
-        platform_win::common::taskbar::WindowAction::RestoreAndActivate => "task:left-activated",
-        platform_win::common::taskbar::WindowAction::Activate => "task:left-activated",
-        _ => "task:left-action",
-    };
-    if platform_win::common::taskbar::apply_window_action_to_owned_identity(
-        window.hwnd_identity,
-        window.process_id,
-        &window.window_identity,
-        action,
-    )
-    .is_ok()
-    {
-        if action == platform_win::common::taskbar::WindowAction::Minimize {
+    let trace = match activate_taskbar_window(stable_id) {
+        Ok(TaskPrimaryOutcome::Minimized) => {
             reconcile_minimized_window_shelf_snapshot(minimized_window_shelf);
+            "task:left-minimized"
         }
-        trace_action(trace);
-    } else {
-        trace_action("task:left-action-rejected");
-    }
+        Ok(TaskPrimaryOutcome::Activated) => "task:left-activated",
+        Ok(TaskPrimaryOutcome::RestoredAndActivated) => "task:left-restored-activated",
+        Err(reason) if reason == "task-window-foreground-denied" => "task:left-foreground-denied",
+        Err(_) => "task:left-action-rejected",
+    };
+    trace_action(trace);
 }
 
 fn show_desktop_observation(
@@ -5445,15 +5412,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     trace_action("task-view:opened");
                                 }
                             }),
-                            task: Rc::new(move |stable_id, observed_active, observed_minimized, app| {
+                            task: Rc::new(move |stable_id, _, _, app| {
                                 let group_ids = group_window_ids(stable_id);
                                 if group_ids.len() <= 1 {
-                                    activate_task(
-                                        stable_id,
-                                        observed_active,
-                                        observed_minimized,
-                                        &minimized_shelf_for_task,
-                                    );
+                                    activate_task(stable_id, &minimized_shelf_for_task);
                                     return;
                                 }
                                 let Some(flyout_monitor) = current_taskbar_monitor(&flyout_monitor) else {
@@ -8238,7 +8200,7 @@ mod live_parity_tests {
             "shell.then_some(&refresh_minimized_window_shelf)",
             "task:minimized-shelved",
             "report_error(\n            \"task:minimized-shelf\"",
-            "action == platform_win::common::taskbar::WindowAction::Minimize",
+            "Ok(TaskPrimaryOutcome::Minimized)",
             "reconcile_minimized_window_shelf_snapshot(minimized_window_shelf)",
             "shelf.borrow().task_windows(windows)",
         ] {

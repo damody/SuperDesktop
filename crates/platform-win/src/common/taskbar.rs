@@ -1475,9 +1475,9 @@ pub fn apply_window_action(hwnd_identity: isize, action: WindowAction) -> Result
         WindowAction::Restore => restore_and_show_window(hwnd),
         WindowAction::RestoreAndActivate => {
             prepare_window_for_activation(hwnd)?;
-            unsafe { SetForegroundWindow(hwnd) }
-                .ok()
-                .map_err(|e| e.to_string())
+            unsafe { SetForegroundWindow(hwnd).as_bool() }
+                .then_some(())
+                .ok_or_else(|| "task-window-foreground-denied".into())
         }
         WindowAction::Close => {
             unsafe { PostMessageW(Some(hwnd), WM_CLOSE, Default::default(), Default::default()) }
@@ -1534,6 +1534,57 @@ pub fn apply_window_action_to_owned_identity(
         return Err("task-window-identity-mismatch".into());
     }
     apply_window_action(hwnd_identity, action)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TaskPrimaryOutcome {
+    Minimized,
+    Activated,
+    RestoredAndActivated,
+}
+
+impl TaskPrimaryOutcome {
+    fn for_window(foreground: bool, minimized: bool) -> Self {
+        if minimized {
+            Self::RestoredAndActivated
+        } else if foreground {
+            Self::Minimized
+        } else {
+            Self::Activated
+        }
+    }
+}
+
+pub fn activate_taskbar_window(window_identity: &str) -> Result<TaskPrimaryOutcome, String> {
+    let (pid, handle) = window_identity
+        .strip_prefix("win:")
+        .and_then(|identity| identity.split_once(':'))
+        .ok_or("invalid-task-window-identity")?;
+    let pid = pid.parse::<u32>().map_err(|_| "invalid-task-window-identity")?;
+    let hwnd_identity = usize::from_str_radix(handle, 16)
+        .map_err(|_| "invalid-task-window-identity")? as isize;
+    let hwnd = HWND(hwnd_identity as *mut c_void);
+    let window = snapshot_one(hwnd).ok_or("task-window-retired")?;
+    if window.process_id != pid || window.window_identity != window_identity {
+        return Err("task-window-identity-mismatch".into());
+    }
+    if window.tool_window
+        || window.cloaked
+        || window.owned_transient
+        || !(window.visible || window.minimized)
+    {
+        return Err("task-window-no-longer-eligible".into());
+    }
+    // Taskbar presentation may lag behind foreground and minimize events.
+    let outcome = TaskPrimaryOutcome::for_window(window.foreground, window.minimized);
+    let action = match outcome {
+        TaskPrimaryOutcome::Minimized => WindowAction::Minimize,
+        TaskPrimaryOutcome::Activated | TaskPrimaryOutcome::RestoredAndActivated => {
+            WindowAction::RestoreAndActivate
+        }
+    };
+    apply_window_action(hwnd_identity, action)?;
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -1917,6 +1968,26 @@ mod tests {
     }
 
     #[test]
+    fn taskbar_click_uses_live_foreground_and_minimized_state() {
+        assert_eq!(
+            TaskPrimaryOutcome::for_window(false, false),
+            TaskPrimaryOutcome::Activated,
+        );
+        assert_eq!(
+            TaskPrimaryOutcome::for_window(true, false),
+            TaskPrimaryOutcome::Minimized,
+        );
+        for foreground in [false, true] {
+            assert_eq!(
+                TaskPrimaryOutcome::for_window(foreground, true),
+                TaskPrimaryOutcome::RestoredAndActivated,
+            );
+        }
+        assert!(activate_taskbar_window("task-group:10,20").is_err());
+        assert!(activate_taskbar_window("win:99:1").is_err());
+    }
+
+    #[test]
     fn restore_path_reinstates_shelf_visibility_without_geometry_or_activation() {
         let source = include_str!("taskbar.rs");
         let restore = source
@@ -1978,6 +2049,12 @@ mod tests {
                 let mut before = RECT::default();
                 GetWindowRect(hwnd, &mut before).expect("read bounds before activation");
                 assert_eq!(IsZoomed(hwnd).as_bool(), maximized);
+                let wrong_owner = GetCurrentProcessId().wrapping_add(1);
+                let stale = format!("win:{wrong_owner}:{:X}", hwnd.0 as usize);
+                assert_eq!(
+                    activate_taskbar_window(&stale),
+                    Err("task-window-identity-mismatch".into()),
+                );
                 prepare_window_for_activation(hwnd).expect("prepare visible task window");
                 let mut after = RECT::default();
                 GetWindowRect(hwnd, &mut after).expect("read bounds after activation");

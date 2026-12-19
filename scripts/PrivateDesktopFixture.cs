@@ -60,6 +60,18 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
     private static extern int GetWindowLong(IntPtr window, int index);
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool ShowWindowAsync(IntPtr window, int command);
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")]
+    private static extern bool IsZoomed(IntPtr window);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetWindowRect(IntPtr window, out Rect rectangle);
+    [DllImport("user32.dll")]
+    private static extern bool PeekMessage(out Message message, IntPtr window, uint minimum, uint maximum, uint remove);
+    [DllImport("user32.dll")]
+    private static extern IntPtr DispatchMessage(in Message message);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -168,7 +180,111 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
         if (failure != null) throw failure;
     }
 
-    public long ClickStart()
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect
+    {
+        public int Left, Top, Right, Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Message
+    {
+        public IntPtr Window;
+        public uint Code;
+        public UIntPtr WParam;
+        public IntPtr LParam;
+        public uint Time;
+        public int X, Y;
+        public uint Private;
+    }
+
+    public sealed class TaskWindow : IDisposable
+    {
+        private readonly ManualResetEventSlim stop = new ManualResetEventSlim();
+        private readonly Thread owner;
+        private IntPtr window;
+
+        internal TaskWindow(IntPtr desktop)
+        {
+            using (var ready = new ManualResetEventSlim())
+            {
+                Exception failure = null;
+                owner = new Thread(() =>
+                {
+                    try
+                    {
+                        const uint NoActivate = 0x08000000;
+                        const uint VisibleOverlappedWindow = 0x10CF0000;
+                        if (!SetThreadDesktop(desktop)) throw new Win32Exception();
+                        window = CreateWindowEx(NoActivate, "STATIC", "SuperDesktop task activation fixture",
+                            VisibleOverlappedWindow, 128, 144, 380, 270, IntPtr.Zero, IntPtr.Zero,
+                            IntPtr.Zero, IntPtr.Zero);
+                        if (window == IntPtr.Zero) throw new Win32Exception();
+                    }
+                    catch (Exception error) { failure = error; }
+                    finally { ready.Set(); }
+                    if (failure != null) return;
+                    while (!stop.Wait(8))
+                    {
+                        while (PeekMessage(out var message, window, 0, 0, 1))
+                            DispatchMessage(in message);
+                    }
+                    DestroyWindow(window);
+                });
+                owner.IsBackground = true;
+                owner.Start();
+                ready.Wait();
+                if (failure != null)
+                {
+                    owner.Join();
+                    stop.Dispose();
+                    throw failure;
+                }
+            }
+        }
+
+        public string Identity
+        {
+            get
+            {
+                if (GetWindowThreadProcessId(window, out int pid) == 0) throw new Win32Exception();
+                return string.Format("win:{0}:{1:X}", pid, window.ToInt64());
+            }
+        }
+
+        public bool IsMinimized { get { return IsIconic(window); } }
+        public bool IsMaximized { get { return IsZoomed(window); } }
+
+        public int[] Bounds()
+        {
+            if (!GetWindowRect(window, out var rectangle)) throw new Win32Exception();
+            return new[] { rectangle.Left, rectangle.Top, rectangle.Right, rectangle.Bottom };
+        }
+
+        public void Minimize() { ChangeDisplayState(6); }
+        public void Maximize() { ChangeDisplayState(3); }
+
+        private void ChangeDisplayState(int command)
+        {
+            if (!ShowWindowAsync(window, command)) throw new Win32Exception();
+        }
+
+        public void Dispose()
+        {
+            stop.Set();
+            if (!owner.Join(3000)) throw new TimeoutException("The private task window did not stop.");
+            stop.Dispose();
+        }
+    }
+
+    public TaskWindow CreateTaskWindow() { return new TaskWindow(desktop); }
+
+    public long ClickStart() { return ClickTaskbar(22); }
+
+    // The task fixture hides Search and Task View, leaving the first task at x=44.
+    public long ClickFirstTask() { return ClickTaskbar(66); }
+
+    private long ClickTaskbar(int xDip)
     {
         const int ExtendedStyle = -20;
         const int TaskbarStyle = 0x08000088; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
@@ -191,8 +307,7 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
         uint dpi = GetDpiForWindow(taskbar);
         if (dpi == 0 || GetWindowThreadProcessId(taskbar, out int processId) == 0 || processId != Id)
             throw new InvalidOperationException("The private taskbar is no longer available.");
-        // The fixture uses left alignment and the center of the 44-DIP Start button.
-        int x = (int)Math.Round(22 * dpi / 96.0);
+        int x = (int)Math.Round(xDip * dpi / 96.0);
         int y = (int)Math.Round(22 * dpi / 96.0);
         IntPtr position = new IntPtr((y << 16) | x);
         const uint MouseMove = 0x0200, LeftButtonDown = 0x0201, LeftButtonUp = 0x0202;
