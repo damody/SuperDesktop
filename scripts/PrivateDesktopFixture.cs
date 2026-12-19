@@ -36,6 +36,8 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
         public int ProcessId, ThreadId;
     }
 
+    private delegate bool EnumWindowCallback(IntPtr window, IntPtr parameter);
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateDesktop(string name, IntPtr device, IntPtr mode, int flags, uint access, IntPtr security);
     [DllImport("user32.dll", SetLastError = true)]
@@ -48,6 +50,18 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
         IntPtr instance, IntPtr parameter);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool DestroyWindow(IntPtr window);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool EnumDesktopWindows(IntPtr desktop, EnumWindowCallback callback, IntPtr parameter);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out int processId);
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowLong(IntPtr window, int index);
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool CreateProcess(string exe, StringBuilder command, IntPtr procAttrs, IntPtr threadAttrs,
         bool inherit, uint flags, IntPtr env, string cwd, ref StartupInfo startup, out ProcessInfo process);
@@ -152,6 +166,43 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
         worker.Start();
         worker.Join();
         if (failure != null) throw failure;
+    }
+
+    public long ClickStart()
+    {
+        const int ExtendedStyle = -20;
+        const int TaskbarStyle = 0x08000088; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+        IntPtr taskbar = IntPtr.Zero;
+        int candidates = 0;
+        if (!EnumDesktopWindows(desktop, (window, _) =>
+        {
+            GetWindowThreadProcessId(window, out int owner);
+            if (owner == Id && IsWindowVisible(window)
+                && (GetWindowLong(window, ExtendedStyle) & TaskbarStyle) == TaskbarStyle)
+            {
+                taskbar = window;
+                candidates++;
+            }
+            return true;
+        }, IntPtr.Zero))
+            throw new Win32Exception();
+        if (candidates != 1) throw new InvalidOperationException("Expected exactly one private taskbar.");
+
+        uint dpi = GetDpiForWindow(taskbar);
+        if (dpi == 0 || GetWindowThreadProcessId(taskbar, out int processId) == 0 || processId != Id)
+            throw new InvalidOperationException("The private taskbar is no longer available.");
+        // The fixture uses left alignment and the center of the 44-DIP Start button.
+        int x = (int)Math.Round(22 * dpi / 96.0);
+        int y = (int)Math.Round(22 * dpi / 96.0);
+        IntPtr position = new IntPtr((y << 16) | x);
+        const uint MouseMove = 0x0200, LeftButtonDown = 0x0201, LeftButtonUp = 0x0202;
+        if (!PostMessage(taskbar, MouseMove, IntPtr.Zero, position)
+            || !PostMessage(taskbar, LeftButtonDown, new IntPtr(1), position))
+            throw new Win32Exception();
+        long released = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (!PostMessage(taskbar, LeftButtonUp, IntPtr.Zero, position))
+            throw new Win32Exception();
+        return released;
     }
 
     public void Dispose()
