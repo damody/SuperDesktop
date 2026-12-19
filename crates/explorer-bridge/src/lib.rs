@@ -14,7 +14,7 @@ pub use admission::{AdmissionDiagnostic, AdmissionDispatcher, AdmissionTerminal,
 pub use command::{
     LaunchSpec, build_default_launch, build_folder_launch, build_reveal_launch, build_win_e_launch,
 };
-pub use indexed_search::query_indexed_paths;
+pub use indexed_search::{query_indexed_paths, query_launcher_indexed_paths};
 pub use launcher::{LaunchOutcome, ProcessLauncher, invoke_completion_callback};
 pub use repair::{RepairAction, RepairModel, redacted_diagnostic, repair_model};
 pub use resolver::{ExecutableCandidate, ExecutableResolver, ResolvedExecutable, ResolverTrace};

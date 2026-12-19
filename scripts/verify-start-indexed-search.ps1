@@ -10,8 +10,10 @@ $ErrorActionPreference = 'Stop'
 $app = (Get-Item -LiteralPath $Executable).FullName
 $explorerApp = (Get-Item -LiteralPath $SuperExplorerPath).FullName
 $indexedHelper = Join-Path (Split-Path -Parent $explorerApp) 'superexplorer-indexed-search.exe'
-if (!(Test-Path -LiteralPath $indexedHelper -PathType Leaf)) {
-    throw "The indexed search helper is missing next to the selected SuperExplorer executable: $indexedHelper"
+$desktopHelper = Join-Path (Split-Path -Parent $app) 'superdesktop-indexed-search.exe'
+if (!(Test-Path -LiteralPath $indexedHelper -PathType Leaf) -and
+    !(Test-Path -LiteralPath $desktopHelper -PathType Leaf)) {
+    throw "The indexed search helper is missing from both application directories: $indexedHelper or $desktopHelper"
 }
 $root = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
 $runs = foreach ($scenario in @('indexed', 'index-unavailable')) {

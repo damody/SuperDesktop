@@ -1,6 +1,6 @@
 use std::{
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -19,22 +19,61 @@ pub fn query_indexed_paths(
     deadline: Instant,
     cancelled: &AtomicBool,
 ) -> Vec<PathBuf> {
-    let helper = explorer
-        .path
-        .with_file_name("superexplorer-indexed-search.exe");
+    query_with_helper(
+        resolve_indexed_helper(Some(&explorer.path), None),
+        query,
+        deadline,
+        cancelled,
+    )
+}
+
+/// A standalone SuperDesktop can ship the read-only query helper alongside
+/// itself even when it is paired with an older SuperExplorer installation.
+pub fn query_launcher_indexed_paths(
+    explorer: Option<&ResolvedExecutable>,
+    query: &str,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Vec<PathBuf> {
+    let launcher = std::env::current_exe().ok();
+    query_with_helper(
+        resolve_indexed_helper(explorer.map(|resolved| resolved.path.as_path()), launcher.as_deref()),
+        query,
+        deadline,
+        cancelled,
+    )
+}
+
+fn resolve_indexed_helper(explorer: Option<&Path>, launcher: Option<&Path>) -> Option<PathBuf> {
+    [
+        (explorer, "superexplorer-indexed-search.exe"),
+        (launcher, "superdesktop-indexed-search.exe"),
+    ]
+    .into_iter()
+    .find_map(|(owner, name)| {
+        let directory = owner?.parent()?.canonicalize().ok()?;
+        let helper = directory.join(name);
+        executable_identity(&helper).ok()?;
+        let helper = helper.canonicalize().ok()?;
+        (helper.parent() == Some(directory.as_path())).then_some(helper)
+    })
+}
+
+fn query_with_helper(
+    helper: Option<PathBuf>,
+    query: &str,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Vec<PathBuf> {
     if query.len() > 512
-        || executable_identity(&helper).is_err()
         || deadline <= Instant::now()
         || cancelled.load(Ordering::Relaxed)
     {
         return Vec::new();
     }
-    let Ok(helper) = helper.canonicalize() else {
+    let Some(helper) = helper else {
         return Vec::new();
     };
-    if helper.parent() != explorer.path.parent() {
-        return Vec::new();
-    }
     let Ok(mut child) = Command::new(helper)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

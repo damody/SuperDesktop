@@ -286,6 +286,7 @@ fn is_superdesktop_process(image: &str) -> bool {
         "superexplorer-mft-helper.exe",
         "superexplorer-shell-reveal.exe",
         "superexplorer-indexed-search.exe",
+        "superdesktop-indexed-search.exe",
     ]
     .iter()
     .any(|known| known.eq_ignore_ascii_case(image))
