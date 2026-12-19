@@ -1,7 +1,7 @@
 //! Owned taskbar window snapshots and validated foreground effects.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
     marker::PhantomData,
@@ -37,12 +37,14 @@ use windows::Win32::{
             GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW,
             GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
             GetWindowThreadProcessId, HTCLIENT, HTTOP, HWND_TOPMOST, IsIconic, IsWindow,
-            IsWindowVisible, PostMessageW, RegisterWindowMessageW, SM_XVIRTUALSCREEN,
-            SM_YVIRTUALSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, SW_SHOWNOACTIVATE,
+            IsWindowVisible, PBT_APMRESUMEAUTOMATIC, PostMessageW, RegisterWindowMessageW,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_SETWORKAREA, SW_MAXIMIZE, SW_MINIMIZE,
+            SW_RESTORE, SW_SHOWNA, SW_SHOWNOACTIVATE,
             SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
             SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
-            ShowWindowAsync, WINDOWPLACEMENT, WM_CLOSE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
-            WM_NCDESTROY, WM_NCHITTEST, WM_SIZING, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
+            ShowWindowAsync, WINDOWPLACEMENT, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+            WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_POWERBROADCAST,
+            WM_SETTINGCHANGE, WM_SIZING, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
             WPF_SETMINPOSITION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME, WindowFromPoint,
         },
     },
@@ -61,6 +63,18 @@ const TASKBAR_RESIZE_SUBCLASS_ID: usize = 0x5253_5a45;
 static TASKBAR_AUTO_HIDE_REVEAL_MESSAGE: OnceLock<u32> = OnceLock::new();
 thread_local! {
     static TASKBAR_RESIZE_SESSIONS: RefCell<BTreeSet<isize>> = const { RefCell::new(BTreeSet::new()) };
+    static TASKBAR_DISPLAY_EVENTS: Cell<TaskbarDisplayEvents> =
+        const { Cell::new(TaskbarDisplayEvents { geometry_changed: false, resumed: false }) };
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TaskbarDisplayEvents {
+    pub geometry_changed: bool,
+    pub resumed: bool,
+}
+
+pub fn take_owned_taskbar_display_events() -> TaskbarDisplayEvents {
+    TASKBAR_DISPLAY_EVENTS.take()
 }
 
 pub fn open_volume_mixer() -> Result<(), String> {
@@ -94,6 +108,17 @@ unsafe extern "system" fn taskbar_resize_subclass_proc(
     id: usize,
     ref_data: usize,
 ) -> LRESULT {
+    let geometry_changed = matches!(message, WM_DISPLAYCHANGE | WM_DPICHANGED)
+        || (message == WM_SETTINGCHANGE && wparam.0 == SPI_SETWORKAREA.0 as usize);
+    let resumed = message == WM_POWERBROADCAST && wparam.0 == PBT_APMRESUMEAUTOMATIC as usize;
+    if geometry_changed || resumed {
+        let _ = TASKBAR_DISPLAY_EVENTS.try_with(|pending| {
+            let mut events = pending.get();
+            events.geometry_changed |= geometry_changed;
+            events.resumed |= resumed;
+            pending.set(events);
+        });
+    }
     if TASKBAR_AUTO_HIDE_REVEAL_MESSAGE
         .get()
         .is_some_and(|registered| *registered != 0 && message == *registered)
@@ -716,6 +741,10 @@ pub struct TaskWindowInventory {
 }
 
 impl TaskWindowInventory {
+    pub fn invalidate(&mut self, now: Instant) {
+        self.reconcile_at = now;
+    }
+
     pub fn subscribe() -> Self {
         let mut inventory = Self {
             hooks: Vec::new(),
@@ -1196,6 +1225,65 @@ mod tests {
                 hwnd_identity: 42
             })
         ))
+    }
+
+    #[test]
+    fn owned_taskbar_coalesces_display_work_area_and_resume_messages() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SendMessageW, WS_POPUP,
+        };
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("SuperDesktop topology event fixture"),
+                WS_POPUP,
+                0,
+                0,
+                64,
+                64,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create a private taskbar HWND");
+        set_owned_taskbar_resizable(hwnd.0 as isize, false).expect("install production subclass");
+        let _ = take_owned_taskbar_display_events();
+        let send = |message, value| {
+            unsafe { SendMessageW(hwnd, message, Some(WPARAM(value)), Some(LPARAM(0))) };
+        };
+
+        send(WM_SETTINGCHANGE, 0);
+        assert_eq!(
+            take_owned_taskbar_display_events(),
+            TaskbarDisplayEvents::default()
+        );
+        send(WM_SETTINGCHANGE, SPI_SETWORKAREA.0 as usize);
+        assert_eq!(
+            take_owned_taskbar_display_events(),
+            TaskbarDisplayEvents {
+                geometry_changed: true,
+                resumed: false,
+            }
+        );
+        send(WM_DISPLAYCHANGE, 32);
+        send(WM_DISPLAYCHANGE, 32);
+        send(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC as usize);
+        assert_eq!(
+            take_owned_taskbar_display_events(),
+            TaskbarDisplayEvents {
+                geometry_changed: true,
+                resumed: true,
+            }
+        );
+        assert_eq!(
+            take_owned_taskbar_display_events(),
+            TaskbarDisplayEvents::default()
+        );
+        unsafe { DestroyWindow(hwnd).expect("destroy private fixture") };
     }
     #[test]
     fn real_snapshot_has_owned_stable_fields() {

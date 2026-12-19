@@ -32,7 +32,7 @@ use platform_win::common::{
         MinimizedWindowShelf, OwnedTaskWindow, TaskWindowInventory, configure_and_show_taskbar_window,
         move_owned_taskbar_client, owned_taskbar_resize_active, physical_cursor_position,
         post_owned_taskbar_reveal, promote_owned_popup_topmost, set_owned_taskbar_auto_hide_clip,
-        snapshot_task_windows,
+        snapshot_task_windows, take_owned_taskbar_display_events,
     },
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -2440,6 +2440,9 @@ struct TaskbarPhysicalGeometry {
     bottom: i32,
 }
 
+const TASKBAR_MONITOR_RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
+const TASKBAR_MONITOR_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+
 #[derive(Clone)]
 struct TaskbarAutoHideRuntime {
     monitor: MonitorRecord,
@@ -2636,6 +2639,29 @@ fn taskbar_physical_geometry(
         height,
         bottom,
     }
+}
+
+fn taskbar_geometry_updates(
+    monitors: &[MonitorRecord],
+    taskbar_monitors: &[String],
+    applied_geometries: &mut [Option<TaskbarPhysicalGeometry>],
+    shell: bool,
+    rows: u8,
+) -> Vec<Option<TaskbarPhysicalGeometry>> {
+    taskbar_monitors
+        .iter()
+        .zip(applied_geometries)
+        .map(|(device_name, applied)| {
+            let next = monitors
+                .iter()
+                .find(|monitor| monitor.device_name == *device_name)
+                .map(|monitor| taskbar_physical_geometry(monitor, shell, rows));
+            if next.is_none() {
+                *applied = None;
+            }
+            next.filter(|geometry| Some(*geometry) != *applied)
+        })
+        .collect()
 }
 
 const fn taskbar_uses_monitor_bounds(shell: bool, explorer_shell_present: bool) -> bool {
@@ -5877,6 +5903,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let mut tasks = Vec::new();
                         let mut last_monitor_geometries =
                             vec![None::<TaskbarPhysicalGeometry>; refresh_handles.len()];
+                        let mut next_monitor_refresh = Instant::now();
                         loop {
                             refresh_background.timer(Duration::from_millis(50)).await;
                             let shell_hotkey_action = refresh_shell_hotkeys
@@ -5913,7 +5940,20 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 }
                             }
                             notification_tick = notification_tick.wrapping_add(1);
-                            let refreshed_geometries = if notification_tick.is_multiple_of(10) {
+                            let now = Instant::now();
+                            let display_events = take_owned_taskbar_display_events();
+                            if display_events.resumed {
+                                task_windows.invalidate(now);
+                                trace_action("taskbar:resumed");
+                            }
+                            if display_events.geometry_changed || display_events.resumed {
+                                // Windows may move a taskbar HWND while changing the topology,
+                                // even when its intended geometry did not change.
+                                last_monitor_geometries.fill(None);
+                                next_monitor_refresh = now;
+                            }
+                            let refreshed_geometries = if now >= next_monitor_refresh {
+                                next_monitor_refresh = now + TASKBAR_MONITOR_RECONCILE_INTERVAL;
                                 let explorer_shell_present =
                                     match trusted_explorer_shell_present() {
                                         Ok(present) => present,
@@ -5938,45 +5978,22 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 "taskbar:icon-source-edge:{next_icon_edge}"
                                             ));
                                         }
-                                        refresh_monitor_names
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(index, device_name)| {
-                                            let next = snapshot
-                                                .monitors
-                                                .iter()
-                                                .find(|monitor| {
-                                                    monitor.device_name == *device_name
-                                                })
-                                                .map(|monitor| {
-                                                    taskbar_physical_geometry(
-                                                        monitor,
-                                                        taskbar_bounds_mode,
-                                                        refresh_settings.borrow().taskbar.rows,
-                                                    )
-                                                });
-                                            if last_monitor_geometries.get(index).copied().flatten()
-                                                == next
-                                            {
-                                                None
-                                            } else {
-                                                if let Some(slot) =
-                                                    last_monitor_geometries.get_mut(index)
-                                                {
-                                                    *slot = next;
-                                                }
-                                                next
-                                            }
-                                            })
-                                            .collect::<Vec<_>>()
+                                        taskbar_geometry_updates(
+                                            &snapshot.monitors,
+                                            &refresh_monitor_names,
+                                            &mut last_monitor_geometries,
+                                            taskbar_bounds_mode,
+                                            refresh_settings.borrow().taskbar.rows,
+                                        )
                                     }
                                     Err(error) => {
+                                        next_monitor_refresh = now + TASKBAR_MONITOR_RETRY_INTERVAL;
                                         report_error("taskbar:monitor-refresh", error);
-                                        vec![None; refresh_handles.len()]
+                                        Vec::new()
                                     }
                                 }
                             } else {
-                                vec![None; refresh_handles.len()]
+                                Vec::new()
                             };
                             let notification_result = refresh_notification_client
                                 .borrow_mut()
@@ -6253,27 +6270,27 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         .update(app, |view, window, cx| {
                                             alive = true;
                                             if let Some(geometry) = refreshed_geometry {
-                                                match hwnd(window) {
-                                                    Ok(raw) => match move_owned_taskbar_client(
+                                                let moved = hwnd(window).map_err(str::to_owned).and_then(|raw| {
+                                                    move_owned_taskbar_client(
                                                         raw,
                                                         geometry.left,
                                                         geometry.top,
                                                         geometry.width,
                                                         geometry.height,
-                                                    ) {
-                                                        Ok(true) => trace_action(
-                                                            "taskbar:monitor-geometry-reconciled",
-                                                        ),
-                                                        Ok(false) => {}
-                                                        Err(error) => report_error(
-                                                            "taskbar:monitor-geometry",
-                                                            error,
-                                                        ),
-                                                    },
-                                                    Err(error) => report_error(
-                                                        "taskbar:monitor-hwnd",
-                                                        error,
-                                                    ),
+                                                    )
+                                                });
+                                                match moved {
+                                                    Ok(moved) => {
+                                                        last_monitor_geometries[index] = Some(geometry);
+                                                        if moved {
+                                                            trace_action("taskbar:monitor-geometry-reconciled");
+                                                        }
+                                                    }
+                                                    Err(error) => {
+                                                        next_monitor_refresh = next_monitor_refresh
+                                                            .min(now + TASKBAR_MONITOR_RETRY_INTERVAL);
+                                                        report_error("taskbar:monitor-geometry", error);
+                                                    }
                                                 }
                                             }
                                             if let Some(runtime) = &auto_hide {
@@ -7878,6 +7895,67 @@ mod live_parity_tests {
         assert!(!super::taskbar_uses_monitor_bounds(false, true));
         assert!(super::taskbar_uses_monitor_bounds(false, false));
         assert!(super::taskbar_uses_monitor_bounds(true, true));
+    }
+
+    #[test]
+    fn taskbar_geometry_retries_failed_moves_and_rechecks_a_reconnected_display() {
+        use platform_win::common::monitor_dpi_start::VirtualTopologyAdapter;
+
+        let primary = MonitorRecord {
+            device_name: "primary".into(),
+            primary: true,
+            bounds: ScreenRect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            work_area: ScreenRect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            },
+            dpi_x: 96,
+            dpi_y: 96,
+        };
+        let secondary = MonitorRecord {
+            device_name: "secondary".into(),
+            primary: false,
+            bounds: ScreenRect {
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1080,
+            },
+            work_area: ScreenRect {
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1040,
+            },
+            dpi_x: 120,
+            dpi_y: 120,
+        };
+        let mut topology = VirtualTopologyAdapter::new(vec![primary, secondary.clone()]).unwrap();
+        let names = [secondary.device_name.clone()];
+        let original = taskbar_physical_geometry(&secondary, false, 1);
+        let mut applied = [Some(original)];
+        let updates = |topology: &VirtualTopologyAdapter, applied: &mut [_]| {
+            super::taskbar_geometry_updates(&topology.snapshot().monitors, &names, applied, false, 1)
+        };
+
+        assert_eq!(updates(&topology, &mut applied), [None]);
+        topology.remove(&secondary.device_name).unwrap();
+        assert_eq!(updates(&topology, &mut applied), [None]);
+        assert_eq!(applied, [None]);
+        topology.add(secondary.clone()).unwrap();
+        assert_eq!(updates(&topology, &mut applied), [Some(original)]);
+        assert_eq!(updates(&topology, &mut applied), [Some(original)]);
+        applied[0] = Some(original);
+        topology.set_dpi(&secondary.device_name, 168, 168).unwrap();
+        let resized = updates(&topology, &mut applied)[0].unwrap();
+        assert_eq!((resized.left, resized.top, resized.height), (-1920, 970, 70));
     }
 
     #[test]
