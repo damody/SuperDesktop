@@ -218,9 +218,12 @@ pub fn default_file_roots() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Rehydrates a persisted file result only while it still resolves beneath an
-/// admitted local-search root. Missing, moved, or escaped items are dropped.
+/// Rehydrates saved launch results from the admitted file roots or from an
+/// explicitly entered local folder path.
 pub fn restore_persisted_result(id: &str) -> Option<SearchResult> {
+    if let Some(path) = id.strip_prefix("folder:") {
+        return resolve_launcher_path(path).filter(|result| result.id == id);
+    }
     let path = PathBuf::from(id.strip_prefix("path:")?);
     let canonical = path.canonicalize().ok()?;
     if !canonical.is_file() || !is_path_within(&canonical, &default_file_roots()) {
@@ -341,11 +344,18 @@ mod tests {
         let quoted_directory = format!("\"{}\\\"", directory.display());
         let folder_result = resolve_launcher_path(&quoted_directory).unwrap();
         let file_result = resolve_launcher_path(file.to_str().unwrap()).unwrap();
+        let restored_folder = restore_persisted_result(&folder_result.id).unwrap();
+        assert_eq!(restored_folder.id, folder_result.id);
+        assert_eq!(
+            restored_folder.activation.id.0.to_lowercase(),
+            folder_result.activation.id.0.to_lowercase()
+        );
         fs::remove_file(&file).unwrap();
         fs::remove_dir(&directory).unwrap();
         assert!(folder_result.activation.id.0.starts_with("folder:"));
         assert!(file_result.activation.id.0.starts_with("open:"));
         assert!(resolve_launcher_path(file.to_str().unwrap()).is_none());
+        assert!(restore_persisted_result(&folder_result.id).is_none());
         assert!(resolve_launcher_path(r"C:relative.txt").is_none());
         assert!(resolve_launcher_path(r"\\server\share\file.txt").is_none());
         assert!(resolve_launcher_path(r"\\.\NUL").is_none());

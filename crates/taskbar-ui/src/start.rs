@@ -380,7 +380,7 @@ impl StartModel {
             .iter()
             .map(|&provider| (provider, SearchProviderState::Pending))
             .collect();
-        self.focused_result = self.calculation.as_ref().map(|_| 0);
+        self.focused_result = (!input.is_empty() && !self.results().is_empty()).then_some(0);
         SearchQuery {
             generation: self.generation,
             text: self.query.clone(),
@@ -403,15 +403,20 @@ impl StartModel {
             .entry(batch.provider)
             .or_default()
             .extend(batch.results);
+        self.reconcile_result_focus(focused_id);
+        true
+    }
+
+    fn reconcile_result_focus(&mut self, focused_id: Option<String>) {
         let results = self.results();
         self.focused_result = focused_id
             .and_then(|id| results.iter().position(|result| result.id == id))
             .or_else(|| (!results.is_empty()).then_some(0));
-        true
     }
 
     pub fn results(&self) -> Vec<&SearchResult> {
-        if self.query.trim().is_empty() {
+        let input = self.query.trim();
+        if input.is_empty() {
             return match self.page {
                 StartPage::Home => self
                     .home_pins()
@@ -429,6 +434,9 @@ impl StartModel {
         if let Some(calculation) = self.calculation.as_ref() {
             return vec![calculation];
         }
+        if input.starts_with('=') {
+            return Vec::new();
+        }
         let mut output: Vec<_> = self.batches.values().flatten().collect();
         output.sort_by(|left, right| {
             right
@@ -436,8 +444,23 @@ impl StartModel {
                 .cmp(&left.score_milli)
                 .then_with(|| left.id.cmp(&right.id))
         });
-        output.truncate(100);
-        output
+        let query = input.to_lowercase();
+        let mut seen = BTreeSet::new();
+        self.recent
+            .iter()
+            .filter(|item| {
+                item.activation.enabled
+                    && (item.title.to_lowercase().contains(&query)
+                        || item
+                            .subtitle
+                            .as_ref()
+                            .is_some_and(|subtitle| subtitle.to_lowercase().contains(&query)))
+            })
+            .take(6)
+            .chain(output)
+            .filter(|item| seen.insert(item.id.as_str()))
+            .take(100)
+            .collect()
     }
 
     pub fn home_pins(&self) -> Vec<&SearchResult> {
@@ -999,10 +1022,11 @@ impl StartView {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                let focused_id = this.model.focused_result().map(|result| result.id);
                 this.pending_catalog = None;
                 Self::apply_catalog(&mut this.model, catalog, &snapshot);
-                if this.model.query.is_empty() && this.model.page != StartPage::Home {
-                    this.model.focused_result = (!this.model.results().is_empty()).then_some(0);
+                if !this.model.query.trim().is_empty() || this.model.page != StartPage::Home {
+                    this.model.reconcile_result_focus(focused_id);
                 }
                 on_ready();
                 cx.notify();
@@ -2384,6 +2408,32 @@ mod tests {
             state: SearchProviderState::Complete,
             results: vec![result("stale", "Network")],
         }));
+        assert!(start.results().is_empty());
+    }
+
+    #[test]
+    fn launcher_history_matches_before_providers_and_merges_once() {
+        let mut start = StartModel::default();
+        start.open();
+        let mut saved = result("saved-report", "Annual summary");
+        saved.subtitle = Some(r"C:\Reports\年度報告".into());
+        start.record_recent(saved.clone());
+        start.record_recent(result("unrelated", "Windows Settings"));
+
+        let query = start.commit_query("報告");
+        assert_eq!(start.focused_result().unwrap().id, saved.id);
+        assert!(start.accept_batch(SearchBatch {
+            generation: query.generation,
+            provider: SearchProvider::Files,
+            state: SearchProviderState::Complete,
+            results: vec![saved, result("new-report", "產業報告")],
+        }));
+        assert_eq!(
+            start.results().iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["saved-report", "new-report"]
+        );
+        assert_eq!(start.focused_result().unwrap().id, "saved-report");
+        start.commit_query("=報告");
         assert!(start.results().is_empty());
     }
 
