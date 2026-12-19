@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use explorer_i18n::{AppLocale, Catalog};
 use futures::{
     future::{Either, select},
     lock::Mutex,
@@ -13,10 +14,11 @@ use futures::{
 use gpui::BackgroundExecutor;
 use platform_win::common::start_search::{
     default_application_roots, discover_applications, indexed_launcher_result,
-    resolve_launcher_path, search_provider,
+    resolve_launcher_path, search_provider, settings_catalog,
 };
 use shell_provider_protocol::{
     SearchBatch, SearchProvider, SearchProviderState, SearchQuery, SearchResult, Validate,
+    rank_search_results,
 };
 
 pub(crate) const SEARCH_DEBOUNCE: Duration = Duration::from_millis(50);
@@ -29,6 +31,7 @@ pub struct StartSearch {
     applications: Arc<Mutex<()>>,
     files: Arc<Mutex<()>>,
     catalog: Arc<Mutex<Option<(Instant, Vec<SearchResult>)>>>,
+    settings_locale: Option<Catalog>,
     indexed_paths: Option<Arc<IndexedPaths>>,
     index_gate: Arc<Mutex<()>>,
 }
@@ -44,6 +47,15 @@ impl StartSearch {
             indexed_paths: Some(Arc::new(indexed_paths)),
             ..Self::default()
         }
+    }
+
+    pub fn with_settings_locale(mut self, catalog: Catalog) -> Self {
+        self.settings_locale = Some(catalog);
+        self
+    }
+
+    pub fn settings_catalog(&self) -> Vec<SearchResult> {
+        localized_settings("", self.settings_locale.unwrap_or(Catalog::new(AppLocale::En)))
     }
 
     pub(crate) fn can_query_index(&self, query: &SearchQuery) -> bool {
@@ -124,6 +136,7 @@ impl StartSearch {
             SearchProvider::Settings => None,
         };
         let generation = query.generation;
+        let settings_locale = self.settings_locale.unwrap_or(Catalog::new(AppLocale::En));
         let state = move || {
             if cancelled.load(Ordering::Relaxed) {
                 SearchProviderState::Cancelled
@@ -148,6 +161,11 @@ impl StartSearch {
                 };
             let results = match path {
                 Some(path) => vec![path],
+                None if provider == SearchProvider::Settings => {
+                    let mut settings = localized_settings(&query.text, settings_locale);
+                    settings.truncate(query.max_results);
+                    settings
+                }
                 None => search_provider(&query, provider, || {
                     state() == SearchProviderState::Complete
                 }),
@@ -181,6 +199,35 @@ impl StartSearch {
             },
         }
     }
+}
+
+fn localized_settings(query: &str, catalog: Catalog) -> Vec<SearchResult> {
+    let query = query.trim().to_lowercase();
+    let subtitle = catalog.t("desktop-start-settings");
+    let mut results = settings_catalog();
+    results.retain_mut(|result| {
+        let Some(setting) = result.id.strip_prefix("settings:") else {
+            return false;
+        };
+        let key = format!("desktop-start-setting-{setting}");
+        let title = catalog.t(&key);
+        // Keep the original English title searchable in localized Start menus.
+        let matches = result.title.to_lowercase().contains(&query)
+            || (title != key && title.to_lowercase().contains(&query));
+        if title != key {
+            result.title = title;
+        }
+        result.subtitle = Some(subtitle.clone());
+        matches
+    });
+    if !query.is_empty() {
+        rank_search_results(&query, &mut results, &Default::default());
+        for result in &mut results {
+            // Settings retained solely by the English title remain valid substring matches.
+            result.score_milli = result.score_milli.max(600);
+        }
+    }
+    results
 }
 
 #[cfg(test)]
@@ -231,11 +278,11 @@ mod tests {
     fn settings_arrive_while_files_wait_and_remain_available_after_timeout() {
         let platform = gpui_windows::WindowsPlatform::new(true).unwrap();
         let background = platform.background_executor();
-        let search = StartSearch::default();
+        let search = StartSearch::default().with_settings_locale(Catalog::new(AppLocale::ZhTw));
         let _blocked_files = search.files.try_lock().unwrap();
         let query = Arc::new(SearchQuery {
             generation: 1,
-            text: "display".into(),
+            text: "顯示".into(),
             max_results: 100,
             providers: vec![SearchProvider::Settings, SearchProvider::Files],
         });
@@ -263,12 +310,26 @@ mod tests {
             };
             assert_eq!(settings.state, SearchProviderState::Complete);
             assert_eq!(settings.results[0].id, "settings:display");
+            assert_eq!(settings.results[0].title, "顯示設定");
+            assert_eq!(settings.results[0].activation.id.0, "settings:ms-settings:display");
             eprintln!("settings available after {:.2?}", start.elapsed());
             let files = files.await;
             assert_eq!(files.state, SearchProviderState::TimedOut);
             assert!(files.results.is_empty());
             assert_eq!(settings.results[0].id, "settings:display");
         });
+    }
+
+    #[test]
+    fn localized_setting_titles_keep_english_queries_and_saved_ids_working() {
+        let catalog = Catalog::new(AppLocale::ZhTw);
+        let results = localized_settings("display", catalog);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "顯示設定");
+        assert_eq!(results[0].subtitle.as_deref(), Some("設定"));
+        assert_eq!(results[0].score_milli, 600);
+        let all = StartSearch::default().with_settings_locale(catalog).settings_catalog();
+        assert!(all.iter().any(|result| result.id == results[0].id && result.title == results[0].title));
     }
 
     #[test]

@@ -400,7 +400,9 @@ impl StartModel {
             return false;
         }
         let focused_id = self.focused_result().map(|result| result.id);
-        rank_search_results(&self.query, &mut batch.results, &BTreeMap::new());
+        if batch.provider != SearchProvider::Settings {
+            rank_search_results(&self.query, &mut batch.results, &BTreeMap::new());
+        }
         self.states.insert(batch.provider, batch.state);
         self.batches
             .entry(batch.provider)
@@ -1032,7 +1034,7 @@ impl StartView {
         cx.spawn(async move |this, cx| {
             let (catalog, snapshot) = executor
                 .spawn(async move {
-                    let mut catalog = platform_win::common::start_search::settings_catalog();
+                    let mut catalog = search.settings_catalog();
                     catalog.extend(search.application_catalog().await);
                     for id in snapshot.pinned_ids.iter().chain(&snapshot.recent_ids) {
                         if !catalog.iter().any(|item| item.id == *id)

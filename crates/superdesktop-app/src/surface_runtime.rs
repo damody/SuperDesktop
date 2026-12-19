@@ -4324,7 +4324,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
         resolve_superexplorer().map_or_else(|_| Vec::new(), |explorer| {
             explorer_bridge::query_indexed_paths(&explorer, query, deadline, cancelled)
         })
-    });
+    }).with_settings_locale(active_catalog);
     let verification_notifyicon_compatibility = verification_surface.as_deref() == Some("taskbar")
         && std::env::var("SUPERDESKTOP_VERIFICATION_NOTIFYICON_COMPAT")
             .is_ok_and(|value| value == "1");
@@ -5186,7 +5186,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let Some(start_monitor) = current_taskbar_monitor(&start_monitor) else {
                                     return;
                                 };
-                                let catalog = platform_win::common::start_search::settings_catalog();
+                                let catalog = start_search_for_taskbar.settings_catalog();
                                 let search = start_search_for_taskbar.clone();
                                 let dismiss_slot = Rc::clone(&start_window_for_taskbar);
                                 let snapshot = {
