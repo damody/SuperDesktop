@@ -680,6 +680,18 @@ pub fn snapshot_task_windows() -> Result<Vec<OwnedTaskWindow>, String> {
     Ok(windows)
 }
 
+pub fn task_window_monitor_name(hwnd_identity: isize) -> Option<String> {
+    use super::monitor_dpi_start::{monitor_device_name, monitor_info};
+
+    let hwnd = HWND(hwnd_identity as *mut c_void);
+    // SAFETY: this read-only query makes no visibility or placement changes.
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
+    if monitor.is_invalid() {
+        return None;
+    }
+    monitor_device_name(&monitor_info(monitor)?)
+}
+
 const TASK_WINDOW_EVENT_CAPACITY: usize = 256;
 const TASK_WINDOW_RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
 const TASK_WINDOW_FALLBACK_INTERVAL: Duration = Duration::from_millis(500);
@@ -687,6 +699,7 @@ const TASK_WINDOW_FALLBACK_INTERVAL: Duration = Duration::from_millis(500);
 #[derive(Default)]
 struct TaskWindowEvents {
     dirty: BTreeSet<isize>,
+    monitor_dirty: BTreeSet<isize>,
     foreground: bool,
     fullscreen_geometry: bool,
     rescan: bool,
@@ -702,10 +715,21 @@ impl TaskWindowEvents {
             }
         }
     }
+
+    fn mark_monitor_window(&mut self, hwnd: isize) {
+        if !self.rescan {
+            self.monitor_dirty.insert(hwnd);
+            if self.monitor_dirty.len() > TASK_WINDOW_EVENT_CAPACITY {
+                self.monitor_dirty.clear();
+                self.rescan = true;
+            }
+        }
+    }
 }
 
 thread_local! {
     static TASK_WINDOW_EVENTS: RefCell<Option<TaskWindowEvents>> = const { RefCell::new(None) };
+    static TRACK_TASK_WINDOW_MONITORS: Cell<bool> = const { Cell::new(false) };
 }
 
 unsafe extern "system" fn task_window_event(
@@ -729,12 +753,16 @@ unsafe extern "system" fn task_window_event(
                 EVENT_SYSTEM_DESKTOPSWITCH => events.rescan = true,
                 EVENT_SYSTEM_FOREGROUND => events.foreground = true,
                 EVENT_OBJECT_LOCATIONCHANGE
-                    if object == OBJID_WINDOW.0
-                        && child == 0
-                        && !hwnd.is_invalid()
-                        && hwnd == unsafe { GetForegroundWindow() } =>
+                    if object == OBJID_WINDOW.0 && child == 0 && !hwnd.is_invalid() =>
                 {
-                    events.fullscreen_geometry = true;
+                    if hwnd == unsafe { GetForegroundWindow() } {
+                        events.fullscreen_geometry = true;
+                    }
+                    if TRACK_TASK_WINDOW_MONITORS.get()
+                        && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd
+                    {
+                        events.mark_monitor_window(hwnd.0 as isize);
+                    }
                 }
                 EVENT_OBJECT_CREATE
                 | EVENT_OBJECT_DESTROY
@@ -760,6 +788,8 @@ unsafe extern "system" fn task_window_event(
 pub struct TaskWindowInventory {
     hooks: Vec<HWINEVENTHOOK>,
     windows: BTreeMap<isize, OwnedTaskWindow>,
+    monitor_names: BTreeMap<isize, String>,
+    track_monitors: bool,
     reconcile_at: Instant,
     fullscreen_monitor: Option<FullscreenMonitor>,
     fullscreen_location_hook: bool,
@@ -768,6 +798,21 @@ pub struct TaskWindowInventory {
 }
 
 impl TaskWindowInventory {
+    pub fn set_monitor_tracking(&mut self, enabled: bool, now: Instant) {
+        if self.track_monitors == enabled {
+            return;
+        }
+        self.track_monitors = enabled;
+        if !self.hooks.is_empty() {
+            TRACK_TASK_WINDOW_MONITORS.set(enabled);
+        }
+        self.invalidate(now);
+    }
+
+    pub fn monitor_name(&self, hwnd_identity: isize) -> Option<&str> {
+        self.monitor_names.get(&hwnd_identity).map(String::as_str)
+    }
+
     pub fn invalidate(&mut self, now: Instant) {
         self.reconcile_at = now;
     }
@@ -776,6 +821,8 @@ impl TaskWindowInventory {
         let mut inventory = Self {
             hooks: Vec::new(),
             windows: BTreeMap::new(),
+            monitor_names: BTreeMap::new(),
+            track_monitors: false,
             reconcile_at: Instant::now(),
             fullscreen_monitor: None,
             fullscreen_location_hook: false,
@@ -866,24 +913,38 @@ impl TaskWindowInventory {
         }
         if rescan {
             self.reconcile_at = now
-                + if self.hooks.is_empty() {
+                + if self.hooks.is_empty() || (self.track_monitors && !self.fullscreen_location_hook)
+                {
                     TASK_WINDOW_FALLBACK_INTERVAL
                 } else {
                     TASK_WINDOW_RECONCILE_INTERVAL
                 };
-            let windows = snapshot_task_windows()
+            let windows: BTreeMap<_, _> = snapshot_task_windows()
                 .inspect_err(|_| {
                     self.reconcile_at = now + TASK_WINDOW_FALLBACK_INTERVAL;
                 })?
                 .into_iter()
                 .map(|window| (window.hwnd_identity, window))
                 .collect();
-            let changed = self.windows != windows;
+            let monitor_names = if self.track_monitors {
+                windows
+                    .keys()
+                    .filter_map(|&hwnd| task_window_monitor_name(hwnd).map(|name| (hwnd, name)))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
+            let changed = self.windows != windows || self.monitor_names != monitor_names;
+            self.monitor_names = monitor_names;
             self.windows = windows;
             return Ok(changed);
         }
 
         let mut changed = false;
+        let mut monitor_dirty = events.monitor_dirty;
+        if self.track_monitors {
+            monitor_dirty.extend(events.dirty.iter().copied());
+        }
         for identity in events.dirty {
             let hwnd = HWND(identity as _);
             // SAFETY: observation-only style lookup for an event HWND.
@@ -906,6 +967,23 @@ impl TaskWindowInventory {
                 window.foreground = active;
             }
         }
+        if self.track_monitors {
+            for identity in monitor_dirty {
+                let monitor = self
+                    .windows
+                    .contains_key(&identity)
+                    .then(|| task_window_monitor_name(identity))
+                    .flatten();
+                if self.monitor_name(identity) != monitor.as_deref() {
+                    changed = true;
+                    if let Some(monitor) = monitor {
+                        self.monitor_names.insert(identity, monitor);
+                    } else {
+                        self.monitor_names.remove(&identity);
+                    }
+                }
+            }
+        }
         Ok(changed)
     }
 
@@ -925,6 +1003,7 @@ impl TaskWindowInventory {
             let _ = unsafe { UnhookWinEvent(hook) };
         }
         let _ = TASK_WINDOW_EVENTS.try_with(|events| *events.borrow_mut() = None);
+        let _ = TRACK_TASK_WINDOW_MONITORS.try_with(|tracking| tracking.set(false));
     }
 }
 
@@ -1615,6 +1694,7 @@ mod tests {
 
         let mut inventory = TaskWindowInventory::subscribe();
         assert!(!inventory.hooks.is_empty(), "WinEvent subscription failed");
+        inventory.set_monitor_tracking(true, Instant::now());
         inventory.refresh(Instant::now()).unwrap();
         let reconcile_at = inventory.reconcile_at;
         // SAFETY: the standard STATIC class creates a hidden test-owned HWND,
@@ -1644,7 +1724,7 @@ mod tests {
             }
         }
         let window = TestWindow(hwnd);
-        let mut wait_for = |expected: Option<&str>| {
+        let wait_for = |inventory: &mut TaskWindowInventory, expected: Option<&str>| {
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
                 // SAFETY: an initialized MSG receives messages only from this thread's queue.
@@ -1657,6 +1737,13 @@ mod tests {
                     .map(|window| window.title.as_str());
                 if current == expected {
                     assert_eq!(inventory.reconcile_at, reconcile_at);
+                    let monitor = inventory.monitor_name(hwnd.0 as isize);
+                    if expected.is_some() {
+                        assert_eq!(monitor, task_window_monitor_name(hwnd.0 as isize).as_deref());
+                        assert!(monitor.is_some());
+                    } else {
+                        assert!(monitor.is_none());
+                    }
                     break;
                 }
                 assert!(
@@ -1666,16 +1753,29 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        wait_for(Some("inventory before"));
+        wait_for(&mut inventory, Some("inventory before"));
         // SAFETY: updates only the hidden, test-owned window.
         unsafe {
             SetWindowTextW(hwnd, w!("inventory after")).unwrap();
             // The hidden STATIC fixture does not announce its own title change.
             NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, hwnd, OBJID_WINDOW.0, 0);
         }
-        wait_for(Some("inventory after"));
+        wait_for(&mut inventory, Some("inventory after"));
+        if inventory.fullscreen_location_hook {
+            inventory.monitor_names.remove(&(hwnd.0 as isize));
+            unsafe { NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, hwnd, OBJID_WINDOW.0, 0) };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while inventory.monitor_name(hwnd.0 as isize).is_none() {
+                let mut message = MSG::default();
+                let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) };
+                inventory.refresh(Instant::now()).unwrap();
+                assert!(Instant::now() < deadline, "location event did not update membership");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(inventory.reconcile_at, reconcile_at);
+        }
         drop(window);
-        wait_for(None);
+        wait_for(&mut inventory, None);
     }
 
     #[test]

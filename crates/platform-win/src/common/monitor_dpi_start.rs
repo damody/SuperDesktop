@@ -69,6 +69,19 @@ pub struct MonitorRecord {
     pub dpi_y: u32,
 }
 
+pub(super) fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFOEXW> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: MONITORINFOEXW begins with MONITORINFO and cbSize describes the full buffer.
+    unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()).as_bool() }
+        .then_some(info)
+}
+
+pub(super) fn monitor_device_name(info: &MONITORINFOEXW) -> Option<String> {
+    let end = info.szDevice.iter().position(|&unit| unit == 0).unwrap_or(info.szDevice.len());
+    String::from_utf16(&info.szDevice[..end]).ok().filter(|name| !name.is_empty())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotOrigin {
     RealProfile,
@@ -217,25 +230,8 @@ unsafe extern "system" fn enumerate_callback(
         || -> Result<(), &'static str> {
             // SAFETY: EnumDisplayMonitors receives this pointer from the immediate caller; it remains valid for enumeration.
             let output = unsafe { &mut *(data.0 as *mut Vec<MonitorRecord>) };
-            let mut info = MONITORINFOEXW::default();
-            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-            // SAFETY: initialized MONITORINFOEXW is layout-compatible with MONITORINFO at its prefix.
-            if !unsafe {
-                GetMonitorInfoW(
-                    monitor,
-                    (&mut info as *mut MONITORINFOEXW).cast::<MONITORINFO>(),
-                )
-                .as_bool()
-            } {
-                return Err("get-monitor-info");
-            }
-            let end = info
-                .szDevice
-                .iter()
-                .position(|c| *c == 0)
-                .unwrap_or(info.szDevice.len());
-            let device_name =
-                String::from_utf16(&info.szDevice[..end]).map_err(|_| "monitor-device-utf16")?;
+            let info = monitor_info(monitor).ok_or("get-monitor-info")?;
+            let device_name = monitor_device_name(&info).ok_or("monitor-device-utf16")?;
             let (mut dpi_x, mut dpi_y) = (0, 0);
             // SAFETY: local writable outputs and live HMONITOR supplied by enumeration.
             if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } != 0

@@ -268,6 +268,7 @@ const fn setting_glyph(id: TaskbarSettingId) -> &'static str {
         TaskbarSettingId::CombineGroups => "▤",
         TaskbarSettingId::Previews => "▧",
         TaskbarSettingId::AllMonitors => "▣",
+        TaskbarSettingId::WindowsOnCurrentMonitor => "▥",
         TaskbarSettingId::Locked => "◇",
         TaskbarSettingId::Rows => "≡",
         TaskbarSettingId::AutoHide => "↕",
@@ -540,6 +541,7 @@ pub enum TaskbarSettingId {
     CombineGroups,
     Previews,
     AllMonitors,
+    WindowsOnCurrentMonitor,
     Locked,
     Rows,
     Alignment,
@@ -564,6 +566,7 @@ impl TaskbarSettingId {
                 | Self::CombineGroups
                 | Self::Previews
                 | Self::AllMonitors
+                | Self::WindowsOnCurrentMonitor
                 | Self::Locked
                 | Self::PenMenu
                 | Self::AutoHide
@@ -823,6 +826,15 @@ impl TaskbarSettingsModel {
                 None,
             ),
             row(
+                TaskbarSettingId::WindowsOnCurrentMonitor,
+                TaskbarSettingsSection::Behaviors,
+                "Show only this display's windows",
+                "Each taskbar shows the windows on its own display",
+                on_off(s.windows_on_current_monitor),
+                s.all_monitors,
+                None,
+            ),
+            row(
                 TaskbarSettingId::Locked,
                 TaskbarSettingsSection::Behaviors,
                 "Lock the taskbar",
@@ -926,6 +938,9 @@ impl TaskbarSettingsModel {
             TaskbarSettingId::CombineGroups => candidate.combine_groups = !candidate.combine_groups,
             TaskbarSettingId::Previews => candidate.previews_enabled = !candidate.previews_enabled,
             TaskbarSettingId::AllMonitors => candidate.all_monitors = !candidate.all_monitors,
+            TaskbarSettingId::WindowsOnCurrentMonitor => {
+                candidate.windows_on_current_monitor = !candidate.windows_on_current_monitor;
+            }
             TaskbarSettingId::Locked => candidate.locked = !candidate.locked,
             TaskbarSettingId::AutoHide => candidate.auto_hide = !candidate.auto_hide,
             TaskbarSettingId::Rows => {
@@ -1009,6 +1024,7 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
         TaskbarSettingId::CombineGroups => catalog.t("desktop-setting-combine"),
         TaskbarSettingId::Previews => catalog.t("desktop-setting-previews"),
         TaskbarSettingId::AllMonitors => catalog.t("desktop-setting-all-monitors"),
+        TaskbarSettingId::WindowsOnCurrentMonitor => catalog.t("desktop-setting-windows-current-monitor"),
         TaskbarSettingId::Locked => catalog.t("desktop-setting-locked"),
         TaskbarSettingId::Rows => catalog.t("desktop-setting-rows"),
         TaskbarSettingId::AutoHide => catalog.t("desktop-setting-autohide"),
@@ -1031,6 +1047,7 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
         TaskbarSettingId::CombineGroups => catalog.t("desktop-setting-combine-help"),
         TaskbarSettingId::Previews => catalog.t("desktop-setting-previews-help"),
         TaskbarSettingId::AllMonitors => catalog.t("desktop-setting-all-monitors-help"),
+        TaskbarSettingId::WindowsOnCurrentMonitor => catalog.t("desktop-setting-windows-current-monitor-help"),
         TaskbarSettingId::Locked => catalog.t("desktop-setting-locked-help"),
         TaskbarSettingId::Rows => catalog.t("desktop-setting-rows-help"),
         TaskbarSettingId::AutoHide => catalog.t("desktop-setting-autohide-help"),
@@ -1614,6 +1631,30 @@ mod tests {
         assert_eq!(model.settings(), &authoritative_before_failure);
         assert_eq!(model.revision(), revision_before_failure);
         assert_eq!(model.error(), Some("simulated atomic save failure"));
+    }
+
+    #[test]
+    fn current_display_filter_is_optional_and_preserved_when_disabling_secondary_taskbars() {
+        let mut model = TaskbarSettingsModel::new(TaskbarSettings::default(), 1);
+        let row = model.rows().into_iter()
+            .find(|row| row.id == TaskbarSettingId::WindowsOnCurrentMonitor).unwrap();
+        assert_eq!(localized_row(&row, Catalog::new(AppLocale::ZhTw)).0, "只顯示此螢幕的視窗");
+        let Some(TaskbarSettingsEffect::Save { candidate, base_revision: 1 }) =
+            model.activate(TaskbarSettingId::WindowsOnCurrentMonitor)
+        else {
+            panic!("monitor filter save effect");
+        };
+        assert!(candidate.windows_on_current_monitor);
+        model.apply_saved(candidate, 2);
+        let Some(TaskbarSettingsEffect::Save { candidate, base_revision: 2 }) =
+            model.activate(TaskbarSettingId::AllMonitors)
+        else {
+            panic!("all monitors save effect");
+        };
+        assert!(!candidate.all_monitors);
+        assert!(candidate.windows_on_current_monitor);
+        model.apply_saved(candidate, 3);
+        assert_eq!(model.activate(TaskbarSettingId::WindowsOnCurrentMonitor), None);
     }
 
     #[test]

@@ -93,6 +93,7 @@ pub struct TaskbarSettings {
     pub show_labels: bool,
     pub previews_enabled: bool,
     pub all_monitors: bool,
+    pub windows_on_current_monitor: bool,
     pub search_mode: TaskbarSearchMode,
     pub launcher_shortcut_enabled: bool,
     pub show_task_view: bool,
@@ -111,6 +112,7 @@ impl Default for TaskbarSettings {
             show_labels: true,
             previews_enabled: true,
             all_monitors: true,
+            windows_on_current_monitor: false,
             search_mode: TaskbarSearchMode::Hidden,
             launcher_shortcut_enabled: false,
             show_task_view: true,
@@ -246,6 +248,8 @@ impl SettingsV1 {
             settings.taskbar.previews_enabled =
                 take_bool(&mut taskbar, "previews_enabled").unwrap_or(true);
             settings.taskbar.all_monitors = take_bool(&mut taskbar, "all_monitors").unwrap_or(true);
+            settings.taskbar.windows_on_current_monitor =
+                take_bool(&mut taskbar, "windows_on_current_monitor").unwrap_or(false);
             settings.taskbar.search_mode = take_string(&mut taskbar, "search_mode")
                 .and_then(|value| match value.as_str() {
                     "hidden" => Some(TaskbarSearchMode::Hidden),
@@ -396,6 +400,10 @@ impl SettingsV1 {
                 (
                     "all_monitors".into(),
                     Value::Bool(self.taskbar.all_monitors),
+                ),
+                (
+                    "windows_on_current_monitor".into(),
+                    Value::Bool(self.taskbar.windows_on_current_monitor),
                 ),
                 (
                     "search_mode".into(),
@@ -744,6 +752,7 @@ mod tests {
             SettingsV1::decode(r#"{"schema_version":1,"taskbar":{"rows":2,"pins":[]}}"#).unwrap();
         assert!(partial.settings.taskbar.show_labels);
         assert!(!partial.settings.taskbar.combine_groups);
+        assert!(!partial.settings.taskbar.windows_on_current_monitor);
 
         let explicit_false = SettingsV1::decode(
             r#"{"schema_version":1,"taskbar":{"rows":2,"pins":[],"show_labels":false}}"#,
@@ -765,6 +774,17 @@ mod tests {
                 .taskbar
                 .combine_groups
         );
+    }
+
+    #[test]
+    fn taskbar_monitor_filter_round_trips_even_with_only_the_primary_taskbar() {
+        let settings = SettingsV1::decode(
+            r#"{"schema_version":1,"taskbar":{"all_monitors":false,"windows_on_current_monitor":true}}"#,
+        ).unwrap().settings;
+        assert!(!settings.taskbar.all_monitors);
+        assert!(settings.taskbar.windows_on_current_monitor);
+        let restored = SettingsV1::decode(&settings.encode()).unwrap().settings;
+        assert_eq!(restored.taskbar, settings.taskbar);
     }
 
     #[test]

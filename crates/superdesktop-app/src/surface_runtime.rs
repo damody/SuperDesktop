@@ -33,7 +33,7 @@ use platform_win::common::{
         move_owned_taskbar_client, owned_taskbar_resize_active, physical_cursor_position,
         post_owned_taskbar_reveal, promote_owned_popup_topmost, reconcile_owned_taskbar_visibility,
         set_owned_taskbar_auto_hide_clip,
-        snapshot_task_windows, take_owned_taskbar_display_events,
+        snapshot_task_windows, take_owned_taskbar_display_events, task_window_monitor_name,
     },
     virtual_desktop::VirtualDesktopMembership,
 };
@@ -2247,6 +2247,38 @@ fn task_icon_source_edge(monitors: &[MonitorRecord]) -> u32 {
         .clamp(32, 64)
 }
 
+#[derive(Default)]
+struct TaskbarTasks {
+    shared: Vec<AccessibleTask>,
+    by_monitor: Option<BTreeMap<String, Vec<AccessibleTask>>>,
+}
+
+impl TaskbarTasks {
+    fn for_monitor(&self, monitor: &str) -> &[AccessibleTask] {
+        match &self.by_monitor {
+            Some(tasks) => tasks.get(monitor).map_or(&[], Vec::as_slice),
+            None => &self.shared,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct TaskbarWindowRouting {
+    displays: BTreeSet<String>,
+    primary: String,
+}
+
+impl TaskbarWindowRouting {
+    fn new(monitors: &[MonitorRecord], local: bool) -> Option<Self> {
+        if !local || monitors.len() < 2 {
+            return None;
+        }
+        let primary = monitors.iter().find(|monitor| monitor.primary)?.device_name.clone();
+        let displays = monitors.iter().map(|monitor| monitor.device_name.clone()).collect();
+        Some(Self { displays, primary })
+    }
+}
+
 fn visible_tasks(
     windows: Vec<OwnedTaskWindow>,
     pin_order: &[String],
@@ -2255,13 +2287,51 @@ fn visible_tasks(
     icon_cache: &mut BTreeMap<String, Option<IconData>>,
     attention_windows: &BTreeSet<(isize, u32)>,
     minimized_window_shelf: Option<&Rc<RefCell<MinimizedWindowShelf>>>,
-) -> Vec<AccessibleTask> {
+    routing: Option<&TaskbarWindowRouting>,
+    monitor_for_window: impl Fn(isize) -> Option<String>,
+) -> TaskbarTasks {
     let windows = if let Some(shelf) = minimized_window_shelf {
         reconcile_minimized_window_shelf(shelf, &windows);
         shelf.borrow().task_windows(windows)
     } else {
         windows
     };
+    let mut compose = |windows| {
+        group_task_windows(windows, pin_order, combine_groups, icon_edge, icon_cache, attention_windows)
+    };
+    let tasks = if let Some(routing) = routing {
+        let mut windows_by_monitor = BTreeMap::<String, Vec<_>>::new();
+        for window in windows {
+            let monitor = monitor_for_window(window.hwnd_identity)
+                .filter(|monitor| routing.displays.contains(monitor))
+                .unwrap_or_else(|| routing.primary.clone());
+            windows_by_monitor.entry(monitor).or_default().push(window);
+        }
+        TaskbarTasks {
+            shared: Vec::new(),
+            by_monitor: Some(windows_by_monitor.into_iter().map(|(monitor, windows)| {
+                (monitor, compose(windows))
+            }).collect()),
+        }
+    } else {
+        TaskbarTasks { shared: compose(windows), by_monitor: None }
+    };
+    let live = tasks.shared.iter()
+        .chain(tasks.by_monitor.iter().flat_map(|groups| groups.values().flatten()))
+        .map(|task| task.stable_id.clone())
+        .collect();
+    prune_icon_cache(icon_cache, &live);
+    tasks
+}
+
+fn group_task_windows(
+    windows: Vec<OwnedTaskWindow>,
+    pin_order: &[String],
+    combine_groups: bool,
+    icon_edge: u32,
+    icon_cache: &mut BTreeMap<String, Option<IconData>>,
+    attention_windows: &BTreeSet<(isize, u32)>,
+) -> Vec<AccessibleTask> {
     let mut grouped = BTreeMap::<String, Vec<_>>::new();
     for window in windows.into_iter().filter(|window| {
         window.visible && !window.tool_window && !window.cloaked && !window.owned_transient
@@ -2291,8 +2361,7 @@ fn visible_tasks(
             .cmp(&right_pin.unwrap_or(usize::MAX))
             .then_with(|| left.cmp(right))
     });
-    let tasks = groups
-        .into_iter()
+    groups.into_iter()
         .take(16)
         .map(|(application, windows)| {
             let group_size = windows.len();
@@ -2351,14 +2420,7 @@ fn visible_tasks(
                 ],
             }
         })
-        .collect::<Vec<_>>();
-    let live = tasks
-        .iter()
-        .map(|task| task.stable_id.as_str())
-        .collect::<std::collections::BTreeSet<_>>();
-    let live = live.into_iter().map(str::to_owned).collect();
-    prune_icon_cache(icon_cache, &live);
-    tasks
+        .collect()
 }
 
 fn verification_state_tasks() -> Vec<AccessibleTask> {
@@ -2528,7 +2590,7 @@ fn open_discovered_taskbars(
     app: &mut App,
     taskbars: &RefCell<Vec<LiveTaskbar>>,
     monitors: &[MonitorRecord],
-    tasks: &[AccessibleTask],
+    tasks: &TaskbarTasks,
     open: &OpenTaskbar,
 ) {
     for monitor in monitors {
@@ -2539,7 +2601,7 @@ fn open_discovered_taskbars(
         {
             continue;
         }
-        match open(app, monitor.clone(), tasks.to_vec(), false) {
+        match open(app, monitor.clone(), tasks.for_monitor(&monitor.device_name).to_vec(), false) {
             Ok(surface) => {
                 taskbars.borrow_mut().push(surface);
                 trace_action("taskbar:monitor-discovered");
@@ -2553,7 +2615,7 @@ fn verify_discovered_taskbar(
     app: &mut App,
     taskbars: &RefCell<Vec<LiveTaskbar>>,
     primary: &MonitorRecord,
-    tasks: &[AccessibleTask],
+    tasks: &TaskbarTasks,
     open: &OpenTaskbar,
 ) -> Result<(), &'static str> {
     let first = taskbars
@@ -4074,8 +4136,12 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     let task_icon_cache = Rc::new(RefCell::new(BTreeMap::new()));
     let minimized_window_shelf = Rc::new(RefCell::new(MinimizedWindowShelf::default()));
     let initial_tasks = if state_matrix {
-        verification_state_tasks()
+        TaskbarTasks { shared: verification_state_tasks(), by_monitor: None }
     } else {
+        let routing = TaskbarWindowRouting::new(
+            &snapshot.monitors,
+            persisted_settings.taskbar.all_monitors && persisted_settings.taskbar.windows_on_current_monitor,
+        );
         visible_tasks(
             snapshot_task_windows().map_err(|_| "task-window-snapshot")?,
             &persisted_settings.taskbar.pins,
@@ -4084,6 +4150,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             &mut task_icon_cache.borrow_mut(),
             &BTreeSet::new(),
             shell.then_some(&minimized_window_shelf),
+            routing.as_ref(),
+            task_window_monitor_name,
         )
     };
     let wallpaper = std::env::var_os("SUPERDESKTOP_WALLPAPER_PATH")
@@ -6082,7 +6150,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let all_monitors = !monitor_discovery_verification
                     && persisted_settings.borrow().taskbar.all_monitors;
                 for monitor in snapshot.monitors.iter().filter(|monitor| all_monitors || monitor.primary) {
-                    match open_taskbar(cx, monitor.clone(), initial_tasks.clone(), true) {
+                    match open_taskbar(
+                        cx, monitor.clone(), initial_tasks.for_monitor(&monitor.device_name).to_vec(), true,
+                    ) {
                         Ok(taskbar) => live_taskbars.borrow_mut().push(taskbar),
                         Err(error) => {
                             *init_error.borrow_mut() = Some(error);
@@ -6282,6 +6352,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let refresh_attention = Rc::clone(&attention_runtime);
                 let refresh_shell_hotkeys = Rc::clone(&shell_hotkeys);
                 let refresh_taskbar_leases = Rc::clone(&leases);
+                let mut task_monitors = snapshot.monitors.clone();
                 let refresh_alt_tab_window = Rc::clone(&alt_tab_window);
                 let refresh_alt_tab_monitor = alt_tab_monitor.clone();
                 refresh_foreground
@@ -6290,7 +6361,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let mut pending_superexplorer_focus = None::<PendingSuperExplorerFocus>;
                         let mut task_windows = TaskWindowInventory::subscribe();
                         let mut task_inputs = None;
-                        let mut tasks = Vec::new();
+                        let mut tasks = TaskbarTasks::default();
+                        let mut routing = None;
+                        let mut use_monitor_routing = false;
                         let count = refresh_taskbars.borrow().len();
                         let mut last_monitor_geometries = vec![None::<TaskbarPhysicalGeometry>; count];
                         let mut applied_taskbar_visibility = vec![None; count];
@@ -6355,6 +6428,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 task_windows.invalidate(now);
                                 next_monitor_refresh = now;
                             }
+                            let mut layout_changed = false;
                             let refreshed_geometries = if now >= next_monitor_refresh {
                                 next_monitor_refresh = now + TASKBAR_MONITOR_RECONCILE_INTERVAL;
                                 let explorer_shell_present =
@@ -6382,6 +6456,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                             ));
                                         }
                                         let monitors = admitted_taskbar_monitors(snapshot.monitors, all_monitors);
+                                        layout_changed = task_monitors != monitors;
+                                        if layout_changed {
+                                            task_monitors.clone_from(&monitors);
+                                        }
                                         if let Err(error) = refresh_app.try_update(|app| {
                                             open_discovered_taskbars(
                                                 app,
@@ -6431,6 +6509,21 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             }
                             let attention_windows = refresh_attention.borrow().active_windows();
                             let taskbar_settings = refresh_settings.borrow().taskbar.clone();
+                            let local_windows = taskbar_settings.all_monitors
+                                && taskbar_settings.windows_on_current_monitor;
+                            if layout_changed && local_windows {
+                                task_windows.invalidate(now);
+                            }
+                            let routing_changed = if layout_changed || local_windows != use_monitor_routing {
+                                use_monitor_routing = local_windows;
+                                let next = TaskbarWindowRouting::new(&task_monitors, local_windows);
+                                let changed = next != routing;
+                                routing = next;
+                                task_windows.set_monitor_tracking(routing.is_some(), now);
+                                changed
+                            } else {
+                                false
+                            };
                             let window_change = match task_windows.refresh(now) {
                                 Ok(changed) => changed,
                                 Err(error) => {
@@ -6448,7 +6541,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             let previous_inputs = task_inputs
                                 .as_ref()
                                 .map(|(pins, combine, edge, attention)| (pins, *combine, *edge, attention));
-                            if window_change || previous_inputs != Some(inputs) {
+                            if window_change || routing_changed || previous_inputs != Some(inputs) {
                                 tasks = visible_tasks(
                                     task_windows.windows(),
                                     inputs.0,
@@ -6457,6 +6550,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     &mut refresh_task_icons.borrow_mut(),
                                     inputs.3,
                                     shell.then_some(&refresh_minimized_window_shelf),
+                                    routing.as_ref(),
+                                    |hwnd| task_windows.monitor_name(hwnd).map(str::to_owned),
                                 );
                                 task_inputs =
                                     Some((inputs.0.clone(), inputs.1, inputs.2, inputs.3.clone()));
@@ -6801,8 +6896,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 }
                                                 settings_changed |= row_geometry_ready;
                                             }
-                                            if settings_changed || view.tasks != tasks {
-                                                let running = tasks
+                                            let surface_tasks = tasks.for_monitor(&surface.monitor_name);
+                                            if settings_changed || view.tasks.as_slice() != surface_tasks {
+                                                let running = surface_tasks
                                                     .iter()
                                                     .map(|task| task.stable_id.clone())
                                                     .collect::<Vec<_>>();
@@ -6836,7 +6932,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 }
                                             }
                                             let mut task_visual_changed = false;
-                                            for task in &tasks {
+                                            for task in surface_tasks {
                                                 let overlay = view
                                                     .overlays
                                                     .entry(task.stable_id.clone())
@@ -6871,9 +6967,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                         overlay.animation_phase,
                                                     );
                                             }
-                                            if view.tasks != tasks {
-                                                view.tasks = tasks.clone();
-                                                let live = tasks
+                                            if view.tasks.as_slice() != surface_tasks {
+                                                view.tasks = surface_tasks.to_vec();
+                                                let live = surface_tasks
                                                     .iter()
                                                     .map(|task| task.stable_id.as_str())
                                                     .collect::<std::collections::BTreeSet<_>>();
@@ -7063,6 +7159,57 @@ mod live_parity_tests {
     };
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::path::Path;
+
+    #[test]
+    fn taskbar_window_groups_follow_the_window_to_its_new_display() {
+        let window = |hwnd| super::OwnedTaskWindow {
+            hwnd_identity: hwnd,
+            process_id: 2,
+            window_identity: format!("win:2:{hwnd:X}"),
+            application_identity: "fixture.exe".into(),
+            title: format!("Fixture window {hwnd}"),
+            visible: true,
+            tool_window: false,
+            cloaked: false,
+            owned_transient: false,
+            minimized: hwnd == 2,
+            foreground: hwnd == 1,
+        };
+        let routing = super::TaskbarWindowRouting {
+            displays: BTreeSet::from(["primary".into(), "second".into()]),
+            primary: "primary".into(),
+        };
+        let mut icons = BTreeMap::from([
+            ("win:2:1".into(), None),
+            ("win:2:2".into(), None),
+            ("win:2:3".into(), None),
+            ("task-group:1,2".into(), None),
+            ("task-group:1,2,3".into(), None),
+            ("task-group:1,3".into(), None),
+        ]);
+        let mut route = |routing, first| super::visible_tasks(
+            vec![window(1), window(2), window(3)],
+            &[], true, 32, &mut icons, &BTreeSet::new(), None, routing,
+            |hwnd| match hwnd {
+                1 => Some(String::from(first)),
+                2 => Some("second".into()),
+                _ => None,
+            },
+        );
+        let local = route(Some(&routing), "primary");
+        assert_eq!(local.for_monitor("primary")[0].stable_id, "task-group:1,3");
+        assert_eq!(local.for_monitor("second")[0].stable_id, "win:2:2");
+        assert!(local.for_monitor("second")[0].minimized);
+
+        let moved = route(Some(&routing), "second");
+        assert_eq!(moved.for_monitor("primary")[0].stable_id, "win:2:3");
+        assert_eq!(moved.for_monitor("second")[0].stable_id, "task-group:1,2");
+        assert!(moved.for_monitor("second")[0].active);
+
+        let shared = route(None, "second");
+        assert_eq!(shared.for_monitor("primary"), shared.for_monitor("second"));
+        assert_eq!(shared.for_monitor("primary")[0].group_size, 3);
+    }
 
     #[test]
     fn task_view_discovers_other_desktops_from_cloaked_windows() {
