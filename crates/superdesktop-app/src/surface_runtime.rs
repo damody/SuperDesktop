@@ -3809,7 +3809,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
         .filter(|path| path.is_file())
         .or_else(|| current_wallpaper_path().ok());
     let auto_hide_verification = verification_surface.as_deref() == Some("taskbar-auto-hide");
-    let interactive = verification_surface.is_some() && !auto_hide_verification;
+    let idle_desktop_verification = verification_surface.as_deref() == Some("desktop-idle");
+    let interactive =
+        verification_surface.is_some() && !auto_hide_verification && !idle_desktop_verification;
     let desktop_namespace = Rc::new(RefCell::new(DesktopNamespaceRuntime::default()));
     let desktop_operations = Rc::new(RefCell::new(DesktopOperationController::default()));
     let desktop_transfers = ProductionTransferRuntime::default();
@@ -4167,7 +4169,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     desktop_handles.push(desktop);
                 }
 
-                if verification_surface.as_deref() == Some("desktop") {
+                if verification_surface.as_deref() == Some("desktop") || idle_desktop_verification {
                     continue;
                 }
                 if !persisted_settings.borrow().taskbar.all_monitors && !monitor.primary {
@@ -5667,6 +5669,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let transfer_operations = Rc::clone(&desktop_operations);
                 transfer_foreground
                     .spawn(async move {
+                        let mut presented_status = None;
                         loop {
                             transfer_background.timer(Duration::from_millis(50)).await;
                             let (status, terminals, refresh) = {
@@ -5682,7 +5685,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     .borrow_mut()
                                     .terminal(correlation_id, terminal);
                             }
-                            if let Err(error) = transfer_app.try_update(|app| {
+                            if !refresh && status == presented_status {
+                                continue;
+                            }
+                            match transfer_app.try_update(|app| {
                                 for handle in &transfer_handles {
                                     let _ = handle.update(app, |view, _, cx| {
                                         view.set_transfer_status(status.clone());
@@ -5694,7 +5700,13 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     });
                                 }
                             }) {
-                                report_error("desktop:transfer-update", error);
+                                Ok(()) => presented_status = status,
+                                Err(error) => {
+                                    if refresh && let Ok(mut snapshot) = transfer_runtime.snapshot.lock() {
+                                        snapshot.refresh_pending = true;
+                                    }
+                                    report_error("desktop:transfer-update", error);
+                                }
                             }
                         }
                     })

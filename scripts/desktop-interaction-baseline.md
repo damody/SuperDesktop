@@ -52,3 +52,34 @@ The sampler measures CPU time between successful samples and reports CPU
 as a percentage of one core. Private bytes are summed across processes.
 Summed working sets can count shared pages more than once. CPU from
 processes created or retired between samples is outside the measurement.
+
+### Desktop redraws while idle
+
+Run `scripts/measure-desktop-idle-preview.ps1 -Executable target/release/superdesktop-app.exe -Scenario "desktop idle"`
+from the SuperDesktop checkout. The timed preview uses a private settings
+directory and opens the desktop below existing windows without activating it.
+It omits its taskbar and therefore measures the desktop surface alone. The
+script waits five seconds before collecting 18 samples at 500 ms intervals.
+
+On Windows 11 build 26300, using the same release build with only the
+unchanged-transfer-status check disabled for the before run:
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Mean CPU, one core | 6.64% | 2.35% |
+| P95 CPU, one core | 22.82% | 7.27% |
+| P95 private memory | 470.8 MiB | 468.0 MiB |
+| P95 working set | 180.9 MiB | 173.8 MiB |
+| Peak processes | 2 | 2 |
+| Time sampled | 11.32 s | 11.94 s |
+
+The transfer loop still drains completions every 50 ms. It now renders only
+when visible transfer status changes or a completed operation requires an
+authoritative desktop refresh. A separate five-second trace after a two-second
+warmup recorded 80 desktop frames before the change and zero afterward.
+
+On the same machine, the subscribed taskbar provider sent zero idle updates in
+five seconds. The search provider measured a 0.31 ms median for applications
+and settings and a 144.26 ms median when including the 9,001-file fixture.
+Start click-to-frame timing and a matched Windows Explorer and WinRust
+desktop comparison remain to be measured.

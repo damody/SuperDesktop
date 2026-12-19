@@ -62,6 +62,11 @@ pub fn run_product_for(
     request: ExecutionRequest,
     duration: Option<std::time::Duration>,
 ) -> Result<(), &'static str> {
+    if std::env::var("SUPERDESKTOP_VERIFICATION_SURFACE").as_deref() == Ok("desktop-idle")
+        && (request.shell || duration.is_none())
+    {
+        return Err("desktop-idle-requires-bounded-preview");
+    }
     let owner = admit_shell(&request)?;
     let mut shell_active = request.shell;
     if shell_active && let Err(error) = ensure_current_user_shell_registration() {
