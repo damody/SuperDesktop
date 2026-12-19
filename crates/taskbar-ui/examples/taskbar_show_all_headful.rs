@@ -298,6 +298,7 @@ fn main() -> ExitCode {
                         system_flyout: None,
                         notification_area,
                         overlays: Default::default(),
+                        reduce_motion: std::env::var("SUPERDESKTOP_REDUCED_MOTION").as_deref() == Ok("1"),
                         show_labels: false,
                         search_mode: if status_fixture {
                             TaskbarSearchMode::Icon

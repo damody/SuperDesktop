@@ -259,6 +259,7 @@ const fn setting_glyph(id: TaskbarSettingId) -> &'static str {
         TaskbarSettingId::LauncherShortcut => "⌨",
         TaskbarSettingId::Theme => "◐",
         TaskbarSettingId::HighContrast => "◩",
+        TaskbarSettingId::ReduceMotion => "◌",
         TaskbarSettingId::KeepWindowsDesktopInPreview => "▣",
         TaskbarSettingId::Widgets => "▦",
         TaskbarSettingId::PenMenu => "✎",
@@ -561,6 +562,7 @@ pub enum TaskbarSettingId {
     KeepWindowsDesktopInPreview,
     Theme,
     HighContrast,
+    ReduceMotion,
     TaskView,
     StartCategories,
     Widgets,
@@ -588,6 +590,7 @@ impl TaskbarSettingId {
             Self::LauncherShortcut
                 | Self::KeepWindowsDesktopInPreview
                 | Self::HighContrast
+                | Self::ReduceMotion
                 | Self::TaskView
                 | Self::StartCategories
                 | Self::Widgets
@@ -625,6 +628,10 @@ pub enum TaskbarSettingsEffect {
         high_contrast: bool,
         base_revision: u64,
     },
+    SaveReduceMotion {
+        value: bool,
+        base_revision: u64,
+    },
     OpenOtherTrayIcons,
     OpenRelated(TaskbarSettingId),
 }
@@ -632,7 +639,9 @@ pub enum TaskbarSettingsEffect {
 impl TaskbarSettingsEffect {
     pub fn apply_to(self, settings: &mut SettingsV1) -> Result<(), &'static str> {
         let base_revision = match &self {
-            Self::Save { base_revision, .. } | Self::SaveAppearance { base_revision, .. } => *base_revision,
+            Self::Save { base_revision, .. }
+            | Self::SaveAppearance { base_revision, .. }
+            | Self::SaveReduceMotion { base_revision, .. } => *base_revision,
             _ => return Err("Expected a settings change"),
         };
         if settings.revision != base_revision {
@@ -649,6 +658,9 @@ impl TaskbarSettingsEffect {
                 settings.theme = theme;
                 settings.accessibility.high_contrast = high_contrast;
             }
+            Self::SaveReduceMotion { value, .. } => {
+                settings.accessibility.reduce_motion = value;
+            }
             _ => return Err("Expected a settings change"),
         }
         Ok(())
@@ -660,6 +672,7 @@ pub struct TaskbarSettingsModel {
     authoritative: TaskbarSettings,
     theme: ThemePreference,
     high_contrast: bool,
+    reduce_motion: bool,
     revision: u64,
     expanded: BTreeSet<TaskbarSettingsSection>,
     error: Option<String>,
@@ -671,6 +684,7 @@ impl TaskbarSettingsModel {
             authoritative,
             theme: ThemePreference::System,
             high_contrast: false,
+            reduce_motion: false,
             revision,
             expanded: [
                 TaskbarSettingsSection::Items,
@@ -776,6 +790,15 @@ impl TaskbarSettingsModel {
                 "High contrast",
                 "Always use high contrast colors in SuperDesktop",
                 on_off(self.high_contrast),
+                true,
+                None,
+            ),
+            row(
+                TaskbarSettingId::ReduceMotion,
+                TaskbarSettingsSection::Appearance,
+                "Reduce motion",
+                "Keep taskbar attention and indeterminate progress indicators steady",
+                on_off(self.reduce_motion),
                 true,
                 None,
             ),
@@ -953,6 +976,12 @@ impl TaskbarSettingsModel {
         ) {
             return Some(TaskbarSettingsEffect::OpenRelated(id));
         }
+        if id == TaskbarSettingId::ReduceMotion {
+            return Some(TaskbarSettingsEffect::SaveReduceMotion {
+                value: !self.reduce_motion,
+                base_revision: self.revision,
+            });
+        }
         if matches!(id, TaskbarSettingId::Theme | TaskbarSettingId::HighContrast) {
             let (theme, high_contrast) = match id {
                 TaskbarSettingId::Theme => (match self.theme {
@@ -1031,6 +1060,7 @@ impl TaskbarSettingsModel {
     fn apply_document(&mut self, settings: SettingsV1) {
         self.theme = settings.theme;
         self.high_contrast = settings.accessibility.high_contrast;
+        self.reduce_motion = settings.accessibility.reduce_motion;
         self.apply_saved(settings.taskbar, settings.revision);
     }
 
@@ -1072,6 +1102,7 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
         TaskbarSettingId::KeepWindowsDesktopInPreview => catalog.t("desktop-setting-keep-windows-desktop-preview"),
         TaskbarSettingId::Theme => catalog.t("desktop-setting-theme"),
         TaskbarSettingId::HighContrast => catalog.t("desktop-setting-high-contrast"),
+        TaskbarSettingId::ReduceMotion => catalog.t("desktop-setting-reduce-motion"),
         TaskbarSettingId::Widgets => catalog.t("desktop-setting-widgets"),
         TaskbarSettingId::PenMenu => catalog.t("desktop-setting-pen-menu"),
         TaskbarSettingId::TouchKeyboard => catalog.t("desktop-setting-touch-keyboard"),
@@ -1097,6 +1128,7 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
         TaskbarSettingId::KeepWindowsDesktopInPreview => catalog.t("desktop-setting-keep-windows-desktop-preview-help"),
         TaskbarSettingId::Theme => catalog.t("desktop-setting-theme-help"),
         TaskbarSettingId::HighContrast => catalog.t("desktop-setting-high-contrast-help"),
+        TaskbarSettingId::ReduceMotion => catalog.t("desktop-setting-reduce-motion-help"),
         TaskbarSettingId::Widgets => catalog.t("desktop-setting-widgets-help"),
         TaskbarSettingId::PenMenu => catalog.t("desktop-setting-pen-menu-help"),
         TaskbarSettingId::TouchKeyboard => catalog.t("desktop-setting-touch-keyboard-help"),
@@ -1891,6 +1923,17 @@ mod tests {
         assert!(settings.accessibility.reduce_motion);
         assert_eq!(settings.taskbar, original.taskbar);
         assert_eq!(settings.theme, original.theme);
+        model.apply_document(settings.clone());
+        let id = TaskbarSettingId::ReduceMotion;
+        let row = model.rows().into_iter().find(|row| row.id == id).unwrap();
+        assert_eq!(localized_row(&row, Catalog::new(AppLocale::ZhTw)).0, "減少動態效果");
+        for enabled in [false, true] {
+            model.activate(id).unwrap().apply_to(&mut settings).unwrap();
+            assert_eq!(settings.accessibility.reduce_motion, enabled);
+            assert!(settings.accessibility.high_contrast);
+            assert_eq!(settings.taskbar, original.taskbar);
+            model.apply_document(settings.clone());
+        }
     }
 
     #[test]

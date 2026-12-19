@@ -230,6 +230,7 @@ fn main() -> ExitCode {
                                     effect,
                                     TaskbarSettingsEffect::Save { .. }
                                         | TaskbarSettingsEffect::SaveAppearance { .. }
+                                        | TaskbarSettingsEffect::SaveReduceMotion { .. }
                                 ) {
                                     effect.apply_to(&mut next)?;
                                     if let Some((store, target)) = storage.borrow_mut().as_mut() {

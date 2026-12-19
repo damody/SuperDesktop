@@ -240,6 +240,7 @@ pub struct TaskbarView {
     pub system_flyout: Option<SystemFlyoutKind>,
     pub notification_area: NotificationAreaModel,
     pub overlays: BTreeMap<String, TaskOverlay>,
+    pub reduce_motion: bool,
     pub show_labels: bool,
     pub search_mode: TaskbarSearchMode,
     pub show_task_view: bool,
@@ -415,7 +416,7 @@ impl Render for TaskbarView {
         let tokens = TaskbarChromeTokens::new(Some(theme.as_str()));
         let catalog = live_desktop_catalog();
         let search_label = taskbar_search_label(catalog);
-        let reduced_motion = std::env::var("SUPERDESKTOP_REDUCED_MOTION").as_deref() == Ok("1");
+        let reduced_motion = self.reduce_motion;
         let search_width = match search_mode {
             TaskbarSearchMode::Hidden => 0.0,
             TaskbarSearchMode::Icon => WindowsGuiMetrics::PRIMARY_TARGET_WIDTH,

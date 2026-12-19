@@ -4241,6 +4241,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
         platform_win::common::taskbar_status::user_locale_name().as_deref(),
     );
     let active_catalog = Catalog::new(active_locale);
+    let force_reduce_motion = std::env::var("SUPERDESKTOP_REDUCED_MOTION").as_deref() == Ok("1");
     trace_action(&format!("locale:{}", active_locale.bcp47()));
     let verification_surface = std::env::var("SUPERDESKTOP_VERIFICATION_SURFACE")
         .ok()
@@ -4870,7 +4871,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let context_settings_store = Rc::clone(&settings_store);
                 let context_settings_target = Rc::clone(&settings_target);
                 let context_persisted_settings = Rc::clone(&persisted_settings);
-                let production_taskbar_settings = persisted_settings.borrow().taskbar.clone();
+                let (production_taskbar_settings, reduce_motion) = {
+                    let settings = persisted_settings.borrow();
+                    (settings.taskbar.clone(), settings.accessibility.reduce_motion || force_reduce_motion)
+                };
                 let close_monitor = Arc::clone(&auto_hide_monitor);
                 let close_settings = Rc::clone(&persisted_settings);
                 let close_worker_stop = Arc::clone(&auto_hide_worker_stop);
@@ -5140,6 +5144,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         system_flyout: None,
                         notification_area: NotificationAreaModel::default(),
                         overlays: taskbar_overlays,
+                        reduce_motion,
                         show_labels: production_taskbar_settings.show_labels,
                         search_mode: production_taskbar_settings.search_mode,
                         show_task_view: production_taskbar_settings.show_task_view,
@@ -5778,7 +5783,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                                     initial,
                                                                     Rc::new(move |effect, app| {
                                                                         match effect {
-                                                                            effect @ (TaskbarSettingsEffect::Save { .. } | TaskbarSettingsEffect::SaveAppearance { .. }) => {
+                                                                            effect @ (TaskbarSettingsEffect::Save { .. }
+                                                                                | TaskbarSettingsEffect::SaveAppearance { .. }
+                                                                                | TaskbarSettingsEffect::SaveReduceMotion { .. }) => {
                                                                                 let mut updated = save_live.borrow().clone();
                                                                                 effect.apply_to(&mut updated)?;
                                                                                 match save_store.borrow_mut().save(&save_target, &updated) {
@@ -6663,6 +6670,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let mut next_clock_refresh = Instant::now();
                         let mut presented_settings = None;
                         let mut presented_fullscreen = None;
+                        let mut presented_reduce_motion = None;
                         let mut presentation_pending = true;
                         let mut active_animations = false;
                         loop {
@@ -6811,7 +6819,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 attention.tick(now);
                             }
                             let attention_windows = refresh_attention.borrow().active_windows();
-                            let taskbar_settings = refresh_settings.borrow().taskbar.clone();
+                            let (taskbar_settings, reduce_motion) = {
+                                let settings = refresh_settings.borrow();
+                                (settings.taskbar.clone(), settings.accessibility.reduce_motion || force_reduce_motion)
+                            };
                             let local_windows = taskbar_settings.all_monitors
                                 && taskbar_settings.windows_on_current_monitor;
                             if layout_changed && local_windows {
@@ -6927,6 +6938,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 && refreshed_geometries.is_empty()
                                 && presented_settings.as_ref() == Some(&taskbar_settings)
                                 && presented_fullscreen == fullscreen_monitor
+                                && presented_reduce_motion == Some(reduce_motion)
                                 && now < next_clock_refresh
                             {
                                 continue;
@@ -7160,6 +7172,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 }
                                             }
                                             let mut settings_changed = false;
+                                            if view.reduce_motion != reduce_motion {
+                                                view.reduce_motion = reduce_motion;
+                                                settings_changed = true;
+                                            }
                                             let mut row_geometry_ready =
                                                 view.layout.rows.get() == taskbar_settings.rows;
                                             if view.show_labels != taskbar_settings.show_labels {
@@ -7285,7 +7301,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 overlay.attention_steady = steady;
                                                 overlay.progress =
                                                     progress_for_task(&task.stable_id, &taskbar_states);
-                                                if overlay.attention || overlay.progress == ProgressState::Indeterminate {
+                                                if !reduce_motion
+                                                    && (overlay.attention || overlay.progress == ProgressState::Indeterminate)
+                                                {
                                                     active_animations = true;
                                                     overlay.animation_phase =
                                                         (overlay.animation_phase + 80) % 1_001;
@@ -7376,6 +7394,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             } else {
                                 presented_settings = Some(taskbar_settings);
                                 presented_fullscreen = fullscreen_monitor;
+                                presented_reduce_motion = Some(reduce_motion);
                             }
                         }
                     })

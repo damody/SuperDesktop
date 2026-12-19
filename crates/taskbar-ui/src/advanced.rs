@@ -1280,6 +1280,8 @@ mod tests {
             1,
             &TaskOverlay {
                 progress: ProgressState::Indeterminate,
+                attention: true,
+                animation_phase: 640,
                 ..TaskOverlay::default()
             },
             false,
@@ -1287,6 +1289,8 @@ mod tests {
         );
         assert!(reduced.progress_indeterminate);
         assert_eq!(reduced.progress_fraction, Some(1.0));
+        assert_eq!(reduced.progress_offset, 0.0);
+        assert!(reduced.attention_surface);
     }
 
     #[test]
