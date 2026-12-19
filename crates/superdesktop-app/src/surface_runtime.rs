@@ -1410,13 +1410,20 @@ fn activate_start_command(command: &CommandDescriptor, executor: &gpui::Backgrou
         return;
     }
     if let Some(path) = id.strip_prefix("folder:") {
-        launch_superexplorer_at(Some(Path::new(path)));
+        let path = PathBuf::from(path);
+        executor.spawn(async move {
+            launch_superexplorer_at(Some(&path));
+        }).detach();
         return;
     }
     if let Some(path) = id.strip_prefix("reveal:") {
-        launch_superexplorer_with(|resolved| {
-            explorer_bridge::build_reveal_launch(resolved, Path::new(path))
-        });
+        let path = PathBuf::from(path);
+        executor.spawn(async move {
+            launch_superexplorer_with(|resolved| {
+                explorer_bridge::build_reveal_launch(resolved, &path)
+            });
+        })
+        .detach();
         return;
     }
     let outcome = if let Some(uri) = id.strip_prefix("settings:") {

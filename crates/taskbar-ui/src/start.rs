@@ -994,7 +994,7 @@ pub struct StartView {
     resize_limits: StartResizeLimits,
     focus: FocusHandle,
     item_menu_focus: FocusHandle,
-    item_menu: Option<(SearchResult, Point<Pixels>)>,
+    item_menu: Option<StartItemMenu>,
     search_caret: Rc<Cell<Option<Bounds<Pixels>>>>,
     composition_cursor: Option<usize>,
     home_scroll: ScrollHandle,
@@ -1008,6 +1008,19 @@ pub struct StartView {
     resize_state: StartResizePersistence,
     resize_subscription: Option<Subscription>,
     activation_subscription: Option<Subscription>,
+}
+
+#[derive(Clone, Copy)]
+enum StartItemAction {
+    Pin,
+    Reveal,
+}
+
+struct StartItemMenu {
+    result: SearchResult,
+    position: Point<Pixels>,
+    actions: Vec<StartItemAction>,
+    selected: usize,
 }
 
 struct ActiveSearch {
@@ -1374,9 +1387,21 @@ impl StartView {
     ) -> impl Fn(&MouseUpEvent, &mut Window, &mut gpui::App) + 'static {
         let result = result.clone();
         cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+            let mut actions = Vec::new();
             if this.can_pin(&result) {
+                actions.push(StartItemAction::Pin);
+            }
+            if reveal_path(&result).is_some() {
+                actions.push(StartItemAction::Reveal);
+            }
+            if !actions.is_empty() {
                 this.model.dismiss_power();
-                this.item_menu = Some((result.clone(), event.position));
+                this.item_menu = Some(StartItemMenu {
+                    result: result.clone(),
+                    position: event.position,
+                    actions,
+                    selected: 0,
+                });
                 window.focus(&this.item_menu_focus, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -1390,9 +1415,26 @@ impl StartView {
         cx.notify();
     }
 
-    fn apply_item_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((result, _)) = self.item_menu.take() {
-            self.toggle_pin(result);
+    fn apply_item_menu(
+        &mut self,
+        action: StartItemAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.item_menu.take() else {
+            return;
+        };
+        match action {
+            StartItemAction::Pin => self.toggle_pin(menu.result),
+            StartItemAction::Reveal => {
+                if let Some(command) = reveal_command(&menu.result) {
+                    (self.activate)(&command);
+                    self.close();
+                    self.flush_window_size(window);
+                    (self.dismiss)(window, cx);
+                    return;
+                }
+            }
         }
         self.dismiss_item_menu(window, cx);
     }
@@ -1660,10 +1702,17 @@ impl StartView {
             .shadow_lg()
             .on_key_down(
                 cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
-                    if this.item_menu.is_some() {
+                    if let Some(menu) = &mut this.item_menu {
                         match event.keystroke.key.as_str() {
                             "escape" => this.dismiss_item_menu(window, cx),
-                            "enter" | "space" => this.apply_item_menu(window, cx),
+                            "enter" | "space" => {
+                                let selected = menu.actions[menu.selected];
+                                this.apply_item_menu(selected, window, cx);
+                            }
+                            "up" | "down" | "tab" => {
+                                menu.selected = (menu.selected + 1) % menu.actions.len();
+                                cx.notify();
+                            }
                             _ => {}
                         }
                         cx.stop_propagation();
@@ -2233,13 +2282,8 @@ impl StartView {
                         )),
                 )
             })
-            .when_some(self.item_menu.as_ref(), |root, (result, position)| {
-                let pinned = self.model.pinned.iter().any(|item| item.id == result.id);
-                let label = catalog.t(if pinned {
-                    "desktop-start-unpin-item"
-                } else {
-                    "desktop-start-pin-item"
-                });
+            .when_some(self.item_menu.as_ref(), |root, menu| {
+                let pinned = self.model.pinned.iter().any(|item| item.id == menu.result.id);
                 root.child(
                     div()
                         .id("start-item-menu-scrim")
@@ -2254,11 +2298,12 @@ impl StartView {
                         })),
                 )
                 .child(
-                    anchored().position(*position).snap_to_window().child(
+                    anchored().position(menu.position).snap_to_window().child(
                         div()
                             .id("start-item-menu")
                             .role(gpui::Role::Menu)
-                            .aria_label(result.title.clone())
+                            .aria_label(menu.result.title.clone())
+                            .track_focus(&self.item_menu_focus)
                             .occlude()
                             .p_1()
                             .rounded_lg()
@@ -2266,25 +2311,31 @@ impl StartView {
                             .border_1()
                             .border_color(rgb(tokens.border))
                             .shadow_lg()
-                            .child(
+                            .flex()
+                            .flex_col()
+                            .children(menu.actions.iter().copied().enumerate().map(|(index, action)| {
+                                let (id, key) = match action {
+                                    StartItemAction::Pin if pinned => ("start-item-menu-pin", "desktop-start-unpin-item"),
+                                    StartItemAction::Pin => ("start-item-menu-pin", "desktop-start-pin-item"),
+                                    StartItemAction::Reveal => ("start-item-menu-reveal", "menu-open-file-location"),
+                                };
+                                let label = catalog.t(key);
                                 div()
-                                    .id("start-item-menu-pin")
+                                    .id(id)
                                     .role(gpui::Role::MenuItem)
                                     .aria_label(label.clone())
-                                    .track_focus(&self.item_menu_focus)
-                                    .tab_index(0)
                                     .w(px(180.))
                                     .px_3()
                                     .py_2()
                                     .rounded_md()
                                     .cursor_pointer()
+                                    .when(index == menu.selected, |item| item.bg(rgb(tokens.hover)))
                                     .hover(move |style| style.bg(rgb(tokens.hover)))
-                                    .focus_visible(move |style| style.border_2().border_color(rgb(tokens.focus)))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.apply_item_menu(window, cx);
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.apply_item_menu(action, window, cx);
                                     }))
-                                    .child(label),
-                            ),
+                                    .child(label)
+                            })),
                     ),
                 )
             })
@@ -2326,11 +2377,18 @@ impl StartIconSource {
     }
 }
 
-fn reveal_command(result: &SearchResult) -> Option<CommandDescriptor> {
-    if result.category != SearchCategory::File || !result.activation.enabled {
+fn reveal_path(result: &SearchResult) -> Option<&str> {
+    if !result.activation.enabled
+        || !matches!(result.category, SearchCategory::File | SearchCategory::Application)
+    {
         return None;
     }
     let path = result.activation.id.0.strip_prefix("open:")?;
+    Path::new(path).is_absolute().then_some(path)
+}
+
+fn reveal_command(result: &SearchResult) -> Option<CommandDescriptor> {
+    let path = reveal_path(result)?;
     let mut command = result.activation.clone();
     command.id.0 = format!("reveal:{path}");
     Some(command)
@@ -2628,14 +2686,24 @@ mod tests {
         let mut item = result(r"D:下載 報告一.txt", "一");
         assert!(reveal_command(&item).is_none());
         item.category = SearchCategory::File;
+        assert!(reveal_command(&item).is_none());
+        item.activation.id.0 = r"open:D:\下載 報告一.txt".into();
         assert_eq!(
             reveal_command(&item).unwrap().id.0,
-            r"reveal:D:下載 報告一.txt"
+            r"reveal:D:\下載 報告一.txt"
         );
         item.activation.enabled = false;
         assert!(reveal_command(&item).is_none());
         item.activation.enabled = true;
-        item.activation.id.0 = r"folder:D:下載 報告".into();
+        item.activation.id.0 = r"folder:D:\下載 報告".into();
+        assert!(reveal_command(&item).is_none());
+        item.category = SearchCategory::Application;
+        item.activation.id.0 = r"open:D:\開始選單\應用程式.lnk".into();
+        assert_eq!(
+            reveal_command(&item).unwrap().id.0,
+            r"reveal:D:\開始選單\應用程式.lnk"
+        );
+        item.activation.id.0 = "packaged:Example!App".into();
         assert!(reveal_command(&item).is_none());
     }
 
