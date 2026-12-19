@@ -6660,6 +6660,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let mut next_monitor_refresh = Instant::now();
                         let mut all_monitors = refresh_settings.borrow().taskbar.all_monitors;
                         let mut edge = refresh_settings.borrow().taskbar.edge;
+                        let mut next_clock_refresh = Instant::now();
+                        let mut presented_settings = None;
+                        let mut presented_fullscreen = None;
+                        let mut presentation_pending = true;
+                        let mut active_animations = false;
                         loop {
                             refresh_background.timer(Duration::from_millis(50)).await;
                             if let Some(hotkeys) = refresh_shell_hotkeys.as_ref() {
@@ -6839,7 +6844,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             let previous_inputs = task_inputs
                                 .as_ref()
                                 .map(|(pins, combine, edge, attention)| (pins, *combine, *edge, attention));
-                            if window_change || routing_changed || previous_inputs != Some(inputs) {
+                            let tasks_changed =
+                                window_change || routing_changed || previous_inputs != Some(inputs);
+                            if tasks_changed {
                                 tasks = visible_tasks(
                                     task_windows.windows(),
                                     inputs.0,
@@ -6877,6 +6884,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 *refresh_notification_snapshot.borrow_mut() =
                                     Some(snapshot.clone());
                             }
+                            let providers_changed = notification_update.is_some()
+                                || status_result.is_some()
+                                || taskbar_result.is_some();
                             if let Some(result) = status_result {
                                 match result {
                                     Ok(response @ SystemStatusHostResponse::Snapshot(_)) => {
@@ -6906,6 +6916,24 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     }
                                 }
                             }
+                            // Keep polling event queues at their normal cadence, but enter GPUI
+                            // only when there is something to present or the clock is due.
+                            if !presentation_pending
+                                && !active_animations
+                                && !appearance_changed
+                                && shell_hotkey_action.is_none()
+                                && !providers_changed
+                                && !tasks_changed
+                                && refreshed_geometries.is_empty()
+                                && presented_settings.as_ref() == Some(&taskbar_settings)
+                                && presented_fullscreen == fullscreen_monitor
+                                && now < next_clock_refresh
+                            {
+                                continue;
+                            }
+                            presentation_pending = false;
+                            active_animations = false;
+                            next_clock_refresh = now + Duration::from_millis(500);
                             let taskbar_states = refresh_taskbar_state_reconciler
                                 .borrow()
                                 .windows()
@@ -7124,7 +7152,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                                 });
                                                             }
                                                         }
-                                                        Err(error) => report_error("taskbar:display-visibility", error),
+                                                        Err(error) => {
+                                                            presentation_pending = true;
+                                                            report_error("taskbar:display-visibility", error);
+                                                        }
                                                     }
                                                 }
                                             }
@@ -7195,6 +7226,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                         cx,
                                                     );
                                                 }
+                                                presentation_pending |= !row_geometry_ready;
                                                 settings_changed |= row_geometry_ready;
                                             }
                                             let surface_tasks = tasks.for_monitor(&surface.monitor_name);
@@ -7254,6 +7286,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 overlay.progress =
                                                     progress_for_task(&task.stable_id, &taskbar_states);
                                                 if overlay.attention || overlay.progress == ProgressState::Indeterminate {
+                                                    active_animations = true;
                                                     overlay.animation_phase =
                                                         (overlay.animation_phase + 80) % 1_001;
                                                 } else {
@@ -7338,7 +7371,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     app.quit();
                                 }
                             }) {
+                                presentation_pending = true;
                                 report_error("taskbar:refresh-update", error);
+                            } else {
+                                presented_settings = Some(taskbar_settings);
+                                presented_fullscreen = fullscreen_monitor;
                             }
                         }
                     })

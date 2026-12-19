@@ -40,6 +40,14 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
     private static extern IntPtr CreateDesktop(string name, IntPtr device, IntPtr mode, int flags, uint access, IntPtr security);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetThreadDesktop(IntPtr desktop);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateWindowEx(uint extendedStyle, string className, string title,
+        uint style, int x, int y, int width, int height, IntPtr parent, IntPtr menu,
+        IntPtr instance, IntPtr parameter);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyWindow(IntPtr window);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool CreateProcess(string exe, StringBuilder command, IntPtr procAttrs, IntPtr threadAttrs,
         bool inherit, uint flags, IntPtr env, string cwd, ref StartupInfo startup, out ProcessInfo process);
@@ -121,6 +129,29 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
             if (!GetExitCodeProcess(process, out uint result)) throw new Win32Exception();
             return result;
         }
+    }
+
+    public void ShowFixtureWindow(int milliseconds)
+    {
+        Exception failure = null;
+        var worker = new Thread(() =>
+        {
+            try
+            {
+                const uint NoActivate = 0x08000000;
+                const uint VisibleOverlappedWindow = 0x10CF0000;
+                if (!SetThreadDesktop(desktop)) throw new Win32Exception();
+                var window = CreateWindowEx(NoActivate, "STATIC", "SuperDesktop taskbar refresh fixture",
+                    VisibleOverlappedWindow, 80, 80, 320, 180, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                if (window == IntPtr.Zero) throw new Win32Exception();
+                Thread.Sleep(milliseconds);
+                if (!DestroyWindow(window)) throw new Win32Exception();
+            }
+            catch (Exception error) { failure = error; }
+        });
+        worker.Start();
+        worker.Join();
+        if (failure != null) throw failure;
     }
 
     public void Dispose()
