@@ -109,7 +109,6 @@ $previousMs = $clock.Elapsed.TotalMilliseconds
 $startedUtc = [DateTime]::UtcNow
 $series = [Collections.Generic.List[object]]::new()
 $observedNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-$peakProcessesByName = @{}
 for ($iteration = 0; $iteration -lt $Samples; $iteration++) {
     Start-Sleep -Milliseconds $IntervalMs
     $current = Get-TreeSample $roots
@@ -122,15 +121,20 @@ for ($iteration = 0; $iteration -lt $Samples; $iteration++) {
     foreach ($id in $current.Keys) {
         $row = $current[$id]
         [void]$observedNames.Add($row.name)
-        $processesByName[$row.name] += 1
+        if (!$processesByName.ContainsKey($row.name)) {
+            $processesByName[$row.name] = @{ processCount = 0; cpuMs = 0.0; privateBytes = 0L; workingSetBytes = 0L }
+        }
+        $usage = $processesByName[$row.name]
+        $usage.processCount += 1
         if ($previous.ContainsKey($id) -and $previous[$id].startTicks -eq $row.startTicks) {
-            $cpuMs += [Math]::Max(0, $row.cpuMs - $previous[$id].cpuMs)
+            $deltaCpuMs = [Math]::Max(0, $row.cpuMs - $previous[$id].cpuMs)
+            $cpuMs += $deltaCpuMs
+            $usage.cpuMs += $deltaCpuMs
         }
         $privateBytes += $row.privateBytes
         $workingSetBytes += $row.workingSetBytes
-    }
-    foreach ($name in $processesByName.Keys) {
-        $peakProcessesByName[$name] = [Math]::Max([int]$peakProcessesByName[$name], $processesByName[$name])
+        $usage.privateBytes += $row.privateBytes
+        $usage.workingSetBytes += $row.workingSetBytes
     }
     $series.Add([pscustomobject]@{
         intervalMs = [Math]::Round($elapsedMs, 2)
@@ -139,9 +143,30 @@ for ($iteration = 0; $iteration -lt $Samples; $iteration++) {
         privateBytes = $privateBytes
         workingSetBytes = $workingSetBytes
         processCount = $current.Count
+        processesByName = $processesByName
     })
     $previous = $current
     $previousMs = $nowMs
+}
+
+$durationMs = ($series.intervalMs | Measure-Object -Sum).Sum
+$peakProcessesByName = [ordered]@{}
+$metricsByProcessName = [ordered]@{}
+foreach ($name in ($observedNames | Sort-Object)) {
+    $usage = foreach ($sample in $series) {
+        if ($sample.processesByName.ContainsKey($name)) {
+            $sample.processesByName[$name]
+        } else {
+            @{ processCount = 0; cpuMs = 0.0; privateBytes = 0L; workingSetBytes = 0L }
+        }
+    }
+    $peakProcessesByName[$name] = ($usage.processCount | Measure-Object -Maximum).Maximum
+    $metricsByProcessName[$name] = [ordered]@{
+        meanCpuPercentOfOneCore = [Math]::Round(100 * ($usage.cpuMs | Measure-Object -Sum).Sum / $durationMs, 3)
+        p95PrivateBytes = Get-P95 $usage.privateBytes
+        p95WorkingSetBytes = Get-P95 $usage.workingSetBytes
+        peakProcessCount = $peakProcessesByName[$name]
+    }
 }
 
 [ordered]@{
@@ -154,11 +179,12 @@ for ($iteration = 0; $iteration -lt $Samples; $iteration++) {
     observedProcessNames = @($observedNames | Sort-Object)
     requestedIntervalMs = $IntervalMs
     medianCpuPercentOfOneCore = Get-Median $series.cpuPercentOfOneCore
-    meanCpuPercentOfOneCore = [Math]::Round(100 * ($series.cpuMs | Measure-Object -Sum).Sum / ($series.intervalMs | Measure-Object -Sum).Sum, 3)
+    meanCpuPercentOfOneCore = [Math]::Round(100 * ($series.cpuMs | Measure-Object -Sum).Sum / $durationMs, 3)
     p95CpuPercentOfOneCore = Get-P95 $series.cpuPercentOfOneCore
     p95PrivateBytes = Get-P95 $series.privateBytes
     p95WorkingSetBytes = Get-P95 $series.workingSetBytes
     peakProcessCount = ($series.processCount | Measure-Object -Maximum).Maximum
     peakProcessesByName = $peakProcessesByName
+    metricsByProcessName = $metricsByProcessName
     samples = $series.ToArray()
-} | ConvertTo-Json -Depth 5
+} | ConvertTo-Json -Depth 8
