@@ -8,6 +8,16 @@ use shell_provider_protocol::{
     CommandDescriptor, CommandId, CommandRisk, SearchCategory, SearchProvider, SearchQuery,
     SearchResult, rank_search_results,
 };
+use windows::Win32::UI::Shell::{
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Profile,
+};
+use windows::core::GUID;
+
+const FILE_ROOTS: [(GUID, &str); 3] = [
+    (FOLDERID_Desktop, "Desktop"),
+    (FOLDERID_Documents, "Documents"),
+    (FOLDERID_Downloads, "Downloads"),
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SearchLimits {
@@ -222,14 +232,51 @@ pub fn default_application_roots() -> Vec<PathBuf> {
 }
 
 pub fn default_file_roots() -> Vec<PathBuf> {
-    let Some(profile) = std::env::var_os("USERPROFILE") else {
-        return Vec::new();
-    };
-    let profile = PathBuf::from(profile);
-    ["Desktop", "Documents", "Downloads"]
+    let profile = search_profile();
+    let use_known_folders = profile.as_deref().is_none_or(|profile| {
+        super::desktop::known_folder(&FOLDERID_Profile)
+            .is_ok_and(|actual| profile == actual || same_search_root(profile, &actual))
+    });
+    preferred_file_roots(profile.as_deref(), use_known_folders, |id| {
+        super::desktop::known_folder(id).ok()
+    })
+}
+
+fn search_profile() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+fn same_search_root(left: &Path, right: &Path) -> bool {
+    left == right || left.as_os_str().eq_ignore_ascii_case(right.as_os_str())
+}
+
+fn preferred_file_roots(
+    profile: Option<&Path>,
+    use_known_folders: bool,
+    mut known_folder: impl FnMut(&GUID) -> Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::<PathBuf>::with_capacity(FILE_ROOTS.len());
+    for (id, name) in FILE_ROOTS {
+        // Retain the USERPROFILE roots only when the caller uses a separate profile,
+        // or as the fallback for an individual unavailable known folder.
+        let known = use_known_folders.then(|| known_folder(&id)).flatten();
+        if let Some(root) = known
+            .filter(|path| path.is_absolute())
+            .or_else(|| profile.map(|path| path.join(name)))
+            && !roots.iter().any(|previous| same_search_root(previous, &root))
+        {
+            roots.push(root);
+        }
+    }
+    roots
+}
+
+fn legacy_file_roots(profile: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    FILE_ROOTS
         .into_iter()
-        .map(|name| profile.join(name))
-        .collect()
+        .map(|(_, name)| profile.join(name))
 }
 
 /// Rehydrates saved files from the admitted roots and saved local folders.
@@ -244,7 +291,11 @@ pub fn restore_persisted_result(id: &str) -> Option<SearchResult> {
     }
     let path = PathBuf::from(id.strip_prefix("path:")?);
     let canonical = path.canonicalize().ok()?;
-    if !canonical.is_file() || !is_path_within(&canonical, &default_file_roots()) {
+    let mut roots = default_file_roots();
+    if let Some(profile) = search_profile() {
+        roots.extend(legacy_file_roots(&profile));
+    }
+    if !canonical.is_file() || !is_path_within(&canonical, &roots) {
         return None;
     }
     Some(result_for_path(&canonical, SearchCategory::File, false))
@@ -357,6 +408,41 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn windows_redirected_documents_are_searched_and_profile_overrides_stay_isolated() {
+        let root = std::env::temp_dir().join(format!(
+            "superdesktop-known-folders-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir(&root).unwrap();
+        let redirected = root.join("同步文件 & [測試]");
+        let override_profile = root.join("測試設定檔");
+        fs::create_dir(&redirected).unwrap();
+        fs::create_dir(&override_profile).unwrap();
+        let file = redirected.join("會議記錄.txt");
+        fs::write(&file, b"fixture").unwrap();
+
+        let known_folder = |id: &GUID| {
+            (*id == FOLDERID_Documents || *id == FOLDERID_Downloads).then(|| redirected.clone())
+        };
+        let roots = preferred_file_roots(Some(&override_profile), true, known_folder);
+        assert_eq!(roots, vec![override_profile.join("Desktop"), redirected.clone()]);
+        let result = search_files("會議", &roots, SearchLimits::default(), || true);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].activation.id.0, format!("open:{}", file.canonicalize().unwrap().display()));
+
+        let roots = preferred_file_roots(Some(&override_profile), false, |_| {
+            panic!("a separate profile must not query Windows known folders")
+        });
+        assert_eq!(roots, legacy_file_roots(&override_profile).collect::<Vec<_>>());
+        assert!(search_files("會議", &roots, SearchLimits::default(), || true).is_empty());
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(redirected).unwrap();
+        fs::remove_dir(override_profile).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn launcher_resolves_explicit_local_folders_and_files() {

@@ -188,7 +188,7 @@ pub fn known_desktop_roots() -> Result<(PathBuf, PathBuf), DesktopPlatformError>
     ))
 }
 
-fn known_folder(id: &GUID) -> Result<PathBuf, DesktopPlatformError> {
+pub(super) fn known_folder(id: &GUID) -> Result<PathBuf, DesktopPlatformError> {
     // SAFETY: The GUID is a valid static known-folder identifier; the returned
     // CoTaskMem allocation is copied to Rust-owned text and freed exactly once.
     unsafe {
