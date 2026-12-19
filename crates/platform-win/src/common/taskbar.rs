@@ -38,7 +38,7 @@ use windows::Win32::{
             GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
             GetWindowThreadProcessId, HTCLIENT, HTTOP, HWND_TOPMOST, IsIconic, IsWindow,
             IsWindowVisible, PostMessageW, RegisterWindowMessageW, SM_XVIRTUALSCREEN,
-            SM_YVIRTUALSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
+            SM_YVIRTUALSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, SW_SHOWNOACTIVATE,
             SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
             SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
             ShowWindowAsync, WINDOWPLACEMENT, WM_CLOSE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
@@ -1122,7 +1122,7 @@ pub fn apply_window_action(hwnd_identity: isize, action: WindowAction) -> Result
             .map_err(|e| e.to_string()),
         WindowAction::Restore => restore_and_show_window(hwnd),
         WindowAction::RestoreAndActivate => {
-            restore_and_show_window(hwnd)?;
+            prepare_window_for_activation(hwnd)?;
             unsafe { SetForegroundWindow(hwnd) }
                 .ok()
                 .map_err(|e| e.to_string())
@@ -1132,6 +1132,20 @@ pub fn apply_window_action(hwnd_identity: isize, action: WindowAction) -> Result
                 .map_err(|e| e.to_string())
         }
     }
+}
+
+fn prepare_window_for_activation(hwnd: HWND) -> Result<(), String> {
+    // These states are sampled from the live window because the taskbar snapshot
+    // may predate a minimize or maximize event.
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        restore_and_show_window(hwnd)?;
+    } else if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        // SW_SHOWNA reveals the current placement, including a maximized window.
+        unsafe { ShowWindowAsync(hwnd, SW_SHOWNA) }
+            .ok()
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn restore_and_show_window(hwnd: HWND) -> Result<(), String> {
@@ -1356,6 +1370,54 @@ mod tests {
                 restore.contains(required),
                 "missing restore token: {required}"
             );
+        }
+    }
+
+    #[test]
+    fn preparing_visible_task_windows_keeps_their_bounds_and_maximized_state() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, IsZoomed, WINDOW_STYLE, WS_MAXIMIZE, WS_POPUP,
+        };
+
+        for maximized in [false, true] {
+            let state = if maximized {
+                WS_MAXIMIZE
+            } else {
+                WINDOW_STYLE::default()
+            };
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!("SuperDesktop activation placement test"),
+                    WS_POPUP | state,
+                    -20_000,
+                    -20_000,
+                    320,
+                    240,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("create task window");
+            let (before, after, was_maximized, still_maximized, result) = unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNA);
+                let mut before = RECT::default();
+                GetWindowRect(hwnd, &mut before).expect("read bounds before activation");
+                let was_maximized = IsZoomed(hwnd).as_bool();
+                let result = prepare_window_for_activation(hwnd);
+                let mut after = RECT::default();
+                GetWindowRect(hwnd, &mut after).expect("read bounds after activation");
+                let still_maximized = IsZoomed(hwnd).as_bool();
+                DestroyWindow(hwnd).expect("destroy task window");
+                (before, after, was_maximized, still_maximized, result)
+            };
+            result.expect("prepare visible task window");
+            assert_eq!(was_maximized, maximized);
+            assert_eq!(still_maximized, maximized);
+            assert_eq!(after, before);
         }
     }
 
