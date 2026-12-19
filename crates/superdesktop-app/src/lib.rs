@@ -62,10 +62,12 @@ pub fn run_product_for(
     request: ExecutionRequest,
     duration: Option<std::time::Duration>,
 ) -> Result<(), &'static str> {
-    if std::env::var("SUPERDESKTOP_VERIFICATION_SURFACE").as_deref() == Ok("desktop-idle")
-        && (request.shell || duration.is_none())
-    {
-        return Err("desktop-idle-requires-bounded-preview");
+    if request.shell || duration.is_none() {
+        match std::env::var("SUPERDESKTOP_VERIFICATION_SURFACE").as_deref() {
+            Ok("desktop-idle") => return Err("desktop-idle-requires-bounded-preview"),
+            Ok("start-latency") => return Err("start-latency-requires-bounded-preview"),
+            _ => {}
+        }
     }
     let owner = admit_shell(&request)?;
     let mut shell_active = request.shell;

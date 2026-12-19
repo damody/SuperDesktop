@@ -973,7 +973,12 @@ impl StartView {
         }
     }
 
-    pub fn load_catalog(&mut self, snapshot: StartSnapshot, cx: &mut Context<Self>) {
+    pub fn load_catalog(
+        &mut self,
+        snapshot: StartSnapshot,
+        on_ready: impl FnOnce() + 'static,
+        cx: &mut Context<Self>,
+    ) {
         self.pending_catalog = Some(snapshot.clone());
         let search = self.search.clone();
         let executor = cx.background_executor().clone();
@@ -999,6 +1004,7 @@ impl StartView {
                 if this.model.query.is_empty() && this.model.page != StartPage::Home {
                     this.model.focused_result = (!this.model.results().is_empty()).then_some(0);
                 }
+                on_ready();
                 cx.notify();
             })
             .ok();

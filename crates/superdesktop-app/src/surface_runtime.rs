@@ -3810,8 +3810,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
         .or_else(|| current_wallpaper_path().ok());
     let auto_hide_verification = verification_surface.as_deref() == Some("taskbar-auto-hide");
     let idle_desktop_verification = verification_surface.as_deref() == Some("desktop-idle");
-    let interactive =
-        verification_surface.is_some() && !auto_hide_verification && !idle_desktop_verification;
+    let start_latency_verification = verification_surface.as_deref() == Some("start-latency");
+    let interactive = verification_surface.is_some()
+        && !auto_hide_verification
+        && !idle_desktop_verification
+        && !start_latency_verification;
     let desktop_namespace = Rc::new(RefCell::new(DesktopNamespaceRuntime::default()));
     let desktop_operations = Rc::new(RefCell::new(DesktopOperationController::default()));
     let desktop_transfers = ProductionTransferRuntime::default();
@@ -3927,7 +3930,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             for monitor in snapshot.monitors.clone() {
                 if !matches!(
                     verification_surface.as_deref(),
-                    Some("taskbar" | "taskbar-auto-hide")
+                    Some("taskbar" | "taskbar-auto-hide" | "start-latency")
                 ) {
                     let desktop_monitor = monitor.clone();
                     let desktop_wallpaper = wallpaper.clone();
@@ -4319,14 +4322,19 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let shell = taskbar_bounds_mode;
                 let taskbar_for_settings = Rc::new(RefCell::new(None::<gpui::WindowHandle<TaskbarView>>));
                 let settings_owner = Rc::clone(&taskbar_for_settings);
+                let mut taskbar_options = options(
+                    &monitor,
+                    true,
+                    interactive,
+                    taskbar_bounds_mode,
+                    production_taskbar_settings.rows,
+                );
+                if start_latency_verification {
+                    taskbar_options.show = false;
+                    taskbar_options.focus = false;
+                }
                 let taskbar = cx.open_window(
-                    options(
-                        &monitor,
-                        true,
-                        interactive,
-                        taskbar_bounds_mode,
-                        production_taskbar_settings.rows,
-                    ),
+                    taskbar_options,
                     move |window, cx| {
                     if let Ok(raw) = hwnd(window) {
                         taskbar_hwnd_identity.set(raw);
@@ -4368,6 +4376,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         true
                     });
                     let configured = hwnd(window).and_then(|value| {
+                        if start_latency_verification {
+                            return Ok(());
+                        }
                         let mut lease = ControlledShellCapability::attach_controlled_window(value)
                             .map_err(|_| "taskbar-capability-attach")?;
                         let force_appbar_unavailable = force_appbar_unavailable_for_verification();
@@ -4539,6 +4550,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             start: Rc::new(move |invocation, app| {
                                 guard_ui_action("start", || {
                                 trace_action("start");
+                                let started = std::env::var_os("SUPERDESKTOP_ACTION_TRACE")
+                                    .is_some()
+                                    .then(Instant::now);
                                 let existing_start = *start_window_for_taskbar.borrow();
                                 if let Some(existing) = existing_start {
                                     if existing
@@ -4602,15 +4616,22 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     maximum_width: start_limits.maximum.width.round() as u16,
                                     maximum_height: start_limits.maximum.height.round() as u16,
                                 };
-                                let opened = app.open_window(start_options(
+                                let mut options = start_options(
                                     &start_monitor,
                                     shell,
                                     start_taskbar_rows,
                                     start_alignment,
                                     start_width,
                                     start_height,
-                                ), move |window, cx| {
-                                    window.activate_window();
+                                );
+                                if start_latency_verification {
+                                    options.show = false;
+                                    options.focus = false;
+                                }
+                                let opened = app.open_window(options, move |window, cx| {
+                                    if !start_latency_verification {
+                                        window.activate_window();
+                                    }
                                     let dismiss_slot = Rc::clone(&dismiss_slot);
                                     cx.new(move |cx| {
                                         let mut view = StartView::new(
@@ -4684,13 +4705,27 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                             },
                                             cx,
                                         ).with_categories(start_categories);
-                                        view.load_catalog(snapshot, cx);
+                                        view.load_catalog(snapshot, move || {
+                                            if let Some(started) = started {
+                                                trace_action(&format!(
+                                                    "start:catalog-ready-us:{}",
+                                                    started.elapsed().as_micros()
+                                                ));
+                                            }
+                                        }, cx);
                                         view.attach_resize_observers(window, cx);
                                         view
                                     })
                                 });
                                 match opened {
                                     Ok(handle) => {
+                                        // GPUI draws the first scene before open_window returns.
+                                        if let Some(started) = started {
+                                            trace_action(&format!(
+                                                "start:first-draw-us:{}",
+                                                started.elapsed().as_micros()
+                                            ));
+                                        }
                                         *start_window_for_taskbar.borrow_mut() = Some(handle);
                                         trace_action("start:owned-opened");
                                     }
@@ -5615,6 +5650,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     return;
                 };
                 *taskbar_for_settings.borrow_mut() = Some(taskbar);
+                if start_latency_verification {
+                    taskbar_handles.push(taskbar);
+                    break;
+                }
                 let hold_start = Rc::clone(&start_window);
                 let hold_task_flyout = Rc::clone(&flyout_window);
                 let hold_jump_list = Rc::clone(&jump_list_window);
@@ -5658,6 +5697,43 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             }
             if wallpaper.is_some() {
                 trace_action("wallpaper:loaded");
+            }
+
+            if start_latency_verification && let Some(taskbar) = taskbar_handles.first().copied() {
+                let background = cx.background_executor().clone();
+                let foreground = cx.foreground_executor().clone();
+                let application = cx.to_async();
+                foreground
+                    .spawn(async move {
+                        background.timer(Duration::from_secs(1)).await;
+                        for step in 0..20 {
+                            let result = application.try_update(|app| {
+                                let callback = taskbar
+                                    .update(app, |view, _, _| {
+                                        view.callbacks
+                                            .as_ref()
+                                            .map(|callbacks| Rc::clone(&callbacks.start))
+                                    })
+                                    .ok()
+                                    .flatten()
+                                    .ok_or("missing launcher callback")?;
+                                callback(LauncherInvocation::ToggleStart, app);
+                                Ok::<(), &str>(())
+                            });
+                            if !matches!(result, Ok(Ok(()))) {
+                                report_error("start:latency-verification", "could not invoke launcher");
+                                return;
+                            }
+                            let delay = if step == 0 {
+                                Duration::from_millis(2_500)
+                            } else {
+                                Duration::from_millis(250)
+                            };
+                            background.timer(delay).await;
+                        }
+                        trace_action("start:latency-verification-complete");
+                    })
+                    .detach();
             }
 
             let transfer_handles = desktop_handles.clone();
@@ -5767,7 +5843,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             let refresh_handles = taskbar_handles.clone();
             let refresh_monitor_names = taskbar_monitor_names.clone();
             let refresh_show_desktop_sessions = shell_show_desktop_sessions.clone();
-            if !refresh_handles.is_empty() && !state_matrix {
+            if !refresh_handles.is_empty() && !state_matrix && !start_latency_verification {
                 let refresh_background = cx.background_executor().clone();
                 let refresh_foreground = cx.foreground_executor().clone();
                 let refresh_app = cx.to_async();

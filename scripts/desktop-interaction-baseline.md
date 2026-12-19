@@ -81,5 +81,23 @@ warmup recorded 80 desktop frames before the change and zero afterward.
 On the same machine, the subscribed taskbar provider sent zero idle updates in
 five seconds. The search provider measured a 0.31 ms median for applications
 and settings and a 144.26 ms median when including the 9,001-file fixture.
-Start click-to-frame timing and a matched Windows Explorer and WinRust
-desktop comparison remain to be measured.
+
+### Start menu opening
+
+Run `scripts/measure-start-opening.ps1 -Executable target/release/superdesktop-app.exe`.
+The fixture invokes the production taskbar launcher callback ten times with a
+private settings directory. It opens and closes the regular Start view while
+both windows are hidden, without activating them or registering an AppBar or
+shell hook. GPUI draws the scene before its open call returns.
+
+| Windows 11 build 26300 | First draw | App catalog merged |
+| --- | ---: | ---: |
+| First Start open after preview initialization | 10.46 ms | 24.47 ms |
+| Median of nine subsequent opens | 12.04 ms | 12.51 ms |
+| Slowest subsequent open | 14.41 ms | 15.24 ms |
+
+Both timers start at launcher dispatch. The draw timer ends after building the
+first GPUI scene, and the catalog timer ends after applying the background list
+to the Start model. Physical input delivery, compositor presentation, and icon
+loading are outside these timings. Physical click-to-display timing and a
+matched Windows Explorer and WinRust desktop comparison remain to be measured.
