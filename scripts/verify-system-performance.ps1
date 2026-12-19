@@ -22,8 +22,9 @@ try {
     }
     $events = Get-Content -LiteralPath $trace
     if (@($events -match '^\d+ performance:opened$').Count -ne 1 -or
+        @($events -match '^\d+ performance:disk-capacity-read$').Count -ne 1 -or
         @($events -match '^\d+ performance:verification-complete$').Count -ne 1) {
-        throw "Expected one shared window, live samples and a clean close. See $trace."
+        throw "Expected one shared window, performance and disk samples, and a clean close. See $trace."
     }
     Write-Output "System performance verification passed. See $fixture."
 } finally {

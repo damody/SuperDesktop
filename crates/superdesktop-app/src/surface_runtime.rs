@@ -653,29 +653,31 @@ fn launch_superexplorer_with(
     build: impl FnOnce(
         &explorer_bridge::ResolvedExecutable,
     ) -> Result<explorer_bridge::LaunchSpec, &'static str>,
-) {
-    match resolve_superexplorer() {
-        Ok(resolved) => {
-            let spec = match build(&resolved) {
-                Ok(spec) => spec,
-                Err(reason) => {
-                    trace_action(&format!("superexplorer:{reason}"));
-                    return;
-                }
-            };
-            match explorer_bridge::ProcessLauncher.launch(&spec) {
-                explorer_bridge::LaunchOutcome::Launched { .. } => {
-                    trace_action("superexplorer:launched")
-                }
-                explorer_bridge::LaunchOutcome::ValidationFailed(_) => {
-                    trace_action("superexplorer:validation-failed")
-                }
-                explorer_bridge::LaunchOutcome::SpawnFailed(_) => {
-                    trace_action("superexplorer:spawn-failed")
-                }
-            }
+) -> bool {
+    let Ok(resolved) = resolve_superexplorer() else {
+        trace_action("superexplorer:resolver-unavailable");
+        return false;
+    };
+    let spec = match build(&resolved) {
+        Ok(spec) => spec,
+        Err(reason) => {
+            trace_action(&format!("superexplorer:{reason}"));
+            return false;
         }
-        Err(_) => trace_action("superexplorer:resolver-unavailable"),
+    };
+    match explorer_bridge::ProcessLauncher.launch(&spec) {
+        explorer_bridge::LaunchOutcome::Launched { .. } => {
+            trace_action("superexplorer:launched");
+            true
+        }
+        explorer_bridge::LaunchOutcome::ValidationFailed(_) => {
+            trace_action("superexplorer:validation-failed");
+            false
+        }
+        explorer_bridge::LaunchOutcome::SpawnFailed(_) => {
+            trace_action("superexplorer:spawn-failed");
+            false
+        }
     }
 }
 
@@ -3680,7 +3682,10 @@ fn open_system_performance(
     options.show = visible;
     options.focus = visible;
     match app.open_window(options, move |_, cx| {
-        cx.new(|cx| SystemPerformanceView::new(catalog, cx))
+        let open_disk_root = Arc::new(|path: &Path| {
+            launch_superexplorer_with(|resolved| explorer_bridge::build_folder_launch(resolved, path))
+        });
+        cx.new(|cx| SystemPerformanceView::new(catalog, open_disk_root, cx))
     }) {
         Ok(window) => {
             *slot.borrow_mut() = Some(window);
@@ -6432,13 +6437,24 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         });
                         background.timer(Duration::from_millis(2400)).await;
                         let sampled = application.try_update(|app| {
-                            first.update(app, |view, window, cx| {
+                            first.update(app, |view, _, cx| {
                                 let available = view.has_measurements() && view.has_process_memory(cx);
+                                view.show_disk_usage(cx);
+                                available
+                            })
+                        });
+                        background.timer(Duration::from_millis(850)).await;
+                        let disks = application.try_update(|app| {
+                            first.update(app, |view, window, cx| {
+                                let available = view.has_disk_usage(cx);
+                                if available {
+                                    trace_action("performance:disk-capacity-read");
+                                }
                                 window.remove_window();
                                 available
                             })
                         });
-                        if matches!(sampled, Ok(Ok(true))) {
+                        if matches!((sampled, disks), (Ok(Ok(true)), Ok(Ok(true)))) {
                             background.timer(Duration::from_millis(120)).await;
                             if matches!(application.try_update(|app| first.update(app, |_, _, _| ())), Ok(Err(_))) {
                                 trace_action("performance:verification-complete");

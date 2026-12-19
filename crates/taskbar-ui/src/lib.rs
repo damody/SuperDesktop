@@ -5,6 +5,7 @@ compile_error!("SuperDesktop is supported only on Windows targets.");
 
 mod advanced;
 mod auto_hide;
+mod disk_usage_view;
 mod grouping;
 mod interaction;
 mod launcher_calculation;
@@ -37,6 +38,7 @@ pub use auto_hide::{
     AutoHideState, PhysicalPoint, PhysicalRect, auto_hide_endpoints, auto_hide_endpoints_for_edge,
     reduce_auto_hide,
 };
+pub use disk_usage_view::OpenDiskRoot;
 pub use grouping::{GroupModel, PinChange, TaskGroup};
 pub use interaction::{
     AccessibleTask, FixedEntry, GroupSelection, RepairPrompt, TaskAction, TaskEffect,

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use explorer_i18n::{Catalog, FluentArgs};
 use gpui::{
@@ -9,6 +9,7 @@ use gpui::{
 use platform_win::common::system_performance::{SystemPerformance, read_system_performance};
 
 use crate::{
+    disk_usage_view::{DiskUsageView, OpenDiskRoot},
     process_memory_view::{ProcessMemoryView, performance_button},
     taskbar_settings::CommandSurfaceTokens,
 };
@@ -18,12 +19,19 @@ pub struct SystemPerformanceView {
     focus: FocusHandle,
     snapshot: Option<SystemPerformance>,
     cpu_percent: Option<u8>,
-    process_view: Option<Entity<ProcessMemoryView>>,
+    page: PerformancePage,
+    open_disk_root: OpenDiskRoot,
     _sampling: Task<()>,
 }
 
+enum PerformancePage {
+    Overview,
+    ProcessMemory(Entity<ProcessMemoryView>),
+    DiskUsage(Entity<DiskUsageView>),
+}
+
 impl SystemPerformanceView {
-    pub fn new(catalog: Catalog, cx: &mut Context<Self>) -> Self {
+    pub fn new(catalog: Catalog, open_disk_root: OpenDiskRoot, cx: &mut Context<Self>) -> Self {
         let sampling = cx.spawn(async move |view, cx| {
             let background = cx.background_executor().clone();
             loop {
@@ -42,7 +50,7 @@ impl SystemPerformanceView {
                         }) || view.cpu_percent != cpu_percent;
                         view.snapshot = Some(sample);
                         view.cpu_percent = cpu_percent;
-                        if changed && view.process_view.is_none() {
+                        if changed && matches!(view.page, PerformancePage::Overview) {
                             cx.notify();
                         }
                     })
@@ -58,22 +66,37 @@ impl SystemPerformanceView {
             focus: cx.focus_handle(),
             snapshot: None,
             cpu_percent: None,
-            process_view: None,
+            page: PerformancePage::Overview,
+            open_disk_root,
             _sampling: sampling,
         }
     }
 
     pub fn show_process_memory(&mut self, cx: &mut Context<Self>) {
-        if self.process_view.is_none() {
-            self.process_view = Some(cx.new(|cx| ProcessMemoryView::new(self.catalog, cx)));
+        if !matches!(self.page, PerformancePage::ProcessMemory(_)) {
+            self.page = PerformancePage::ProcessMemory(
+                cx.new(|cx| ProcessMemoryView::new(self.catalog, cx)),
+            );
+            cx.notify();
+        }
+    }
+
+    pub fn show_disk_usage(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.page, PerformancePage::DiskUsage(_)) {
+            let open_root = Arc::clone(&self.open_disk_root);
+            self.page = PerformancePage::DiskUsage(
+                cx.new(|cx| DiskUsageView::new(self.catalog, open_root, cx)),
+            );
             cx.notify();
         }
     }
 
     pub fn has_process_memory(&self, cx: &App) -> bool {
-        self.process_view
-            .as_ref()
-            .is_some_and(|view| view.read(cx).has_current_process())
+        matches!(&self.page, PerformancePage::ProcessMemory(view) if view.read(cx).has_current_process())
+    }
+
+    pub fn has_disk_usage(&self, cx: &App) -> bool {
+        matches!(&self.page, PerformancePage::DiskUsage(view) if view.read(cx).has_capacity())
     }
 
     pub fn has_measurements(&self) -> bool {
@@ -91,19 +114,19 @@ impl Render for SystemPerformanceView {
         }
         let catalog = self.catalog;
         let colors = CommandSurfaceTokens::current(window);
-        let showing_processes = self.process_view.is_some();
         let tabs = div()
             .flex()
+            .flex_wrap()
             .gap_2()
             .child(
                 performance_button(
                     "performance-overview",
                     catalog.t("desktop-performance-overview"),
-                    !showing_processes,
+                    matches!(self.page, PerformancePage::Overview),
                     &colors,
                 )
                 .on_click(cx.listener(|view, _, _, cx| {
-                    view.process_view = None;
+                    view.page = PerformancePage::Overview;
                     cx.notify();
                 })),
             )
@@ -111,15 +134,24 @@ impl Render for SystemPerformanceView {
                 performance_button(
                     "performance-process-memory",
                     catalog.t("desktop-performance-process-memory"),
-                    showing_processes,
+                    matches!(self.page, PerformancePage::ProcessMemory(_)),
                     &colors,
                 )
                 .on_click(cx.listener(|view, _, _, cx| view.show_process_memory(cx))),
+            )
+            .child(
+                performance_button(
+                    "performance-disk-usage",
+                    catalog.t("desktop-performance-disk-usage"),
+                    matches!(self.page, PerformancePage::DiskUsage(_)),
+                    &colors,
+                )
+                .on_click(cx.listener(|view, _, _, cx| view.show_disk_usage(cx))),
             );
-        let body = if let Some(view) = self.process_view.as_ref() {
-            view.clone().into_any_element()
-        } else {
-            self.render_overview(&colors)
+        let body = match &self.page {
+            PerformancePage::Overview => self.render_overview(&colors),
+            PerformancePage::ProcessMemory(view) => view.clone().into_any_element(),
+            PerformancePage::DiskUsage(view) => view.clone().into_any_element(),
         };
         div()
             .id("system-performance-view")
@@ -212,14 +244,19 @@ impl SystemPerformanceView {
             .flex()
             .flex_col()
             .gap_4()
-            .child(metric(cpu_label, cpu_value, self.cpu_percent, colors))
-            .child(metric(
+            .child(performance_metric(
+                cpu_label,
+                cpu_value,
+                self.cpu_percent,
+                colors,
+            ))
+            .child(performance_metric(
                 catalog.t("desktop-performance-memory"),
                 memory_value,
                 memory_percent,
                 colors,
             ))
-            .child(metric(
+            .child(performance_metric(
                 catalog.t("desktop-performance-processes"),
                 process_count,
                 None,
@@ -229,7 +266,7 @@ impl SystemPerformanceView {
     }
 }
 
-fn metric(
+pub(crate) fn performance_metric(
     label: String,
     value: String,
     percent: Option<u8>,

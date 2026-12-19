@@ -5,6 +5,7 @@ pub mod appbar_shell_hook;
 pub mod appearance;
 pub mod desktop;
 pub mod desktop_operations;
+pub mod disk_usage;
 pub mod elevation;
 pub mod explorer_recovery;
 pub mod ffi_boundary;
