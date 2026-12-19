@@ -40,3 +40,15 @@ snapshots at 350 ms intervals, with a maximum round trip of 609.3 ms. Periodic
 refresh now reads one outstanding snapshot without waiting on the UI thread.
 After three failures it waits ten seconds to retry. Preview startup checks
 existing notification access without requesting it.
+
+## Process resources
+
+Use `scripts/measure-desktop-process-tree.ps1` with the live PIDs and a
+scenario label for each run. Keep the scenario, display setup, enabled
+features, sample count, and interval the same. For Windows Explorer, pass
+`-RootOnly` so unrelated applications it started stay out of the total.
+Include separately started providers as additional roots where applicable.
+The sampler measures CPU time between successful samples and reports CPU
+as a percentage of one core. Private bytes are summed across processes.
+Summed working sets can count shared pages more than once. CPU from
+processes created or retired between samples is outside the measurement.
