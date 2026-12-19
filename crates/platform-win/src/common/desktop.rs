@@ -14,6 +14,10 @@ use windows::Win32::Storage::FileSystem::{
     OPEN_EXISTING,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Registry::{
+    HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY, RRF_SUBKEY_WOW6464KEY,
+    RegGetValueW,
+};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_PublicDesktop, KF_FLAG_DEFAULT, SEE_MASK_INVOKEIDLIST,
@@ -24,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SPI_GETDESKWALLPAPER, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
     SystemParametersInfoW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
-use windows::core::{GUID, PCWSTR};
+use windows::core::{GUID, PCWSTR, w};
 
 use super::ffi_boundary::{CallbackFence, CallbackResult};
 
@@ -53,6 +57,51 @@ pub enum DesktopPlatformError {
     Association(String),
     Window(String),
     Wallpaper(String),
+}
+
+/// The first-party setup and NSIS releases register their installation
+/// directories in different registry views.
+pub fn registered_superexplorer_executables() -> impl Iterator<Item = PathBuf> {
+    [RRF_SUBKEY_WOW6464KEY, RRF_SUBKEY_WOW6432KEY]
+        .into_iter()
+        .filter_map(|view| {
+            let flags = RRF_RT_REG_SZ | view;
+            let subkey = w!(r"Software\SuperExplorer");
+            let name = w!("InstallDir");
+            let mut bytes = 0u32;
+            // SAFETY: this read-only lookup first measures the UTF-16 value.
+            let status = unsafe {
+                RegGetValueW(HKEY_LOCAL_MACHINE, subkey, name, flags, None, None, Some(&mut bytes))
+            };
+            if status.0 != 0
+                || !(2..=65_536).contains(&bytes)
+                || !bytes.is_multiple_of(2)
+            {
+                return None;
+            }
+            let mut buffer = vec![0u16; bytes as usize / 2];
+            // SAFETY: the allocated buffer holds exactly the advertised byte capacity.
+            let status = unsafe {
+                RegGetValueW(
+                    HKEY_LOCAL_MACHINE,
+                    subkey,
+                    name,
+                    flags,
+                    None,
+                    Some(buffer.as_mut_ptr().cast()),
+                    Some(&mut bytes),
+                )
+            };
+            if status.0 != 0 || !bytes.is_multiple_of(2) {
+                return None;
+            }
+            let value = buffer.get(..bytes as usize / 2)?.strip_suffix(&[0])?;
+            if value.contains(&0) {
+                return None;
+            }
+            let directory = PathBuf::from(std::ffi::OsString::from_wide(value));
+            directory.is_absolute().then(|| directory.join("SuperExplorer.exe"))
+        })
 }
 
 pub fn current_wallpaper_path() -> Result<PathBuf, DesktopPlatformError> {

@@ -9,6 +9,7 @@ pub enum ExecutableCandidate {
     Setting,
     DeveloperRelease,
     Adjacent,
+    Installed,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -33,6 +34,13 @@ pub struct ExecutableResolver {
 
 impl ExecutableResolver {
     pub fn resolve(&self) -> Result<(ResolvedExecutable, ResolverTrace), ResolverTrace> {
+        self.resolve_with_installations(std::iter::empty())
+    }
+
+    pub fn resolve_with_installations(
+        &self,
+        installed: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<(ResolvedExecutable, ResolverTrace), ResolverTrace> {
         let candidates = [
             self.setting
                 .as_ref()
@@ -47,28 +55,45 @@ impl ExecutableResolver {
             selected: None,
             decisions: Vec::new(),
         };
-        for (candidate, path) in candidates.into_iter().flatten() {
-            match validate(path) {
-                Ok((path, identity)) => {
-                    trace.selected = Some(candidate);
-                    trace
-                        .decisions
-                        .push(format!("{candidate:?}:accepted:{}", redact(&path)));
-                    return Ok((
-                        ResolvedExecutable {
-                            path,
-                            candidate,
-                            identity,
-                        },
-                        trace,
-                    ));
-                }
-                Err(reason) => trace
-                    .decisions
-                    .push(format!("{candidate:?}:rejected:{reason}:{}", redact(path))),
-            }
+        let direct = candidates
+            .into_iter()
+            .flatten()
+            .find_map(|(candidate, path)| try_candidate(candidate, path, &mut trace));
+        let selected = direct.or_else(|| {
+            installed.into_iter().find_map(|path| {
+                try_candidate(ExecutableCandidate::Installed, &path, &mut trace)
+            })
+        });
+        match selected {
+            Some(executable) => Ok((executable, trace)),
+            None => Err(trace),
         }
-        Err(trace)
+    }
+}
+
+fn try_candidate(
+    candidate: ExecutableCandidate,
+    path: &Path,
+    trace: &mut ResolverTrace,
+) -> Option<ResolvedExecutable> {
+    match validate(path) {
+        Ok((path, identity)) => {
+            trace.selected = Some(candidate);
+            trace
+                .decisions
+                .push(format!("{candidate:?}:accepted:{}", redact(&path)));
+            Some(ResolvedExecutable {
+                path,
+                candidate,
+                identity,
+            })
+        }
+        Err(reason) => {
+            trace
+                .decisions
+                .push(format!("{candidate:?}:rejected:{reason}:{}", redact(path)));
+            None
+        }
     }
 }
 
@@ -178,5 +203,41 @@ mod tests {
                 .all(|decision| !decision.contains(&root.to_string_lossy().to_string()))
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn registered_candidates_are_lazy_and_skip_invalid_installations() {
+        let root = temp();
+        fs::create_dir(&root).unwrap();
+        let adjacent = root.join("adjacent.exe");
+        let installed = root.join("SuperExplorer.exe");
+        let resolver = ExecutableResolver {
+            setting: None,
+            developer_release: root.join("developer.exe"),
+            adjacent: adjacent.clone(),
+        };
+        fs::write(&adjacent, b"adjacent").unwrap();
+        fs::write(&installed, b"installed").unwrap();
+        let (resolved, _) = resolver.resolve_with_installations(
+            std::iter::from_fn(|| -> Option<PathBuf> { panic!("local executable takes precedence") }),
+        ).unwrap();
+        assert_eq!(resolved.candidate, ExecutableCandidate::Adjacent);
+
+        fs::remove_file(adjacent).unwrap();
+        let (resolved, trace) = resolver
+            .resolve_with_installations([root.join("stale/SuperExplorer.exe"), installed.clone()])
+            .unwrap();
+        assert_eq!(trace.selected, Some(ExecutableCandidate::Installed));
+        let location = root.join("下載 & [測試]");
+        fs::create_dir(&location).unwrap();
+        let spec = crate::build_folder_launch(&resolved, &location).unwrap();
+        assert_eq!(spec.application, installed.canonicalize().unwrap());
+        assert_eq!(
+            spec.child_environment[std::ffi::OsStr::new(crate::command::INITIAL_PATH_ENV)],
+            location.canonicalize().unwrap().into_os_string(),
+        );
+        fs::remove_dir(location).unwrap();
+        fs::remove_file(installed).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 }

@@ -524,7 +524,9 @@ fn resolve_superexplorer() -> Result<explorer_bridge::ResolvedExecutable, String
         adjacent,
     };
     resolver
-        .resolve()
+        .resolve_with_installations(
+            platform_win::common::desktop::registered_superexplorer_executables(),
+        )
         .map(|(resolved, _)| resolved)
         .map_err(|trace| {
             format!(
@@ -4179,28 +4181,9 @@ fn fixed_node(monitor: &str, icon: Option<IconData>) -> AccessibleNode {
 }
 
 fn superexplorer_executable() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(path) = std::env::var_os("SUPEREXPLORER_PATH") {
-        candidates.push(PathBuf::from(path));
-    }
-    if let Ok(current) = std::env::current_exe() {
-        if let Some(parent) = current.parent() {
-            candidates.push(parent.join("SuperExplorer.exe"));
-        }
-        if let Some(parent_workspace) = current
-            .ancestors()
-            .find(|ancestor| {
-                ancestor
-                    .file_name()
-                    .is_some_and(|name| name == "SuperDesktop")
-            })
-            .and_then(Path::parent)
-        {
-            candidates.push(parent_workspace.join("target/release/SuperExplorer.exe"));
-            candidates.push(parent_workspace.join("target/debug/SuperExplorer.exe"));
-        }
-    }
-    candidates.into_iter().find(|path| path.is_file())
+    let resolved = resolve_superexplorer().ok()?;
+    trace_action(&format!("superexplorer:source:{:?}", resolved.candidate));
+    Some(resolved.path)
 }
 
 pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> {
