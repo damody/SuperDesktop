@@ -1771,13 +1771,18 @@ mod tests {
         let control = &production[start..end];
         for required in [
             "visible_notifications.len() as f32 * WindowsGuiMetrics::STATUS_TARGET_SIZE",
-            "Show all tray icons",
-            "顯示所有系統匣圖示",
+            ".aria_label(catalog.t(\"desktop-show-all-tray-icons\"))",
             "callback(this.notification_area.accessible_nodes(), cx)",
             ".text_color(rgb(tokens.text))",
             "activates_button(&event.keystroke.key)",
         ] {
             assert!(production.contains(required), "missing {required}");
+        }
+        for (locale, label) in [
+            (AppLocale::En, "Show all tray icons"),
+            (AppLocale::ZhTw, "顯示所有系統匣圖示"),
+        ] {
+            assert_eq!(Catalog::new(locale).t("desktop-show-all-tray-icons"), label);
         }
         assert!(!production.contains("when(has_overflow"));
         assert!(!control.contains("NotificationPlacement::Overflow"));
@@ -1887,9 +1892,15 @@ mod tests {
                 "missing label contract: {required}"
             );
         }
-        assert!(source.contains(
-            ".h(bar_height)\n                    .flex_1()\n                    .min_w_0()\n                    .flex()\n                    .flex_col()\n                    .flex_wrap()"
-        ));
+        let lines = source.lines().map(str::trim).collect::<Vec<_>>();
+        assert!(lines.windows(6).any(|lines| lines == [
+            ".h(bar_height)",
+            ".flex_1()",
+            ".min_w_0()",
+            ".flex()",
+            ".flex_col()",
+            ".flex_wrap()",
+        ]));
     }
 
     #[test]
