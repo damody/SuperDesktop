@@ -70,17 +70,15 @@ pub(crate) struct ProcessMemoryView {
 }
 
 impl ProcessMemoryView {
-    pub(crate) fn new(catalog: Catalog, cx: &mut Context<Self>) -> Self {
-        let mut view = Self {
+    pub(crate) fn new(catalog: Catalog) -> Self {
+        Self {
             catalog,
             rows: None,
             refreshing: None,
             related_only: true,
             scroll: UniformListScrollHandle::new(),
             drag: Rc::new(Cell::new(None)),
-        };
-        view.refresh(cx);
-        view
+        }
     }
 
     pub(crate) fn has_current_process(&self) -> bool {
@@ -92,7 +90,7 @@ impl ProcessMemoryView {
         })
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.refreshing.is_some() {
             return;
         }

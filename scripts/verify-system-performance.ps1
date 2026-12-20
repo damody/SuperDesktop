@@ -28,9 +28,10 @@ try {
         @($events -match '^\d+ performance:overview-paused-in-process-memory$').Count -ne 1 -or
         @($events -match '^\d+ performance:overview-paused-in-disk-usage$').Count -ne 1 -or
         @($events -match '^\d+ performance:disk-capacity-read$').Count -ne 1 -or
+        @($events -match '^\d+ performance:detail-tabs-reused$').Count -ne 1 -or
         @($events -match '^\d+ performance:overview-resumed$').Count -ne 1 -or
         @($events -match '^\d+ performance:verification-complete$').Count -ne 1) {
-        throw "Expected one shared window, paused overview sampling on both detail tabs, fresh overview samples after returning, and a clean close. See $trace."
+        throw "Expected one shared window, paused overview sampling on both detail tabs, cached detail rows on revisiting, fresh overview samples after returning, and a clean close. See $trace."
     }
     Write-Output "System performance verification passed. See $fixture."
 } finally {

@@ -7152,8 +7152,15 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     trace_action("performance:disk-capacity-read");
                                     trace_action("performance:overview-paused-in-disk-usage");
                                 }
+                                view.show_process_memory(cx);
+                                let cached_processes = view.has_process_memory(cx);
+                                view.show_disk_usage(cx);
+                                let cached_disks = view.has_disk_usage(cx);
+                                if cached_processes && cached_disks {
+                                    trace_action("performance:detail-tabs-reused");
+                                }
                                 view.show_overview(cx);
-                                available && !view.has_measurements()
+                                available && cached_processes && cached_disks && !view.has_measurements()
                             })
                         });
                         if !matches!(disks, Ok(Ok(true))) {
