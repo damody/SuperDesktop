@@ -90,7 +90,8 @@ SUPEREXPLORER_DIR=/home/damody/work/SuperExplorer/target/release scripts/linux/p
 | 功能 | 狀態 | 備註 |
 |---|---|---|
 | 工作列 dock，保留工作區 | ✅ | X11 EWMH dock＋strut；GNOME Wayland 走 XWayland（P1） |
-| 開始選單、應用程式搜尋、啟動 | ✅ | XDG `.desktop`；啟動的程式取回原本的 `WAYLAND_DISPLAY`（P2） |
+| 開始選單、應用程式搜尋、啟動 | ✅ | XDG `.desktop`；啟動的程式取回原本的 `WAYLAND_DISPLAY`（P2）。有 GNOME 擴充時附上 Shell 產生的啟動權杖（`XDG_ACTIVATION_TOKEN`／`DESKTOP_STARTUP_ID`），已開著的程式（例如 VS Code）再啟動一次也能到前景 |
+| Super 鍵開開始選單 | ✅ | GNOME 擴充攔截 `overlay-key`，透過 shell.sock 送 `toggle-start`；SuperDesktop 沒在跑時照舊開概覽；停用擴充即恢復 GNOME 原本行為 |
 | 釘選、已知資料夾、設定搜尋 | 🧪 | `gnome-control-center` 面板對應 |
 | 電源（登出、重新開機、關機） | 🧪 | GNOME SessionManager；會真的執行，所以沒有實機測試 |
 | 檔案搜尋 | 🧪 | SuperExplorer helper → plocate／locate → XDG 目錄 |
@@ -109,7 +110,7 @@ SUPEREXPLORER_DIR=/home/damody/work/SuperExplorer/target/release scripts/linux/p
 | 系統效能、處理程序記憶體、磁碟用量 | ✅ | `/proc`、`statvfs`（P5） |
 | 主題（深淺色、高對比） | 🧪 | gsettings（P4） |
 | 螢幕擷取 | 🧪 | gnome-screenshot／spectacle／flameshot |
-| 全域熱鍵 | ⚠️ | 只有命令列 IPC（`--shell-action`），由桌面環境的快捷鍵觸發；沒有 XGrabKey |
+| 全域熱鍵 | ⚠️ | Super 鍵以外只有命令列 IPC（`--shell-action`），由桌面環境的快捷鍵觸發；沒有 XGrabKey |
 | 單一執行個體 | 🧪 | `$XDG_RUNTIME_DIR/superdesktop/owner.lock` |
 | 開機自動啟動、封裝 | ✅ | `install.sh --autostart`、tarball（P6） |
 | Shell 取代、Explorer 回收、guardian、installer | ❌ | Linux 不取代桌面環境，這些 crate 在 Linux 是空殼 |

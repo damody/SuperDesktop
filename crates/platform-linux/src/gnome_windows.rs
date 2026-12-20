@@ -112,6 +112,23 @@ pub(crate) fn window(id: u64) -> Option<GnomeWindow> {
     windows()?.into_iter().find(|window| window.id == id)
 }
 
+/// A startup id GNOME Shell honours as a focus grant for a program about to be
+/// launched (from the desktop file at `desktop_file`, when known). Without it
+/// mutter's focus-stealing prevention keeps the program, or the running
+/// instance it hands off to, behind the focused window.
+pub(crate) fn launch_token(desktop_file: Option<&std::path::Path>) -> Option<String> {
+    let connection = connection()?;
+    if !available(connection) {
+        return None;
+    }
+    let path = desktop_file.and_then(std::path::Path::to_str).unwrap_or_default();
+    let reply = connection
+        .call_method(Some(BUS_NAME), OBJECT_PATH, Some(INTERFACE), "LaunchToken", &(path,))
+        .ok()?;
+    let token: String = reply.body().deserialize().ok()?;
+    (!token.is_empty()).then_some(token)
+}
+
 pub(crate) fn call(method: &str, id: u64) -> Result<(), String> {
     let connection = connection().ok_or("session-bus-unavailable")?;
     connection

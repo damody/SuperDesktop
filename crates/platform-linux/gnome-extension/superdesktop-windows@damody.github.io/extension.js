@@ -3,10 +3,15 @@
 // are otherwise invisible to other programs; X11 windows also appear here,
 // with their X window id, so the taskbar can skip the ones it already sees
 // through EWMH.
+//
+// It also hands the Super key to SuperDesktop's Start menu while SuperDesktop
+// is running; otherwise the key opens the Activities overview as usual.
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const BUS_NAME = 'io.github.damody.SuperDesktop.Windows';
@@ -26,6 +31,13 @@ const INTERFACE = `<node>
     <method name="Maximize"><arg name="id" type="t" direction="in"/></method>
     <method name="Unmaximize"><arg name="id" type="t" direction="in"/></method>
     <method name="Close"><arg name="id" type="t" direction="in"/></method>
+    <!-- A startup id the shell accepts as a focus grant (DESKTOP_STARTUP_ID /
+         XDG_ACTIVATION_TOKEN) for a program about to be launched; the
+         argument is its desktop file path, or empty. -->
+    <method name="LaunchToken">
+      <arg name="desktop_file" type="s" direction="in"/>
+      <arg name="token" type="s" direction="out"/>
+    </method>
     <signal name="Changed"/>
   </interface>
 </node>`;
@@ -122,14 +134,69 @@ class WindowList {
     Close(id) {
         this._window(id).delete(global.get_current_time());
     }
+
+    LaunchToken(desktopFile) {
+        let info = null;
+        if (desktopFile)
+            info = Gio.DesktopAppInfo.new_from_filename(desktopFile);
+        info ??= Gio.AppInfo.create_from_commandline('true', null, Gio.AppInfoCreateFlags.NONE);
+        // Timestamp 0 makes the shell use the current server time, newer
+        // than any focused window's last user interaction.
+        const context = global.create_app_launch_context(0, -1);
+        return context.get_startup_notify_id(info, []) ?? '';
+    }
+}
+
+// Sends the Super key to SuperDesktop's shell action socket (see
+// platform-linux `shell_hotkey`). Falls back to the overview when SuperDesktop
+// is not listening.
+class SuperKey {
+    constructor() {
+        // The shell's own handler toggles the overview; it is blocked, not
+        // removed, so disabling the extension restores it.
+        this._shellHandler = GObject.signal_handler_find(global.display, {signalId: 'overlay-key'});
+        if (this._shellHandler)
+            GObject.signal_handler_block(global.display, this._shellHandler);
+        this._handler = global.display.connect('overlay-key', () => {
+            // Same modes as the shell's handler: not on the lock screen or
+            // while a modal dialog is up.
+            if (!(Main.actionMode & (Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW)))
+                return;
+            if (!this._toggleStart())
+                Main.overview.toggle();
+        });
+    }
+
+    destroy() {
+        global.display.disconnect(this._handler);
+        if (this._shellHandler)
+            GObject.signal_handler_unblock(global.display, this._shellHandler);
+    }
+
+    _toggleStart() {
+        if (Main.overview.visible)
+            return false;
+        const path = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'superdesktop', 'shell.sock']);
+        try {
+            const connection = new Gio.SocketClient().connect(Gio.UnixSocketAddress.new(path), null);
+            connection.get_output_stream().write_all('toggle-start\n', null);
+            connection.close(null);
+            return true;
+        } catch {
+            return false;
+        }
+    }
 }
 
 export default class SuperDesktopWindowsExtension extends Extension {
     enable() {
         this._list = new WindowList();
+        this._superKey = new SuperKey();
     }
 
     disable() {
+        this._superKey?.destroy();
+        this._superKey = null;
         this._list?.destroy();
         this._list = null;
     }

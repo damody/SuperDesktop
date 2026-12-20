@@ -22,8 +22,18 @@ pub(crate) fn is_executable(path: &Path) -> bool {
 /// A command for a program with a user interface: it gets the session's
 /// Wayland display even though SuperDesktop itself runs on XWayland.
 pub(crate) fn gui_command(program: impl AsRef<OsStr>) -> Command {
+    gui_command_from(program, None)
+}
+
+/// Like [`gui_command`] for a program launched from the desktop file at
+/// `desktop_file`. Both carry the shell's activation token so the program
+/// (or the running instance it hands off to) may take the foreground.
+pub(crate) fn gui_command_from(program: impl AsRef<OsStr>, desktop_file: Option<&Path>) -> Command {
     let mut command = Command::new(program);
     crate::common::admission::restore_session_display(&mut command);
+    if let Some(token) = crate::gnome_windows::launch_token(desktop_file) {
+        command.env("XDG_ACTIVATION_TOKEN", &token).env("DESKTOP_STARTUP_ID", token);
+    }
     command
 }
 
