@@ -11,6 +11,7 @@ pub mod explorer_recovery;
 pub mod ffi_boundary;
 pub mod guardian_lease;
 pub mod icon;
+pub mod installer_processes;
 pub mod jump_list;
 pub mod monitor_dpi_start;
 pub mod native_window;
