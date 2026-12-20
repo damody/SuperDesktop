@@ -4,9 +4,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use shell_installer::{
-    FileRollbackStore, InstallerAudit, InstallerCommand, InstallerError, MutationAuthority,
-    RollbackStore, ShellRegistry, WindowsShellRegistry, build_enable_plan, build_restore_plan,
-    execute_plan, failed_audit, validate_mutation_binaries, validate_rollback_record_path,
+    FileRollbackStore, InstallerAudit, InstallerCommand, InstallerDisposition, InstallerError,
+    MutationAuthority, RollbackStore, ShellRegistry, WindowsShellRegistry, build_enable_plan,
+    build_restore_plan, execute_plan, failed_audit, lock_shell_registration,
+    validate_mutation_binaries, validate_rollback_record_path,
 };
 
 #[derive(Debug)]
@@ -33,7 +34,7 @@ fn main() -> ExitCode {
     }
     let requested_operation = raw_arguments.first().cloned();
     match run(raw_arguments.into_iter()) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(disposition) => disposition_exit_code(disposition),
         Err((code, error, audit)) => {
             let operation = audit
                 .as_ref()
@@ -140,7 +141,7 @@ fn run_quiesce(arguments: &[String], removing: bool) -> ExitCode {
     }
 }
 
-fn run(arguments: impl Iterator<Item = String>) -> Result<(), CliFailure> {
+fn run(arguments: impl Iterator<Item = String>) -> Result<InstallerDisposition, CliFailure> {
     let arguments = parse(arguments).map_err(|message| {
         failure((
             2,
@@ -190,8 +191,16 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), CliFailure> {
         }
     };
     validate_mutation_binaries(&plan).map_err(|error| failure_with_plan(classify(error), &plan))?;
+    let _registration_lock = if arguments.authority.authorizes(&plan.fingerprint) {
+        Some(
+            lock_shell_registration().map_err(|error| failure_with_plan(classify(error), &plan))?,
+        )
+    } else {
+        None
+    };
     let audit = execute_plan(&mut registry, &mut store, &plan, &arguments.authority)
         .map_err(|error| failure_with_plan(classify(error), &plan))?;
+    let disposition = audit.disposition;
     match serde_json::to_string_pretty(&json!({ "plan": plan, "audit": audit })) {
         Ok(record) => println!("{record}"),
         Err(error) => {
@@ -204,7 +213,14 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), CliFailure> {
             )));
         }
     }
-    Ok(())
+    Ok(disposition)
+}
+
+fn disposition_exit_code(disposition: InstallerDisposition) -> ExitCode {
+    match disposition {
+        InstallerDisposition::DryRun | InstallerDisposition::Applied => ExitCode::SUCCESS,
+        _ => ExitCode::from(4),
+    }
 }
 
 type CliFailure = (u8, InstallerError, Option<Box<InstallerAudit>>);
@@ -233,7 +249,7 @@ fn classify(error: InstallerError) -> (u8, InstallerError) {
         InstallerError::InvalidBinary(_)
         | InstallerError::Unauthorized
         | InstallerError::PreflightRejected(_) => 2,
-        InstallerError::StateDrift => 3,
+        InstallerError::StateDrift | InstallerError::TransactionBusy => 3,
         _ => 4,
     };
     (code, error)
@@ -304,4 +320,25 @@ fn next_path(
         .next()
         .map(PathBuf::from)
         .ok_or_else(|| format!("{option} requires a path"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_success_requires_a_dry_run_or_applied_mutation() {
+        assert_eq!(
+            disposition_exit_code(InstallerDisposition::DryRun),
+            ExitCode::SUCCESS,
+        );
+        assert_eq!(
+            disposition_exit_code(InstallerDisposition::Applied),
+            ExitCode::SUCCESS,
+        );
+        assert_eq!(
+            disposition_exit_code(InstallerDisposition::RolledBack),
+            ExitCode::from(4),
+        );
+    }
 }

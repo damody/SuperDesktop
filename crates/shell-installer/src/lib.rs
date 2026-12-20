@@ -3,8 +3,9 @@
 #[cfg(not(windows))]
 compile_error!("shell-installer is supported only on Windows targets.");
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -127,6 +128,7 @@ pub struct InstallerAudit {
 pub enum InstallerError {
     InvalidBinary(&'static str),
     StateDrift,
+    TransactionBusy,
     Unauthorized,
     Registry(String),
     RollbackStore(String),
@@ -145,6 +147,47 @@ pub trait RollbackStore {
     fn save(&mut self, record: &RollbackRecord) -> Result<(), InstallerError>;
     fn load(&mut self) -> Result<Option<RollbackRecord>, InstallerError>;
     fn remove(&mut self) -> Result<(), InstallerError>;
+}
+
+/// Serializes changes to the current user's Shell setting, including changes
+/// that use a different recovery record path.
+pub fn lock_shell_registration() -> Result<File, InstallerError> {
+    let path = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| InstallerError::RollbackStore("LOCALAPPDATA is unavailable".into()))?
+        .join("SuperDesktop")
+        .join("shell-registration.lock");
+    let path = validate_rollback_record_path(&path)?;
+    lock_registration_file(&path)
+}
+
+fn lock_registration_file(path: &Path) -> Result<File, InstallerError> {
+    const FILE_SHARE_READ_WRITE: u32 = 0x0000_0003;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let parent = path.parent().ok_or_else(|| {
+        InstallerError::RollbackStore("Shell registration lock directory is unavailable".into())
+    })?;
+    fs::create_dir_all(parent).map_err(store_error)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(FILE_SHARE_READ_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(store_error)?;
+    let metadata = file.metadata().map_err(store_error)?;
+    if !metadata.is_file() || is_reparse_point(&metadata) || metadata.len() != 0 {
+        return Err(InstallerError::RollbackStore(
+            "invalid Shell registration lock".into(),
+        ));
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(InstallerError::TransactionBusy),
+        Err(fs::TryLockError::Error(error)) => Err(store_error(error)),
+    }
 }
 
 pub fn build_enable_plan(
@@ -389,7 +432,6 @@ fn admitted_binary(path: &Path, field: &'static str) -> Result<PathBuf, Installe
 
 #[cfg(windows)]
 fn is_reparse_point(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
     metadata.file_attributes() & 0x400 != 0
 }
 
@@ -407,6 +449,8 @@ pub fn stable_fingerprint(bytes: &[u8]) -> String {
     format!("fnv1a64:{hash:016x}")
 }
 
+/// Callers using `WindowsShellRegistry` hold the registration lock for
+/// mutations, including any recovery record work around this call.
 pub fn execute_plan<R: ShellRegistry, S: RollbackStore>(
     registry: &mut R,
     store: &mut S,
@@ -438,9 +482,18 @@ pub fn execute_plan<R: ShellRegistry, S: RollbackStore>(
         })?;
         if record.target != plan.target
             || record.prior != plan.desired
-            || record.intended != plan.observed
+            || (record.intended != current && record.prior != current)
         {
             return Err(InstallerError::StateDrift);
+        }
+        if current == record.prior {
+            store.remove()?;
+            return Ok(audit(
+                plan,
+                current,
+                InstallerDisposition::Applied,
+                "Shell already restored; rollback record removed",
+            ));
         }
     } else if plan.command == InstallerCommand::Repair {
         match store.load()? {
@@ -468,7 +521,11 @@ pub fn execute_plan<R: ShellRegistry, S: RollbackStore>(
             intended: plan.desired.clone(),
             plan_fingerprint: plan.fingerprint.clone(),
         };
-        store.save(&record)?;
+        match store.load()? {
+            None => store.save(&record)?,
+            Some(existing) if existing == record => {}
+            Some(_) => return Err(InstallerError::StateDrift),
+        }
     }
     let write_result = apply_value(registry, plan.desired.as_deref());
     let after_result = registry.read_shell();
@@ -595,18 +652,13 @@ impl RollbackStore for FileRollbackStore {
             .write(true)
             .open(&temporary)
             .map_err(store_error)?;
-        file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(store_error)?;
+        let synced = file.write_all(&bytes).and_then(|()| file.sync_all());
         drop(file);
         // Hard-link publication is atomic and refuses an existing destination,
         // preserving the first recovery record as immutable.
-        if let Err(error) = fs::hard_link(&temporary, &self.path) {
-            let _ = fs::remove_file(&temporary);
-            return Err(store_error(error));
-        }
-        fs::remove_file(&temporary).map_err(store_error)?;
-        Ok(())
+        let published = synced.and_then(|()| fs::hard_link(&temporary, &self.path));
+        let _ = fs::remove_file(&temporary);
+        published.map_err(store_error)
     }
     fn load(&mut self) -> Result<Option<RollbackRecord>, InstallerError> {
         match fs::read(&self.path) {
@@ -672,6 +724,7 @@ mod tests {
     struct MemoryStore {
         record: Option<RollbackRecord>,
         fail_save: bool,
+        fail_remove: bool,
     }
     impl RollbackStore for MemoryStore {
         fn save(&mut self, record: &RollbackRecord) -> Result<(), InstallerError> {
@@ -686,6 +739,9 @@ mod tests {
             Ok(self.record.clone())
         }
         fn remove(&mut self) -> Result<(), InstallerError> {
+            if self.fail_remove {
+                return Err(InstallerError::RollbackStore("injected-remove".into()));
+            }
             self.record = None;
             Ok(())
         }
@@ -789,6 +845,26 @@ mod tests {
             store.record.as_ref().unwrap().prior.as_deref(),
             Some("explorer.exe")
         );
+        let original = store.record.clone();
+        let changed_plan = test_plan(Some("explorer.exe"), Some("other.exe"));
+        let writes = registry.writes;
+        assert!(matches!(
+            execute_plan(
+                &mut registry,
+                &mut store,
+                &changed_plan,
+                &authority(&changed_plan),
+            ),
+            Err(InstallerError::StateDrift)
+        ));
+        assert_eq!(registry.writes, writes);
+        assert_eq!(store.record, original);
+
+        store.fail_save = true;
+        let audit = execute_plan(&mut registry, &mut store, &plan, &authority(&plan)).unwrap();
+        assert_eq!(audit.disposition, InstallerDisposition::Applied);
+        assert_eq!(registry.value, plan.desired);
+        assert_eq!(store.record, original);
     }
 
     #[test]
@@ -831,12 +907,93 @@ mod tests {
         };
         let mut store = MemoryStore {
             record: Some(original),
-            fail_save: false,
+            ..Default::default()
         };
         let audit = execute_plan(&mut registry, &mut store, &plan, &authority(&plan)).unwrap();
         assert_eq!(audit.disposition, InstallerDisposition::Applied);
         assert_eq!(registry.value, None);
         assert!(store.record.is_none());
+    }
+
+    #[test]
+    fn restore_retry_cleans_the_record_without_rewriting_the_restored_shell() {
+        let original = RollbackRecord {
+            target: SHELL_TARGET.into(),
+            prior: None,
+            intended: Some("superdesktop.exe".into()),
+            plan_fingerprint: "original".into(),
+        };
+        let make_plan = |observed| {
+            build_restore_plan(
+                InstallerCommand::Disable,
+                observed,
+                &original,
+                "C:\\app.exe".into(),
+                "C:\\guardian.exe".into(),
+                PathBuf::from(r"C:\SuperDesktop\installer-rollback.json"),
+            )
+            .unwrap()
+        };
+        let mut registry = MemoryRegistry {
+            value: original.intended.clone(),
+            ..Default::default()
+        };
+        let mut store = MemoryStore {
+            record: Some(original.clone()),
+            fail_remove: true,
+            ..Default::default()
+        };
+        let plan = make_plan(registry.value.clone());
+        assert!(matches!(
+            execute_plan(&mut registry, &mut store, &plan, &authority(&plan)),
+            Err(InstallerError::RollbackStore(_))
+        ));
+        assert_eq!(registry.value, original.prior);
+        assert_eq!(store.record, Some(original.clone()));
+
+        store.fail_remove = false;
+        registry.value = Some("different.exe".into());
+        let drifted = make_plan(registry.value.clone());
+        assert!(matches!(
+            execute_plan(&mut registry, &mut store, &drifted, &authority(&drifted)),
+            Err(InstallerError::StateDrift)
+        ));
+        assert_eq!(store.record, Some(original.clone()));
+
+        registry.value = original.prior.clone();
+        let plan = make_plan(registry.value.clone());
+        let writes = registry.writes;
+        let audit = execute_plan(&mut registry, &mut store, &plan, &authority(&plan)).unwrap();
+        assert_eq!(audit.disposition, InstallerDisposition::Applied);
+        assert_eq!(registry.writes, writes);
+        assert!(store.record.is_none());
+    }
+
+    #[test]
+    fn shell_registration_lock_requires_an_exclusive_empty_file() {
+        let path = std::env::temp_dir().join(format!(
+            "superdesktop-shell-registration-{}-{}.lock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let first = lock_registration_file(&path).unwrap();
+        assert!(matches!(
+            lock_registration_file(&path),
+            Err(InstallerError::TransactionBusy)
+        ));
+        drop(first);
+        drop(lock_registration_file(&path).unwrap());
+
+        fs::write(&path, b"other data").unwrap();
+        assert!(matches!(
+            lock_registration_file(&path),
+            Err(InstallerError::RollbackStore(_))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), b"other data");
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -942,6 +1099,7 @@ mod tests {
         let mut store = MemoryStore {
             record: Some(original.clone()),
             fail_save: true,
+            ..Default::default()
         };
         let audit = execute_plan(&mut registry, &mut store, &repair, &authority(&repair)).unwrap();
         assert_eq!(audit.disposition, InstallerDisposition::Applied);

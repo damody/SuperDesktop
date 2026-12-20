@@ -205,9 +205,13 @@ fn reconstructed_default_explorer_record(
     }))
 }
 
-fn is_default_explorer_rollback(record: &shell_installer::RollbackRecord) -> bool {
+fn is_restored_explorer_rollback(
+    record: &shell_installer::RollbackRecord,
+    observed: Option<&str>,
+) -> bool {
     record.target == shell_installer::SHELL_TARGET
-        && record.prior.as_deref() == Some(shell_installer::DEFAULT_EXPLORER_SHELL)
+        && record.prior.as_deref() == observed
+        && is_default_explorer_registration(observed)
 }
 
 fn rollback_record_matches_owned(
@@ -223,9 +227,11 @@ fn ensure_current_user_shell_registration() -> Result<(), String> {
     use shell_installer::{
         FileRollbackStore, InstallerCommand, InstallerDisposition, MutationAuthority,
         RollbackStore, ShellRegistry, WindowsShellRegistry, build_enable_plan, execute_plan,
+        lock_shell_registration,
     };
 
     let (app, guardian, rollback) = shell_registration_paths()?;
+    let _registration_lock = lock_shell_registration().map_err(|error| format!("lock:{error:?}"))?;
     let mut registry = WindowsShellRegistry;
     let observed = registry
         .read_shell()
@@ -280,9 +286,11 @@ pub(crate) fn restore_default_explorer_registration() -> Result<(), String> {
     use shell_installer::{
         FileRollbackStore, InstallerCommand, InstallerDisposition, MutationAuthority,
         RollbackStore, ShellRegistry, WindowsShellRegistry, build_restore_plan, execute_plan,
+        lock_shell_registration,
     };
 
     let (app, guardian, rollback) = shell_registration_paths()?;
+    let _registration_lock = lock_shell_registration().map_err(|error| format!("lock:{error:?}"))?;
     let mut registry = WindowsShellRegistry;
     let observed = registry
         .read_shell()
@@ -293,7 +301,7 @@ pub(crate) fn restore_default_explorer_registration() -> Result<(), String> {
         .map_err(|error| format!("rollback-read:{error:?}"))?;
     if is_default_explorer_registration(observed.as_deref()) {
         if let Some(record) = record
-            && is_default_explorer_rollback(&record)
+            && is_restored_explorer_rollback(&record, observed.as_deref())
         {
             store
                 .remove()
@@ -392,8 +400,8 @@ pub const ORIGINAL_FILENAME: &str = identity::ORIGINAL_FILENAME;
 #[cfg(test)]
 mod shell_registration_tests {
     use super::{
-        is_default_explorer_registration, is_default_explorer_rollback,
-        is_exact_owned_shell_registration, reconstructed_default_explorer_record,
+        is_default_explorer_registration, is_exact_owned_shell_registration,
+        is_restored_explorer_rollback, reconstructed_default_explorer_record,
         rollback_record_matches_owned,
     };
 
@@ -479,11 +487,15 @@ mod shell_registration_tests {
             Some(shell_installer::DEFAULT_EXPLORER_SHELL)
         );
         assert_eq!(record.intended.as_deref(), Some(owned.as_str()));
-        assert!(is_default_explorer_rollback(&record));
+        assert!(is_restored_explorer_rollback(&record, record.prior.as_deref()));
+        assert!(!is_restored_explorer_rollback(&record, None));
+        let mut absent_prior = record.clone();
+        absent_prior.prior = None;
+        assert!(is_restored_explorer_rollback(&absent_prior, None));
         assert!(rollback_record_matches_owned(&record, Some(&owned)));
         let mut unrelated = record.clone();
         unrelated.target = "HKCU\\ThirdParty\\Shell".to_owned();
-        assert!(!is_default_explorer_rollback(&unrelated));
+        assert!(!is_restored_explorer_rollback(&unrelated, unrelated.prior.as_deref()));
         assert!(!rollback_record_matches_owned(&unrelated, Some(&owned)));
         assert_eq!(
             reconstructed_default_explorer_record(
