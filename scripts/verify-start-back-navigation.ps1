@@ -1,7 +1,8 @@
 #Requires -Version 7.0
 param(
     [Parameter(Mandatory)][string]$Executable,
-    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-start-back-' + [Guid]::NewGuid().ToString('N')))
+    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-start-back-' + [Guid]::NewGuid().ToString('N'))),
+    [switch]$VerifyPackagedGroup
 )
 
 Set-StrictMode -Version Latest
@@ -14,6 +15,15 @@ $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut((Join-Path $programs 'Visual Studio Code fixture.lnk'))
 $shortcut.TargetPath = Join-Path $env:WINDIR 'System32/notepad.exe'
 $shortcut.Save()
+if ($VerifyPackagedGroup) {
+    $classicUtility = 'Calculator fixture'
+    Copy-Item -LiteralPath $shortcut.FullName -Destination (Join-Path $programs "$classicUtility.lnk")
+    $appShell = New-Object -ComObject Shell.Application
+    $calculator = $appShell.NameSpace('shell:::{4234d49b-0245-4df3-b780-3893943456e1}').Items() |
+        Where-Object { $_.Path -like 'Microsoft.WindowsCalculator_*!App' } |
+        Select-Object -First 1
+    if (!$calculator) { throw 'The Windows Calculator package is required for the group check.' }
+}
 $settings = (New-Item -ItemType Directory -Path (Join-Path $root 'SuperDesktop')).FullName
 @{
     schema_version = 1
@@ -51,20 +61,23 @@ function Wait-ForTrace([string]$Pattern) {
     throw "Trace pattern '$Pattern' did not appear. See $trace."
 }
 
-function Wait-ForStartButton([string]$Label) {
+function Wait-ForStartControl(
+    [string]$Label,
+    [Windows.Automation.ControlType]$Role = [Windows.Automation.ControlType]::Button
+) {
     $automation = [Windows.Automation.AutomationElement]
     $condition = [Windows.Automation.PropertyCondition]::new($automation::NameProperty, $Label)
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
         $window = $automation::FromHandle($preview.StartMenuHandle())
-        foreach ($button in $window.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) {
-            $bounds = $button.Current.BoundingRectangle
-            if ($button.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and
+        foreach ($control in $window.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) {
+            $bounds = $control.Current.BoundingRectangle
+            if ($control.Current.ControlType -eq $Role -and
                 $bounds.Width -gt 0 -and $bounds.Height -gt 0) { return $bounds }
         }
         Start-Sleep -Milliseconds 20
     } while ($clock.ElapsedMilliseconds -lt 2000)
-    throw "Start button '$Label' was not visible. See $trace."
+    throw "Start control '$Label' was not visible. See $trace."
 }
 
 $allApps = '所有應用程式'
@@ -75,12 +88,22 @@ $preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), 
 try {
     Wait-ForTrace ' taskbar:owned-surfaces:1$'
     [void]$preview.ClickStart()
+    if ($VerifyPackagedGroup) {
+        Wait-ForTrace ' start:owned-opened$'
+        $utilities = Wait-ForStartControl '公用程式與工具'
+        $preview.ClickStartMenuAt([int]($utilities.Left + $utilities.Width / 2), [int]($utilities.Top + $utilities.Height / 2), $false)
+        $null = Wait-ForStartControl ([string]$calculator.Name) ([Windows.Automation.ControlType]::ListItem)
+        $null = Wait-ForStartControl $classicUtility ([Windows.Automation.ControlType]::ListItem)
+        $header = Wait-ForStartControl $back
+        $preview.ClickStartMenuAt([int]($header.Left + $header.Width / 2), [int]($header.Top + $header.Height / 2), $false)
+        $null = Wait-ForStartControl $allApps
+    }
     Wait-ForTrace ' start:catalog-ready-us:\d+$'
     foreach ($page in @($allApps, $category)) {
         foreach ($region in @('header-right', 'left-edge')) {
-            $entry = Wait-ForStartButton $page
+            $entry = Wait-ForStartControl $page
             $preview.ClickStartMenuAt([int]($entry.Left + $entry.Width / 2), [int]($entry.Top + $entry.Height / 2), $false)
-            $header = Wait-ForStartButton $back
+            $header = Wait-ForStartControl $back
             $bounds = $preview.StartMenuClientBounds()
             if ($region -eq 'header-right') {
                 $point = @([int]($bounds.Right - 1), [int]($header.Top + $header.Height / 2))
@@ -90,7 +113,7 @@ try {
             }
             $preview.ClickStartMenuAt($point[0], $point[1], $false)
             try {
-                $null = Wait-ForStartButton $allApps
+                $null = Wait-ForStartControl $allApps
             } catch {
                 throw "Clicking $region on '$page' at ($($point -join ', ')) did not return home. $_"
             }
@@ -111,5 +134,5 @@ try {
     $preview.Dispose()
 }
 
-[ordered]@{ checks = $checks; trace = $trace } |
+[ordered]@{ checks = $checks; packagedGroupVerified = $VerifyPackagedGroup.IsPresent; trace = $trace } |
     ConvertTo-Json -Depth 4 | Tee-Object -FilePath (Join-Path $root 'results.json')

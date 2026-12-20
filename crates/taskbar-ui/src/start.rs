@@ -18,7 +18,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use futures::future::join_all;
+use futures::future::{Either, join_all, select};
 use gpui::{
     AppContext, Bounds, ContentMask, Context, DispatchPhase, ElementInputHandler, EntityInputHandler,
     FocusHandle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -404,6 +404,12 @@ impl StartModel {
         recent: Vec<SearchResult>,
         all_apps: Vec<SearchResult>,
     ) {
+        self.pinned = pinned;
+        self.recent = recent;
+        self.set_application_catalog(all_apps);
+    }
+
+    fn set_application_catalog(&mut self, all_apps: Vec<SearchResult>) {
         let mut application_order = all_apps
             .iter()
             .enumerate()
@@ -414,10 +420,21 @@ impl StartModel {
             let item = &all_apps[index];
             (item.title.to_lowercase(), item.id.as_str())
         });
-        self.pinned = pinned;
-        self.recent = recent;
         self.all_apps = all_apps;
         self.application_order = application_order;
+    }
+
+    fn show_available_packaged_apps(&mut self, packaged: &[SearchResult]) {
+        let focused_id = self.focused_result().map(|result| result.id);
+        self.add_late_packaged_matches(packaged);
+        // Categories can use the available apps while pins and history wait
+        // for the complete catalogue.
+        let mut catalog = std::mem::take(&mut self.all_apps);
+        catalog.extend(packaged.iter().cloned());
+        self.set_application_catalog(catalog);
+        if !self.query.trim().is_empty() || self.page != StartPage::Home {
+            self.reconcile_result_focus(focused_id);
+        }
     }
 
     pub fn composition_changed(&mut self, value: impl Into<String>) {
@@ -630,6 +647,29 @@ impl StartModel {
             .extend(batch.results);
         self.reconcile_result_focus(focused_id);
         true
+    }
+
+    fn add_late_packaged_matches(&mut self, packaged: &[SearchResult]) {
+        let provider = SearchProvider::Applications;
+        if self.states.get(&provider) != Some(&SearchProviderState::TimedOut) {
+            return;
+        }
+        let matches = matching_packaged_apps(&self.query, packaged)
+            .filter(|app| {
+                !self.batches.get(&provider).is_some_and(|existing| {
+                    existing.iter().any(|result| result.id == app.id)
+                })
+            })
+            .take(100)
+            .collect::<Vec<_>>();
+        if !matches.is_empty() {
+            self.accept_batch(SearchBatch {
+                generation: self.generation,
+                provider,
+                state: SearchProviderState::TimedOut,
+                results: matches,
+            });
+        }
     }
 
     fn reconcile_result_focus(&mut self, focused_id: Option<String>) {
@@ -1332,27 +1372,43 @@ impl StartView {
         cx.spawn(async move |this, cx| {
             let package_search = search.clone();
             let packaged = executor.spawn(async move { package_search.packaged_catalog().await });
-            let catalog = executor
-                .spawn(async move {
-                    let mut catalog = search.settings_catalog();
-                    catalog.extend(search.application_catalog().await);
-                    for id in snapshot.pinned_ids.iter().chain(&snapshot.recent_ids) {
-                        if !catalog.iter().any(|item| item.id == *id)
-                            && let Some(item) =
-                                platform_win::common::start_search::restore_persisted_result(id)
-                        {
-                            catalog.push(item);
-                        }
+            let classic = executor.spawn(async move {
+                let mut catalog = search.settings_catalog();
+                catalog.extend(search.application_catalog().await);
+                for id in snapshot.pinned_ids.iter().chain(&snapshot.recent_ids) {
+                    if !catalog.iter().any(|item| item.id == *id)
+                        && let Some(item) =
+                            platform_win::common::start_search::restore_persisted_result(id)
+                    {
+                        catalog.push(item);
                     }
-                    catalog
-                })
-                .await;
+                }
+                catalog
+            });
+            let (catalog, remaining_packages) = match select(classic, packaged).await {
+                Either::Left((catalog, remaining)) => (catalog, Some(remaining)),
+                Either::Right((packaged, remaining)) => {
+                    if !packaged.is_empty() {
+                        this.update(cx, |this, cx| {
+                            this.model.show_available_packaged_apps(&packaged);
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                    let mut catalog = remaining.await;
+                    catalog.extend(packaged);
+                    (catalog, None)
+                }
+            };
             this.update(cx, |this, cx| {
                 let focused_id = this.model.focused_result().map(|result| result.id);
                 if let Some(snapshot) = &this.pending_catalog {
                     Self::apply_catalog(&mut this.model, catalog, snapshot);
                 }
                 this.classic_catalog_ready = true;
+                if remaining_packages.is_none() {
+                    this.pending_catalog = None;
+                }
                 if !this.model.query.trim().is_empty() || this.model.page != StartPage::Home {
                     this.model.reconcile_result_focus(focused_id);
                 }
@@ -1360,32 +1416,17 @@ impl StartView {
                 cx.notify();
             })
             .ok();
-            let packaged = packaged.await;
+            let Some(remaining_packages) = remaining_packages else {
+                return;
+            };
+            let packaged = remaining_packages.await;
             this.update(cx, |this, cx| {
                 let Some(snapshot) = this.pending_catalog.take() else {
                     return;
                 };
                 if !packaged.is_empty() {
                     let focused_id = this.model.focused_result().map(|result| result.id);
-                    let provider = SearchProvider::Applications;
-                    if this.model.states.get(&provider) == Some(&SearchProviderState::TimedOut) {
-                        let matches = matching_packaged_apps(&this.model.query, &packaged)
-                            .filter(|app| {
-                                !this.model.batches.get(&provider).is_some_and(|existing| {
-                                    existing.iter().any(|result| result.id == app.id)
-                                })
-                            })
-                            .take(100)
-                            .collect::<Vec<_>>();
-                        if !matches.is_empty() {
-                            this.model.accept_batch(SearchBatch {
-                                generation: this.model.generation,
-                                provider,
-                                state: SearchProviderState::TimedOut,
-                                results: matches,
-                            });
-                        }
-                    }
+                    this.model.add_late_packaged_matches(&packaged);
                     let mut catalog = std::mem::take(&mut this.model.all_apps);
                     catalog.extend(packaged);
                     Self::apply_catalog(&mut this.model, catalog, &snapshot);
@@ -3477,6 +3518,41 @@ mod tests {
         assert!(!start.application_groups().contains_key(&StartAppCategory::Development));
         start.show_all_apps();
         assert_eq!(start.results(), vec![&browser]);
+    }
+
+    #[test]
+    fn available_packaged_apps_keep_home_items_and_category_focus_until_catalog_completion() {
+        let mut model = StartModel::default();
+        model.open();
+        let mut pinned = result("saved-settings", "Settings");
+        pinned.category = SearchCategory::Setting;
+        let recent = result("saved-recent", "Recent");
+        let classic = result("classic-tools", "AAA Tools");
+        let calculator = result("packaged:microsoft.windowscalculator_8wekyb3d8bbwe!app", "小算盤");
+        let snapshot = StartSnapshot {
+            initialized: true,
+            pinned_ids: vec![pinned.id.clone(), calculator.id.clone()],
+            recent_ids: vec![recent.id.clone()],
+        };
+        model.set_catalogs(vec![pinned.clone()], vec![recent.clone()], vec![pinned.clone()]);
+        model.show_category(StartAppCategory::Utilities);
+        model.show_available_packaged_apps(std::slice::from_ref(&calculator));
+        assert_eq!(model.pinned, [pinned.clone()]);
+        assert_eq!(model.recent, [recent.clone()]);
+        assert_eq!(model.focused_result(), Some(calculator.clone()));
+
+        let focused_id = model.focused_result().map(|result| result.id);
+        StartView::apply_catalog(
+            &mut model,
+            vec![pinned.clone(), recent.clone(), classic.clone(), calculator.clone()],
+            &snapshot,
+        );
+        model.reconcile_result_focus(focused_id);
+        assert_eq!(model.pinned, [pinned, calculator.clone()]);
+        assert_eq!(model.recent, [recent]);
+        assert_eq!(model.results()[0].id, classic.id);
+        assert_eq!(model.focused_result(), Some(calculator.clone()));
+        assert_eq!(model.results().iter().filter(|item| item.id == calculator.id).count(), 1);
     }
 
     #[test]
