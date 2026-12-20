@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$Executable,
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-clear-search-' + [Guid]::NewGuid().ToString('N'))),
     [switch]$VerifyPathReplacement,
-    [switch]$VerifyCloseReopen
+    [switch]$VerifyCloseReopen,
+    [switch]$VerifyNoResults
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -76,9 +77,15 @@ function Find-StartControl([string]$Name, [Windows.Automation.ControlType]$Role)
     $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Name)
     foreach ($element in $window.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) {
         $bounds = $element.Current.BoundingRectangle
-        if ($element.Current.ControlType -eq $Role -and !$element.Current.IsOffscreen -and
+        if (($null -eq $Role -or $element.Current.ControlType -eq $Role) -and !$element.Current.IsOffscreen -and
             $bounds.Width -gt 0 -and $bounds.Height -gt 0) { return $bounds }
     }
+}
+
+function Find-NoResults {
+    $plain = Find-StartControl '0 個項目'
+    if ($plain) { return $plain }
+    Find-StartControl ([string][char]0x2068 + '0' + [char]0x2069 + ' 個項目')
 }
 
 $preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), 13500, $environment)
@@ -88,6 +95,16 @@ try {
     } 'The private taskbar was not ready.'
     [void]$preview.ClickStart()
     $null = Wait-For { Select-String -LiteralPath $trace -Quiet -Pattern ' start:owned-opened$' } 'Start did not open.'
+    $noResultsMs = $null
+    if ($VerifyNoResults) {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $preview.TypeStartText('"' + (Join-Path $root '不存在的檔案.txt') + '"')
+        $null = Wait-For { Find-NoResults } 'The missing path did not show a zero-result status.'
+        $noResultsMs = $clock.ElapsedMilliseconds
+        $clear = Wait-For { Find-StartControl '清除搜尋' ([Windows.Automation.ControlType]::Button) } 'The search could not be cleared after the missing path.'
+        $preview.ClickStartMenuAt([int]($clear.Left + $clear.Width / 2), [int]($clear.Top + $clear.Height / 2), $false)
+        $null = Wait-For { !(Find-NoResults) } 'The zero-result status remained after clearing.'
+    }
     $preview.TypeStartText('oldfixture')
     $null = Wait-For { Find-StartControl 'oldfixture.txt' ([Windows.Automation.ControlType]::ListItem) } 'The old local result did not appear.'
     $clear = if (!$VerifyCloseReopen) {
@@ -123,6 +140,7 @@ try {
     } 'The old result or Clear button remained after clearing.'
     $preview.TypeStartText('newfixture')
     $null = Wait-For { Find-StartControl 'newfixture.txt' ([Windows.Automation.ControlType]::ListItem) } 'The replacement indexed result did not appear.'
+    if ($VerifyNoResults -and (Find-NoResults)) { throw 'The zero-result status remained when search found a file.' }
     if (Find-StartControl 'oldfixture.txt' ([Windows.Automation.ControlType]::ListItem)) { throw 'The old result reappeared.' }
     $pathReplacement = $null
     if ($VerifyPathReplacement) {
@@ -152,7 +170,7 @@ try {
         if (Find-StartControl 'oldfixture.txt' ([Windows.Automation.ControlType]::ListItem)) { throw 'The old result reappeared after the path lookup.' }
     }
     if (!$preview.WaitForExit(15000) -or $preview.ExitCode -ne 0) { throw 'The private preview did not exit normally.' }
-    [ordered]@{ previousQueryCancelledMs = $cancellationMs; closedAndReopened = [bool]$VerifyCloseReopen; replacementResult = 'newfixture.txt'; pathReplacement = $pathReplacement; trace = $trace } |
+    [ordered]@{ previousQueryCancelledMs = $cancellationMs; closedAndReopened = [bool]$VerifyCloseReopen; replacementResult = 'newfixture.txt'; noResultsMs = $noResultsMs; pathReplacement = $pathReplacement; trace = $trace } |
         ConvertTo-Json | Tee-Object -FilePath (Join-Path $root 'results.json')
 } finally {
     $preview.Dispose()
