@@ -36,7 +36,7 @@ impl SystemStatusClient {
                     .map_err(|_| "status-current-executable")?
                     .parent()
                     .ok_or("status-no-binary-directory")?
-                    .join("system-status-host.exe"),
+                    .join(format!("system-status-host{}", std::env::consts::EXE_SUFFIX)),
             );
         Ok(Self::with_executable(executable))
     }

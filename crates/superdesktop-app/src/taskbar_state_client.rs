@@ -45,7 +45,7 @@ impl TaskbarStateClient {
             .map_err(|_| "taskbar-state-current-executable")?
             .parent()
             .ok_or("taskbar-state-no-binary-directory")?
-            .join("taskbar-state-host.exe");
+            .join(format!("taskbar-state-host{}", std::env::consts::EXE_SUFFIX));
         // A pending notification covers every snapshot written to the latest slot.
         let (wake, activity) = mpsc::sync_channel(1);
         Ok(Self {

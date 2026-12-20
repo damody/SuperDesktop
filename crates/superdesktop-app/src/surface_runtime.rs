@@ -603,7 +603,7 @@ fn resolve_superexplorer() -> Result<explorer_bridge::ResolvedExecutable, String
     let current = std::env::current_exe().ok();
     let adjacent = current
         .as_ref()
-        .and_then(|path| path.parent().map(|parent| parent.join("SuperExplorer.exe")))
+        .and_then(|path| path.parent().map(|parent| parent.join(format!("SuperExplorer{}", std::env::consts::EXE_SUFFIX))))
         .unwrap_or_else(|| PathBuf::from(r"C:\missing\SuperExplorer.exe"));
     let developer_release = current
         .as_ref()
@@ -617,11 +617,11 @@ fn resolve_superexplorer() -> Result<explorer_bridge::ResolvedExecutable, String
                 .and_then(Path::parent)
         })
         .map(|workspace| {
-            let release = workspace.join("target/release/SuperExplorer.exe");
+            let release = workspace.join(format!("target/release/SuperExplorer{}", std::env::consts::EXE_SUFFIX));
             if release.is_file() {
                 release
             } else {
-                workspace.join("target/debug/SuperExplorer.exe")
+                workspace.join(format!("target/debug/SuperExplorer{}", std::env::consts::EXE_SUFFIX))
             }
         })
         .unwrap_or_else(|| adjacent.clone());
@@ -692,7 +692,7 @@ struct DownloadsRevealSupervisor {
 impl DownloadsRevealSupervisor {
     fn start() -> Option<Self> {
         let executable = resolve_superexplorer().ok()?.path;
-        let helper = executable.with_file_name("superexplorer-shell-reveal.exe");
+        let helper = executable.with_file_name(format!("superexplorer-shell-reveal{}", std::env::consts::EXE_SUFFIX));
         let resolved = helper.canonicalize().ok()?;
         if resolved.parent() != executable.parent() || !resolved.is_file() {
             return None;

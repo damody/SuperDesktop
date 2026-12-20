@@ -5,7 +5,8 @@
 //! Power: `/sys/class/power_supply`. Input: fcitx5 or IBus.
 
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Condvar, Mutex, Once};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use shell_provider_protocol::{
     AudioStatus, ClockCalendarStatus, InputProfile, InputProfileKind, InputStatus,
@@ -22,11 +23,13 @@ fn run(program: &str, arguments: &[&str]) -> Option<String> {
     util::output_with_timeout(program, arguments, TOOL_TIMEOUT)
 }
 
+/// Runs a state-changing tool; the cached statuses are refreshed afterwards.
 fn run_ok(program: &str, arguments: &[&str]) -> Result<(), String> {
     if util::which(program).is_none() {
         return Err(format!("{program} is not installed"));
     }
     if util::succeeds(program, arguments, Duration::from_secs(20)) {
+        request_refresh();
         Ok(())
     } else {
         Err(format!("{program} {} failed", arguments.join(" ")))
@@ -499,16 +502,107 @@ pub fn system_status_snapshot(
     if host_generation == 0 || snapshot_generation == 0 {
         return Err("system status generations must be non-zero".into());
     }
+    let providers = cached_providers();
     Ok(SystemStatusSnapshot {
         host_generation,
         snapshot_generation,
-        network: available_or_unavailable(network_status()),
-        audio: available_or_unavailable(audio_status()),
+        network: providers.network,
+        audio: providers.audio,
         power: power_status().unwrap_or_else(|reason| StatusAvailability::Unavailable { reason }),
         clock: available_or_unavailable(clock_calendar_status()),
-        input: available_or_unavailable(input_status()),
+        input: providers.input,
         overflowed: false,
     })
+}
+
+// ---- provider cache -----------------------------------------------------------
+
+/// Statuses read through command-line tools. Together they take hundreds of
+/// milliseconds, far longer than a snapshot request may block, so a worker
+/// keeps them fresh and snapshots read the latest copy.
+#[derive(Clone)]
+struct ToolProviders {
+    network: StatusAvailability<NetworkStatus>,
+    audio: StatusAvailability<AudioStatus>,
+    input: StatusAvailability<InputStatus>,
+}
+
+impl ToolProviders {
+    fn read() -> Self {
+        Self {
+            network: available_or_unavailable(network_status()),
+            audio: available_or_unavailable(audio_status()),
+            input: available_or_unavailable(input_status()),
+        }
+    }
+}
+
+const PROVIDER_REFRESH: Duration = Duration::from_secs(1);
+const FIRST_READ_WAIT: Duration = Duration::from_secs(3);
+
+static PROVIDERS: Mutex<Option<ToolProviders>> = Mutex::new(None);
+static PROVIDERS_READY: Condvar = Condvar::new();
+static REFRESH_REQUESTED: Mutex<bool> = Mutex::new(false);
+static REFRESH_WAKE: Condvar = Condvar::new();
+static PROVIDER_WORKER: Once = Once::new();
+
+fn cached_providers() -> ToolProviders {
+    PROVIDER_WORKER.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("system-status-tools".into())
+            .spawn(|| loop {
+                let providers = ToolProviders::read();
+                if let Ok(mut slot) = PROVIDERS.lock() {
+                    *slot = Some(providers);
+                    PROVIDERS_READY.notify_all();
+                }
+                let Ok(requested) = REFRESH_REQUESTED.lock() else {
+                    return;
+                };
+                let Ok((mut requested, _)) =
+                    REFRESH_WAKE.wait_timeout_while(requested, PROVIDER_REFRESH, |requested| !*requested)
+                else {
+                    return;
+                };
+                *requested = false;
+            });
+        if spawned.is_err() {
+            if let Ok(mut slot) = PROVIDERS.lock() {
+                *slot = Some(ToolProviders::read());
+            }
+        }
+    });
+    let deadline = Instant::now() + FIRST_READ_WAIT;
+    let Ok(mut slot) = PROVIDERS.lock() else {
+        return ToolProviders::read();
+    };
+    while slot.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        slot = match PROVIDERS_READY.wait_timeout(slot, remaining) {
+            Ok((slot, _)) => slot,
+            Err(_) => return ToolProviders::read(),
+        };
+    }
+    slot.clone().unwrap_or_else(|| ToolProviders {
+        network: starting(),
+        audio: starting(),
+        input: starting(),
+    })
+}
+
+fn starting<T>() -> StatusAvailability<T> {
+    StatusAvailability::Unavailable { reason: "status tools are still starting".into() }
+}
+
+/// Refreshes the cached statuses right away, after a command changed them.
+fn request_refresh() {
+    if let Ok(mut requested) = REFRESH_REQUESTED.lock() {
+        *requested = true;
+        REFRESH_WAKE.notify_all();
+    }
 }
 
 #[cfg(test)]

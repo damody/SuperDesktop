@@ -21,7 +21,7 @@ impl ProviderClient {
             .map_err(|_| "provider-current-executable")?
             .parent()
             .ok_or("provider-no-binary-directory")?
-            .join("shell-provider-host.exe");
+            .join(format!("shell-provider-host{}", std::env::consts::EXE_SUFFIX));
         Ok(Self {
             executable,
             child: None,

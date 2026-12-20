@@ -164,6 +164,19 @@ struct TaskbarChromeTokens {
     attention: u32,
 }
 
+/// Keeps a control's text label for accessibility without drawing it.
+#[cfg(windows)]
+fn hide_label_text<E: Styled>(element: E) -> E {
+    element.text_size(px(0.))
+}
+
+/// gpui's Linux text system rasterizes a zero-size font as a solid block, so
+/// the hidden label uses a transparent one-pixel font there.
+#[cfg(not(windows))]
+fn hide_label_text<E: Styled>(element: E) -> E {
+    element.text_size(px(1.)).text_color(gpui::transparent_black())
+}
+
 impl TaskbarChromeTokens {
     fn new(theme: Option<&str>) -> Self {
         match theme {
@@ -621,7 +634,7 @@ impl Render for TaskbarView {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(0.))
+                                .map(hide_label_text)
                                 .hover(move |style| style.bg(rgb(tokens.hover)))
                                 .active(move |style| style.bg(rgb(tokens.pressed)))
                                 .focus_visible(move |style| {
@@ -1068,7 +1081,7 @@ impl Render for TaskbarView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(0.))
+                            .map(hide_label_text)
                             .cursor_pointer()
                             .hover(move |style| style.bg(rgb(tokens.hover)))
                             .active(move |style| style.bg(rgb(tokens.pressed)))
@@ -1127,7 +1140,7 @@ impl Render for TaskbarView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(0.))
+                            .map(hide_label_text)
                             .cursor_pointer()
                             .hover(move |style| style.bg(rgb(tokens.hover)))
                             .active(move |style| style.bg(rgb(tokens.pressed)))

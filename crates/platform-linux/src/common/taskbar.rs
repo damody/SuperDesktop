@@ -739,7 +739,7 @@ fn hook_event(code: u32, window: &OwnedTaskWindow) -> OwnedShellHookEvent {
 }
 
 /// Hides the dock while its monitor is gone or covered by the active
-/// fullscreen window; returns the new visibility when it changed.
+/// fullscreen window; returns `Some(hidden)` when the visibility changed.
 pub fn reconcile_owned_taskbar_visibility(
     hwnd_identity: isize,
     monitor_attached: bool,
@@ -761,7 +761,7 @@ pub fn reconcile_owned_taskbar_visibility(
         return Ok(None);
     }
     connection.set_mapped(window, visible)?;
-    Ok(Some(visible))
+    Ok(Some(!visible))
 }
 
 /// Top-level window under the pointer (0 for the root).

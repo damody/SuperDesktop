@@ -99,8 +99,6 @@ fn request(action: ShellHotkeyAction) {
         ShellHotkeyAction::AltTabBackward => {
             ALT_TAB_DELTA.fetch_sub(1, Ordering::AcqRel);
         }
-        ShellHotkeyAction::ToggleStart | ShellHotkeyAction::OpenSearch
-            if !LAUNCHER_SHORTCUT_ENABLED.load(Ordering::Acquire) => {}
         action => {
             REQUESTED.fetch_or(action as u32, Ordering::AcqRel);
         }

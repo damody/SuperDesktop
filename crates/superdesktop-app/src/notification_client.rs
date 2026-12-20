@@ -89,7 +89,7 @@ impl NotificationClient {
             .map_err(|_| "notification-current-executable")?
             .parent()
             .ok_or("notification-no-binary-directory")?
-            .join("notification-area-host.exe");
+            .join(format!("notification-area-host{}", std::env::consts::EXE_SUFFIX));
         Ok(Self {
             executable,
             child: None,

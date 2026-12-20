@@ -30,4 +30,7 @@ taskbar-ui = { path = "../taskbar-ui" }
 serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# gpui only reports the Wayland/X11 session to gpui_linux with these features;
+# without them every window is created on the headless client.
+gpui = { workspace = true, features = ["wayland", "x11"] }
 gpui_linux.workspace = true
