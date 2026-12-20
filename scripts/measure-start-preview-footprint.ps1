@@ -81,9 +81,11 @@ $runs = @(
         }
 
         $startupFailures = [Collections.Generic.List[string]]::new()
+        $closed = $null
+        $open = $null
+        $afterClose = $null
+        $runError = $null
         try {
-            $closed = $null
-            $afterClose = $null
             if ($product -eq 'superdesktop') {
                 if ($preview.WaitForExit(5000)) { throw 'SuperDesktop exited during warmup.' }
                 $closed = Measure-Phase $preview $directory 'taskbar-start-closed' ([IntPtr]::Zero)
@@ -92,15 +94,15 @@ $runs = @(
                 if ($preview.WaitForExit(5000)) { throw 'SuperDesktop exited during Start warmup.' }
             } else {
                 for ($attempt = 1; $attempt -le 3; $attempt++) {
-                    $preview = [SuperDesktopPrivatePreview]::StartWithArguments($topbarExe, (Split-Path -Parent $topbarExe), '--preview start', $environment)
                     try {
+                        $preview = [SuperDesktopPrivatePreview]::StartWithArguments($topbarExe, (Split-Path -Parent $topbarExe), '--preview start', $environment)
                         $startWindow = Wait-ForStartWindow $preview $product
                         if ($preview.WaitForExit(5000)) { throw "WinRust exited during Start warmup with code $($preview.ExitCode)." }
                         break
                     } catch {
                         $startupFailures.Add($_.Exception.Message)
                         $startupFailures | Set-Content -LiteralPath (Join-Path $directory 'startup-failures.txt')
-                        $preview.Dispose()
+                        if ($preview) { $preview.Dispose() }
                         $preview = $null
                         if ($attempt -eq 3) { throw }
                     }
@@ -130,20 +132,26 @@ $runs = @(
             if ($product -eq 'superdesktop' -and (!$preview.WaitForExit(35000) -or $preview.ExitCode -ne 0)) {
                 throw 'SuperDesktop did not exit normally.'
             }
-            [ordered]@{
-                product = $product
-                mode = $mode
-                startClosed = $closed
-                startOpen = $open
-                afterStartClose = $afterClose
-                startupFailures = $startupFailures.ToArray()
-            }
+        } catch {
+            if ($product -ne 'winrust') { throw }
+            $runError = $_.Exception.Message
+            $runError | Set-Content -LiteralPath (Join-Path $directory 'run-error.txt')
         } finally {
             if ($preview) { $preview.Dispose() }
+        }
+        [ordered]@{
+            product = $product
+            mode = $mode
+            startClosed = $closed
+            startOpen = $open
+            afterStartClose = $afterClose
+            startupFailures = $startupFailures.ToArray()
+            error = $runError
         }
     }
 )
 
+$complete = @($runs | Where-Object { $_.error }).Count -eq 0
 [ordered]@{
     scope = if ($IsolateRendering) {
         'Private Windows desktops. SuperDesktop before Start, during Start in three rendering modes, and after Start closes.'
@@ -152,5 +160,9 @@ $runs = @(
     }
     superDesktopSha256 = (Get-FileHash -LiteralPath $desktopExe -Algorithm SHA256).Hash
     winRustTopbarSha256 = if ($topbarExe) { (Get-FileHash -LiteralPath $topbarExe -Algorithm SHA256).Hash }
+    complete = $complete
     runs = $runs
 } | ConvertTo-Json -Depth 8 | Tee-Object -FilePath (Join-Path $root 'comparison.json')
+if (!$complete) {
+    throw "The paired comparison is incomplete. Successful runs and errors are saved in $root."
+}
