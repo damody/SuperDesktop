@@ -3,7 +3,10 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, SyncSender},
+    },
     time::{Duration, Instant},
 };
 
@@ -20,6 +23,8 @@ pub struct TaskbarStateClient {
     connection_id: u64,
     retry_at: Instant,
     initial_deadline: Option<Instant>,
+    wake: SyncSender<()>,
+    activity: Receiver<()>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -41,6 +46,8 @@ impl TaskbarStateClient {
             .parent()
             .ok_or("taskbar-state-no-binary-directory")?
             .join("taskbar-state-host.exe");
+        // A pending notification covers every snapshot written to the latest slot.
+        let (wake, activity) = mpsc::sync_channel(1);
         Ok(Self {
             executable,
             child: None,
@@ -49,7 +56,31 @@ impl TaskbarStateClient {
             connection_id: 0,
             retry_at: Instant::now(),
             initial_deadline: None,
+            wake,
+            activity,
         })
+    }
+
+    pub fn wake_handle(&self) -> SyncSender<()> {
+        self.wake.clone()
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        if self.child.is_none() {
+            Some(self.retry_at)
+        } else {
+            self.initial_deadline
+        }
+    }
+
+    pub fn wait_for_activity(&self) {
+        if let Some(deadline) = self.next_deadline() {
+            let _ = self
+                .activity
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        } else {
+            let _ = self.activity.recv();
+        }
     }
 
     pub fn take_update(&mut self) -> Option<Result<TaskbarStateUpdate, &'static str>> {
@@ -117,6 +148,7 @@ impl TaskbarStateClient {
         };
         let stream = Arc::new(Mutex::new(SnapshotStream::default()));
         let reader_stream = Arc::clone(&stream);
+        let wake = self.wake_handle();
         std::thread::spawn(move || {
             for line in BufReader::new(output).lines() {
                 let Ok(line) = line else { break };
@@ -131,10 +163,12 @@ impl TaskbarStateClient {
                     break;
                 };
                 stream.latest = Some(snapshot);
+                let _ = wake.try_send(());
             }
             if let Ok(mut stream) = reader_stream.lock() {
                 stream.closed = true;
             }
+            let _ = wake.try_send(());
         });
         if serde_json::to_writer(&mut input, &TaskbarStateHostRequest::Subscribe).is_err()
             || input.write_all(b"\n").and_then(|()| input.flush()).is_err()
@@ -293,6 +327,24 @@ mod tests {
     }
 
     #[test]
+    fn provider_stop_can_wake_a_waiting_client() {
+        let mut client = TaskbarStateClient::adjacent().unwrap();
+        client.retry_at = Instant::now() + Duration::from_secs(10);
+        let wake = client.wake_handle();
+        let (ready, started) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            client.wait_for_activity();
+            let _ = finished.send(());
+        });
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        wake.try_send(()).unwrap();
+        done.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
     #[ignore = "requires SUPERDESKTOP_TEST_TASKBAR_HOST pointing to the built Windows taskbar-state host"]
     fn real_host_resubscribes_after_disconnect() {
         fn wait_for_update(
@@ -303,8 +355,12 @@ mod tests {
                 if let Some(update) = client.take_update() {
                     return update;
                 }
-                assert!(Instant::now() < deadline, "taskbar host update timed out");
-                std::thread::sleep(Duration::from_millis(10));
+                let now = Instant::now();
+                assert!(now < deadline, "taskbar host update timed out");
+                let next = client
+                    .next_deadline()
+                    .map_or(deadline, |next| next.min(deadline));
+                let _ = client.activity.recv_timeout(next.saturating_duration_since(now));
             }
         }
 
@@ -314,10 +370,16 @@ mod tests {
         )
         .expect("resolve real taskbar host");
         let initial = wait_for_update(&mut client).expect("initial subscribed snapshot");
+        assert!(client.next_deadline().is_none());
+        let _ = client.activity.try_recv();
         let initial_pid = client.child.as_ref().unwrap().id();
         let child = client.child.as_mut().unwrap();
         child.kill().expect("terminate test-owned taskbar host");
         child.wait().expect("reap test-owned taskbar host");
+        client
+            .activity
+            .recv_timeout(Duration::from_secs(2))
+            .expect("pipe reader signalled disconnect after the initial deadline was cleared");
         assert_eq!(
             wait_for_update(&mut client),
             Err("taskbar-state-stream-unavailable")

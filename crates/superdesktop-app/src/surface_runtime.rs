@@ -4697,22 +4697,24 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let taskbar_worker = if shell {
                             let batch = Arc::clone(&provider_batch_for_worker);
                             let stop = Arc::clone(&provider_stop_for_worker);
-                            std::thread::Builder::new()
-                                .name("superdesktop-taskbar-provider".into())
-                                .spawn(move || {
-                                    let Ok(mut client) = TaskbarStateClient::adjacent() else {
-                                        return;
-                                    };
-                                    while !stop.load(Ordering::Acquire) {
-                                        if let Some(result) = client.take_update()
-                                            && let Ok(mut batch) = batch.lock()
-                                        {
-                                            batch.taskbar = Some(result.map_err(ToOwned::to_owned));
+                            TaskbarStateClient::adjacent().ok().and_then(|mut client| {
+                                let wake = client.wake_handle();
+                                std::thread::Builder::new()
+                                    .name("superdesktop-taskbar-provider".into())
+                                    .spawn(move || {
+                                        while !stop.load(Ordering::Acquire) {
+                                            if let Some(result) = client.take_update() {
+                                                if let Ok(mut batch) = batch.lock() {
+                                                    batch.taskbar = Some(result.map_err(ToOwned::to_owned));
+                                                }
+                                            } else {
+                                                client.wait_for_activity();
+                                            }
                                         }
-                                        std::thread::sleep(Duration::from_millis(50));
-                                    }
-                                })
-                                .ok()
+                                    })
+                                    .ok()
+                                    .map(|worker| (worker, wake))
+                            })
                         } else {
                             None
                         };
@@ -4767,7 +4769,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             }
                         }
                         provider_stop_for_worker.store(true, Ordering::Release);
-                        if let Some(worker) = taskbar_worker {
+                        if let Some((worker, wake)) = taskbar_worker {
+                            let _ = wake.try_send(());
                             let _ = worker.join();
                         }
                     })
