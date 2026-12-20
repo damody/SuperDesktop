@@ -29,7 +29,7 @@ use gpui::{
 };
 use shell_provider_protocol::SearchCategory;
 
-use explorer_i18n::{AppLocale, Catalog};
+use explorer_i18n::{AppLocale, Catalog, FluentArgs};
 
 use crate::view::icon_render_image;
 use crate::{
@@ -937,10 +937,6 @@ impl StartStrings {
             .and_then(AppLocale::from_bcp47)
             .unwrap_or(AppLocale::En);
         Self::from_catalog(Catalog::new(app))
-    }
-
-    fn current() -> Self {
-        Self::from_catalog(live_desktop_catalog())
     }
 }
 
@@ -2086,7 +2082,7 @@ impl StartView {
         let sign_out = self.power.clone();
         let restart = self.power.clone();
         let shut_down = self.power.clone();
-        let strings = StartStrings::current();
+        let strings = StartStrings::from_catalog(catalog);
         let search_status = if query_active {
             let mut states = self.model.states.values();
             if states
@@ -2108,6 +2104,13 @@ impl StartView {
                     &strings.search_partial
                 };
                 Some(message.trim_end_matches([' ', '·']).to_owned())
+            } else if list_results.is_empty()
+                && !self.model.states.is_empty()
+                && self.model.states.values().all(|state| *state == SearchProviderState::Complete)
+            {
+                let mut args = FluentArgs::new();
+                args.set("count", 0_i64);
+                Some(catalog.t_args("status-item-count", &args))
             } else {
                 None
             }
@@ -2574,6 +2577,7 @@ impl StartView {
                                 div()
                                     .id("start-search-status")
                                     .role(gpui::Role::Status)
+                                    .aria_label(status.clone())
                                     .text_size(px(12.))
                                     .text_color(rgb(tokens.secondary_text))
                                     .child(status),
@@ -3733,7 +3737,7 @@ mod tests {
             "start-power",
             "start-power-menu",
             "render_icons_for",
-            "StartStrings::current",
+            "StartStrings::from_catalog(catalog)",
             "StartVisualTokens::new",
             ".hover(move |style|",
             ".active(move |style|",

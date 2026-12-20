@@ -1,4 +1,9 @@
-use std::{collections::BTreeSet, rc::Rc};
+use std::{
+    cell::Cell,
+    collections::BTreeSet,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use explorer_i18n::{AppLocale, Catalog, FluentArgs};
 use platform_win::common::appearance::DesktopAppearance;
@@ -51,10 +56,45 @@ fn persisted_settings_locale() -> Option<AppLocale> {
     store.load(&target).ok()?.settings.locale
 }
 
+const LIVE_CATALOG_REFRESH: Duration = Duration::from_millis(500);
+
+thread_local! {
+    static LIVE_CATALOG: Cell<Option<(Instant, Catalog)>> = const { Cell::new(None) };
+}
+
+fn catalog_at(
+    cache: &Cell<Option<(Instant, Catalog)>>,
+    now: Instant,
+    resolve: impl FnOnce() -> Catalog,
+) -> Catalog {
+    if let Some((loaded, catalog)) = cache.get()
+        && now.saturating_duration_since(loaded) < LIVE_CATALOG_REFRESH
+    {
+        return catalog;
+    }
+    let catalog = resolve();
+    cache.set(Some((now, catalog)));
+    catalog
+}
+
 /// Env override, then persisted SuperDesktop settings, then Windows, then En.
 #[must_use]
 pub fn live_desktop_catalog() -> Catalog {
-    active_catalog(persisted_settings_locale())
+    if let Ok(value) = std::env::var("SUPERDESKTOP_LOCALE")
+        && let Some(locale) = AppLocale::from_bcp47(value.trim())
+    {
+        return Catalog::new(locale);
+    }
+    // Start and taskbar render more often than their settings change.
+    LIVE_CATALOG.with(|cache| {
+        catalog_at(cache, Instant::now(), || {
+            let locale = persisted_settings_locale();
+            let windows_tag = locale.is_none()
+                .then(platform_win::common::taskbar_status::user_locale_name)
+                .flatten();
+            Catalog::new(resolve_desktop_locale(None, locale, windows_tag.as_deref()))
+        })
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1688,6 +1728,19 @@ mod tests {
             resolve_desktop_locale(Some("klingon"), None, Some("ja")),
             AppLocale::Ja
         );
+    }
+
+    #[test]
+    fn live_catalog_reuses_recent_settings_and_refreshes_after_expiry() {
+        let cache = Cell::new(None);
+        let now = Instant::now();
+        let original = catalog_at(&cache, now, || Catalog::new(AppLocale::ZhTw));
+        let cached = catalog_at(&cache, now + LIVE_CATALOG_REFRESH / 2, || {
+            panic!("a render should reuse the settings locale while it is fresh")
+        });
+        assert_eq!(cached.locale(), original.locale());
+        let refreshed = catalog_at(&cache, now + LIVE_CATALOG_REFRESH, || Catalog::new(AppLocale::Ja));
+        assert_eq!(refreshed.locale(), AppLocale::Ja);
     }
 
     #[test]
