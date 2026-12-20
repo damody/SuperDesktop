@@ -4809,8 +4809,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     };
     let notification_client = Rc::new(RefCell::new(initial_notification_client));
     let notification_snapshot = Rc::new(RefCell::new(initial_notification_snapshot));
-    let mut status_client = SystemStatusClient::adjacent()?;
     let (status_commands, status_wake) = SystemStatusCommands::channel();
+    let mut status_client = SystemStatusClient::adjacent()?
+        .with_disconnect_wake(status_commands.wake.clone());
     let taskbar_state_reconciler = Rc::new(RefCell::new(TaskbarStateReconciler::default()));
     let status_reconciler = Rc::new(RefCell::new(StatusReconciler::default()));
     if let Ok(response) = status_client.request(
@@ -4884,12 +4885,21 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let interval = Duration::from_millis(500);
                         let mut next_status = Instant::now() + interval;
                         while !provider_stop_for_worker.load(Ordering::Acquire) {
-                            let command = commands_for_worker
-                                .lock()
-                                .ok()
-                                .and_then(|mut queue| queue.pop_front());
-                            let handled_command = command.is_some();
-                            let status_result = if let Some(command) = command {
+                            let disconnected = status_client.retire_disconnected();
+                            let command = if disconnected {
+                                None
+                            } else {
+                                commands_for_worker
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut queue| queue.pop_front())
+                            };
+                            let continue_immediately = disconnected || command.is_some();
+                            let status_result = if disconnected {
+                                worker_status.provider_unavailable();
+                                next_status = Instant::now() + interval;
+                                Some(Err("status-response-unavailable".into()))
+                            } else if let Some(command) = command {
                                 run_status_command(command, &mut status_client, &mut worker_status);
                                 next_status = Instant::now() + interval;
                                 Some(
@@ -4922,7 +4932,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 drop(batch);
                                 let _ = provider_taskbar_wake.try_send(());
                             }
-                            if !handled_command {
+                            if !continue_immediately {
                                 let until_snapshot =
                                     next_status.saturating_duration_since(Instant::now());
                                 if matches!(

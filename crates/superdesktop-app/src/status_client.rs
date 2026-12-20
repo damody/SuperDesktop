@@ -3,7 +3,11 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
     time::Duration,
 };
 
@@ -19,6 +23,8 @@ pub struct SystemStatusClient {
     child: Option<Child>,
     input: Option<ChildStdin>,
     responses: Option<Receiver<SystemStatusHostResponse>>,
+    disconnected: Option<Arc<AtomicBool>>,
+    disconnect_wake: Option<SyncSender<()>>,
 }
 
 impl SystemStatusClient {
@@ -41,7 +47,26 @@ impl SystemStatusClient {
             child: None,
             input: None,
             responses: None,
+            disconnected: None,
+            disconnect_wake: None,
         }
+    }
+
+    pub(crate) fn with_disconnect_wake(mut self, wake: SyncSender<()>) -> Self {
+        self.disconnect_wake = Some(wake);
+        self
+    }
+
+    pub(crate) fn retire_disconnected(&mut self) -> bool {
+        if self
+            .disconnected
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            self.reset();
+            return true;
+        }
+        false
     }
 
     pub fn request(
@@ -84,6 +109,10 @@ impl SystemStatusClient {
             return Err("status-stdout");
         };
         let (sender, receiver) = mpsc::channel();
+        // Retired readers can finish after a new connection starts.
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let reader_disconnected = Arc::clone(&disconnected);
+        let wake = self.disconnect_wake.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(output).lines() {
                 let Ok(line) = line else { break };
@@ -94,10 +123,16 @@ impl SystemStatusClient {
                     break;
                 }
             }
+            drop(sender);
+            reader_disconnected.store(true, Ordering::Release);
+            if let Some(wake) = wake {
+                let _ = wake.try_send(());
+            }
         });
         self.child = Some(child);
         self.input = Some(input);
         self.responses = Some(receiver);
+        self.disconnected = Some(disconnected);
         match self.send(&SystemStatusHostRequest::Handshake, timeout)? {
             SystemStatusHostResponse::Handshake {
                 protocol_major: 1,
@@ -123,7 +158,13 @@ impl SystemStatusClient {
     ) -> Result<SystemStatusHostResponse, &'static str> {
         request.validate().map_err(|_| "status-request-invalid")?;
         let input = self.input.as_mut().ok_or("status-input-unavailable")?;
-        serde_json::to_writer(&mut *input, request).map_err(|_| "status-request-serialize")?;
+        serde_json::to_writer(&mut *input, request).map_err(|error| {
+            if error.is_io() {
+                "status-request-write"
+            } else {
+                "status-request-serialize"
+            }
+        })?;
         input
             .write_all(b"\n")
             .and_then(|()| input.flush())
@@ -132,10 +173,14 @@ impl SystemStatusClient {
             .as_ref()
             .ok_or("status-response-unavailable")?
             .recv_timeout(timeout)
-            .map_err(|_| "status-response-timeout")
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => "status-response-timeout",
+                mpsc::RecvTimeoutError::Disconnected => "status-response-unavailable",
+            })
     }
 
     fn reset(&mut self) {
+        self.disconnected.take();
         self.input.take();
         self.responses.take();
         if let Some(mut child) = self.child.take() {
@@ -240,7 +285,9 @@ mod tests {
         let executable = std::env::var_os("SUPERDESKTOP_TEST_STATUS_HOST")
             .map(PathBuf::from)
             .expect("path to system-status-host.exe");
-        let mut client = SystemStatusClient::with_executable(executable);
+        let (wake, activity) = mpsc::sync_channel(1);
+        let mut client = SystemStatusClient::with_executable(executable)
+            .with_disconnect_wake(wake);
         let request = SystemStatusHostRequest::Snapshot;
         let timeout = Duration::from_secs(3);
         assert!(matches!(
@@ -251,13 +298,21 @@ mod tests {
         let retired = child.id();
         child.kill().expect("terminate the fixture host");
         child.wait().expect("collect the fixture host");
-        assert!(client.request(&request, timeout).is_err());
+        activity.recv_timeout(timeout).expect("signal the fixture host pipe close");
+        assert!(client.retire_disconnected());
         assert!(client.child.is_none());
+        assert!(!client.retire_disconnected());
         assert!(matches!(
             client.request(&request, timeout),
             Ok(SystemStatusHostResponse::Snapshot(_))
         ));
         assert_ne!(client.child.as_ref().unwrap().id(), retired);
+        assert!(!client.retire_disconnected());
+
+        let child = client.child.as_mut().expect("the replacement host");
+        child.kill().expect("terminate the replacement host");
+        child.wait().expect("collect the replacement host");
+        assert_eq!(client.request(&request, timeout), Err("status-request-write"));
     }
 
     fn snapshot(host: u64, generation: u64) -> SystemStatusSnapshot {
