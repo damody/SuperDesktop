@@ -370,6 +370,36 @@ pub fn launch_desktop_application(path: &Path) -> Result<AssociationAdmission, D
     launch_association_with_show(path, SW_SHOWNORMAL, true)
 }
 
+pub fn is_taskbar_file_drop_application(path: &Path) -> bool {
+    is_desktop_executable_path(path)
+        && !path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
+        && !path.components().any(|part| part.as_os_str().eq_ignore_ascii_case("WindowsApps"))
+}
+
+pub fn is_taskbar_file_manager(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        name.eq_ignore_ascii_case("explorer.exe") || name.eq_ignore_ascii_case("SuperExplorer.exe")
+    })
+}
+
+pub fn launch_desktop_application_with_paths(
+    executable: &Path,
+    paths: &[PathBuf],
+) -> Result<AssociationAdmission, DesktopPlatformError> {
+    if !is_taskbar_file_drop_application(executable) || !executable.is_file()
+        || paths.is_empty() || paths.iter().any(|path| !path.is_absolute())
+    {
+        return Ok(AssociationAdmission::ValidationFailed);
+    }
+    let mut command = std::process::Command::new(executable);
+    command.args(paths);
+    if let Some(directory) = executable.parent() {
+        command.current_dir(directory);
+    }
+    command.spawn().map_err(|error| DesktopPlatformError::Association(error.to_string()))?;
+    Ok(AssociationAdmission::Launched)
+}
+
 fn launch_association_with_show(
     path: &Path,
     show: SHOW_WINDOW_CMD,

@@ -1792,6 +1792,29 @@ fn open_pinned_application(application: &str, executor: &gpui::BackgroundExecuto
     }).detach();
 }
 
+#[cfg(windows)]
+fn open_dropped_task_paths(executable: &Path, paths: &[PathBuf]) {
+    use platform_win::common::desktop::{
+        AssociationAdmission, is_taskbar_file_manager, launch_desktop_application_with_paths,
+    };
+
+    if is_taskbar_file_manager(executable) {
+        for path in paths.iter().filter(|path| path.is_absolute() && path.is_dir()) {
+            launch_superexplorer_at(Some(path));
+        }
+        return;
+    }
+    let launched = matches!(
+        launch_desktop_application_with_paths(executable, paths),
+        Ok(AssociationAdmission::Launched)
+    );
+    trace_action(if launched {
+        "task:file-drop-launched"
+    } else {
+        "task:file-drop-launch-rejected"
+    });
+}
+
 fn show_desktop_observation(
     window: platform_win::common::taskbar::OwnedTaskWindow,
 ) -> ShowDesktopObservation {
@@ -6180,6 +6203,16 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     })
                                     .detach();
                             }),
+                            #[cfg(windows)]
+                            open_task_files: Some(Rc::new(move |executable, paths, app| {
+                                let executable = PathBuf::from(executable);
+                                let paths = paths.to_vec();
+                                app.background_executor().spawn(async move {
+                                    open_dropped_task_paths(&executable, &paths);
+                                }).detach();
+                            })),
+                            #[cfg(not(windows))]
+                            open_task_files: None,
                             task_hover: Rc::new(move |stable_id, hovered, app| {
                                 if !previews_enabled_for_hover || pinned_application(stable_id).is_some() {
                                     return;

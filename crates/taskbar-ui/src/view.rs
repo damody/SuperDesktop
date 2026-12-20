@@ -291,6 +291,7 @@ pub struct TaskbarView {
 }
 
 pub type TaskCallback = Rc<dyn Fn(&str, &mut App)>;
+pub type TaskFileDropCallback = Rc<dyn Fn(&str, &[std::path::PathBuf], &mut App)>;
 pub type TaskPrimaryCallback = Rc<dyn Fn(&str, bool, bool, &mut App)>;
 pub type TaskHoverCallback = Rc<dyn Fn(&str, bool, &mut App)>;
 pub type NotificationCallback = Rc<dyn Fn(&IconKey, NotificationEventKind)>;
@@ -366,6 +367,7 @@ pub struct TaskbarCallbacks {
     pub task_view: Rc<dyn Fn(&mut App)>,
     pub task: TaskPrimaryCallback,
     pub launch_task: TaskCallback,
+    pub open_task_files: Option<TaskFileDropCallback>,
     pub task_hover: TaskHoverCallback,
     pub task_context: TaskCallback,
     pub reorder_pin: Option<TaskbarPinReorderCallback>,
@@ -418,6 +420,7 @@ impl Render for TaskbarView {
             .callbacks
             .as_ref()
             .map(|value| Rc::clone(&value.launch_task));
+        let open_task_files = self.callbacks.as_ref().and_then(|value| value.open_task_files.clone());
         let task_hover_callback = self
             .callbacks
             .as_ref()
@@ -528,6 +531,15 @@ impl Render for TaskbarView {
             .role(gpui::Role::List)
             .aria_label(self.accessible_root_name.clone())
             .tab_index(0)
+            .when(open_task_files.is_some(), |element| {
+                element
+                    .on_drag_move::<gpui::ExternalPaths>(|event, _, cx| {
+                        event.drag(cx).set_negotiated_effect(gpui::ExternalDropEffect::None);
+                    })
+                    .on_drop(|paths: &gpui::ExternalPaths, _, _| {
+                        paths.set_negotiated_effect(gpui::ExternalDropEffect::None);
+                    })
+            })
             .when_some(keyboard_focus, |element, focus| element.track_focus(&focus))
             .on_mouse_up(gpui::MouseButton::Right, move |event, _, cx| {
                 if let Some(callback) = &taskbar_context_callback {
@@ -847,6 +859,10 @@ impl Render for TaskbarView {
                         let stable_id = task.stable_id.clone();
                         let launch_task = launch_task.clone();
                         let launch_target = task.launch_target.clone();
+                        #[cfg(windows)]
+                        let file_drop = launch_target.clone().filter(|path| {
+                            platform_win::common::desktop::is_taskbar_file_drop_application(std::path::Path::new(path))
+                        }).zip(open_task_files.clone());
                         let context_stable_id = stable_id.clone();
                         let key_context_stable_id = stable_id.clone();
                         let hover_stable_id = stable_id.clone();
@@ -993,6 +1009,23 @@ impl Render for TaskbarView {
                                             callback(&hover_stable_id, hovered, cx);
                                         }
                                     })
+                            })
+                            .map(|element| {
+                                #[cfg(windows)]
+                                let element = element.when_some(file_drop.filter(|_| available), |element, (target, open)| {
+                                    element
+                                        .on_drag_move::<gpui::ExternalPaths>(|event, _, cx| {
+                                            if event.bounds.contains(&event.event.position) {
+                                                let _ = accept_task_file_drop(event.drag(cx));
+                                            }
+                                        })
+                                        .on_drop(move |paths: &gpui::ExternalPaths, _, cx| {
+                                            if accept_task_file_drop(paths) {
+                                                open(&target, paths.paths(), cx);
+                                            }
+                                        })
+                                });
+                                element
                             })
                             .when_some(pin_target, |element, (application, reorder)| {
                                 let source = TaskbarPinDrag {
@@ -1460,8 +1493,46 @@ impl Render for TaskbarView {
     }
 }
 
+#[cfg(windows)]
+fn accept_task_file_drop(paths: &gpui::ExternalPaths) -> bool {
+    let metadata = paths.drop_metadata();
+    // The target opens the original paths. Reporting Move lets a native source remove them.
+    let accepted = metadata.allowed.copy && !metadata.right_button
+        && !paths.paths().is_empty() && paths.paths().iter().all(|path| path.is_absolute());
+    paths.set_negotiated_effect(if accepted {
+        gpui::ExternalDropEffect::Copy
+    } else {
+        gpui::ExternalDropEffect::None
+    });
+    accepted
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn task_file_drop_requires_copy_and_real_paths() {
+        use gpui::{ExternalDropEffect, ExternalDropEffects, ExternalDropMetadata, ExternalPaths};
+        use std::path::PathBuf;
+
+        let metadata = ExternalDropMetadata {
+            allowed: ExternalDropEffects { copy: true, move_item: true, link: false },
+            negotiated: ExternalDropEffect::Move,
+            ..Default::default()
+        };
+        let paths = ExternalPaths::with_metadata([PathBuf::from(r"C:\資料\file name.txt")].into_iter().collect(), metadata);
+        assert!(super::accept_task_file_drop(&paths));
+        assert_eq!(paths.drop_metadata().negotiated, ExternalDropEffect::Copy);
+
+        paths.update_drop_metadata(ExternalDropMetadata {
+            allowed: ExternalDropEffects { copy: false, ..metadata.allowed },
+            ..metadata
+        });
+        assert!(!super::accept_task_file_drop(&paths));
+        assert_eq!(paths.drop_metadata().negotiated, ExternalDropEffect::None);
+        assert!(!super::accept_task_file_drop(&ExternalPaths::with_metadata(Default::default(), metadata)));
+    }
+
     use super::{
         CLOCK_CONTROL_WIDTH, SHOW_DESKTOP_CORNER_WIDTH, TaskbarChromeTokens,
         adaptive_labeled_task_width, bc7_render_image, clock_accessible_label,

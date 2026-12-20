@@ -215,6 +215,7 @@ pub(super) fn main() -> ExitCode {
                     trace(&task_log, format_args!("task {id} {active} {minimized}"));
                 }),
                 launch_task: Rc::new(|_, _| {}),
+                open_task_files: None,
                 task_hover: Rc::new(|_, _, _| {}),
                 task_context: Rc::new(move |id, _| {
                     trace(&context_log, format_args!("task context {id}"))
