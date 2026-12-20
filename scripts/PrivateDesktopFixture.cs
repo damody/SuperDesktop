@@ -421,7 +421,10 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
             }
             return true;
         }, IntPtr.Zero))
-            throw new Win32Exception();
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (error != 0) throw new Win32Exception(error);
+        }
         if (candidates > 1) throw new InvalidOperationException("Expected one private application window.");
         return result;
     }

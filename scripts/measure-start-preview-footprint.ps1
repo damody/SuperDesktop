@@ -1,0 +1,113 @@
+#Requires -Version 7.0
+param(
+    [Parameter(Mandatory)][string]$SuperDesktopExecutable,
+    [Parameter(Mandatory)][string]$WinRustTopbarExecutable,
+    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('start-preview-footprint-' + [Guid]::NewGuid().ToString('N')))
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$desktopExe = (Get-Item -LiteralPath $SuperDesktopExecutable).FullName
+$topbarExe = (Get-Item -LiteralPath $WinRustTopbarExecutable).FullName
+$root = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
+if (-not ('SuperDesktopPrivatePreview' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot 'PrivateDesktopFixture.cs')
+}
+
+function Wait-ForStartWindow($Preview, [string]$Product) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $window = $Preview.ApplicationWindowHandle($Preview.Id)
+        if ($window -ne [IntPtr]::Zero) { return $window }
+        if ($Preview.WaitForExit(25)) { throw "$Product exited before showing Start with code $($Preview.ExitCode)." }
+    } while ($clock.ElapsedMilliseconds -lt 15000)
+    throw "$Product did not show its Start preview within 15 seconds."
+}
+
+function Measure-Phase($Preview, [string]$RunDirectory, [string]$Phase, [IntPtr]$StartWindow) {
+    $data = & (Join-Path $PSScriptRoot 'measure-desktop-process-tree.ps1') `
+        -RootProcessId $Preview.Id -Scenario $Phase -Samples 12 -IntervalMs 500
+    $data | Set-Content -LiteralPath (Join-Path $RunDirectory "$Phase.json")
+    if ($Preview.ApplicationWindowHandle($Preview.Id) -ne $StartWindow) {
+        throw "The Start window changed while measuring $Phase."
+    }
+    $sample = $data | ConvertFrom-Json -AsHashtable
+    [ordered]@{
+        phase = $Phase
+        meanCpuPercentOfOneCore = $sample.meanCpuPercentOfOneCore
+        p95PrivateMiB = [Math]::Round($sample.p95PrivateBytes / 1MB, 2)
+        p95WorkingSetMiB = [Math]::Round($sample.p95WorkingSetBytes / 1MB, 2)
+        peakProcessCount = $sample.peakProcessCount
+        metricsByProcessName = $sample.metricsByProcessName
+    }
+}
+
+$order = @('superdesktop', 'winrust', 'winrust', 'superdesktop')
+$runs = @(
+    for ($index = 0; $index -lt $order.Count; $index++) {
+        $product = $order[$index]
+        $directory = (New-Item -ItemType Directory -Path (Join-Path $root "$($index + 1)-$product")).FullName
+        $environment = [Collections.Generic.Dictionary[string,string]]::new()
+        $environment.Add('LOCALAPPDATA', $directory)
+        $environment.Add('APPDATA', $directory)
+        $environment.Add('OXID_PREVIEW_SHOT', $null)
+        $environment.Add('OXID_PREVIEW_TYPE', $null)
+        $environment.Add('SUPERDESKTOP_VERIFICATION_SURFACE', $null)
+        $environment.Add('SUPERDESKTOP_VERIFICATION_STATE_MATRIX', $null)
+        $environment.Add('SUPERDESKTOP_VERIFICATION_NOTIFYICON_COMPAT', $null)
+        $environment.Add('SUPERDESKTOP_ACTION_TRACE', $null)
+        if ($product -eq 'superdesktop') {
+            $settings = New-Item -ItemType Directory -Path (Join-Path $directory 'SuperDesktop')
+            @{
+                schema_version = 1
+                taskbar = @{ alignment = 'left'; keep_windows_desktop_in_preview = $true; all_monitors = $false }
+            } |
+                ConvertTo-Json | Set-Content -LiteralPath (Join-Path $settings.FullName 'settings.json')
+            $preview = [SuperDesktopPrivatePreview]::Start($desktopExe, (Split-Path -Parent $desktopExe), 35000, $environment)
+        } else {
+            $preview = $null
+        }
+
+        $startupFailures = [Collections.Generic.List[string]]::new()
+        try {
+            $closed = $null
+            if ($product -eq 'superdesktop') {
+                if ($preview.WaitForExit(5000)) { throw 'SuperDesktop exited during warmup.' }
+                $closed = Measure-Phase $preview $directory 'taskbar-start-closed' ([IntPtr]::Zero)
+                [void]$preview.ClickStart()
+                $startWindow = Wait-ForStartWindow $preview $product
+                if ($preview.WaitForExit(5000)) { throw 'SuperDesktop exited during Start warmup.' }
+            } else {
+                for ($attempt = 1; $attempt -le 3; $attempt++) {
+                    $preview = [SuperDesktopPrivatePreview]::StartWithArguments($topbarExe, (Split-Path -Parent $topbarExe), '--preview start', $environment)
+                    try {
+                        $startWindow = Wait-ForStartWindow $preview $product
+                        if ($preview.WaitForExit(5000)) { throw "WinRust exited during Start warmup with code $($preview.ExitCode)." }
+                        break
+                    } catch {
+                        $startupFailures.Add($_.Exception.Message)
+                        $startupFailures | Set-Content -LiteralPath (Join-Path $directory 'startup-failures.txt')
+                        $preview.Dispose()
+                        $preview = $null
+                        if ($attempt -eq 3) { throw }
+                    }
+                }
+            }
+            $phase = if ($product -eq 'superdesktop') { 'taskbar-start-open' } else { 'standalone-start-open' }
+            $open = Measure-Phase $preview $directory $phase $startWindow
+            if ($product -eq 'superdesktop' -and (!$preview.WaitForExit(35000) -or $preview.ExitCode -ne 0)) {
+                throw 'SuperDesktop did not exit normally.'
+            }
+            [ordered]@{ product = $product; startClosed = $closed; startOpen = $open; startupFailures = $startupFailures.ToArray() }
+        } finally {
+            if ($preview) { $preview.Dispose() }
+        }
+    }
+)
+
+[ordered]@{
+    scope = 'Private Windows desktops. SuperDesktop taskbar with and without Start. WinRust standalone Start preview only.'
+    superDesktopSha256 = (Get-FileHash -LiteralPath $desktopExe -Algorithm SHA256).Hash
+    winRustTopbarSha256 = (Get-FileHash -LiteralPath $topbarExe -Algorithm SHA256).Hash
+    runs = $runs
+} | ConvertTo-Json -Depth 8 | Tee-Object -FilePath (Join-Path $root 'comparison.json')

@@ -164,6 +164,35 @@ desktop with seeded task data. It opens Start ten times and checks the gap to
 the taskbar on the selected side. AppBar registration and screen presentation
 are outside this check. Use the default hidden fixture for latency comparisons.
 
+### Start preview process footprint on Windows 11
+
+Build WinRust `topbar.exe` with `cargo build --locked --release -p topbar` from
+the upstream release tag you want to test. Run the following with that binary
+and the SuperDesktop release with its adjacent provider executables:
+
+```powershell
+pwsh -File scripts/measure-start-preview-footprint.ps1 `
+  -SuperDesktopExecutable <path-to-superdesktop-app.exe> `
+  -WinRustTopbarExecutable <path-to-topbar.exe> `
+  -OutputDirectory <new-output-directory>
+```
+
+The runs alternate product order and use private, non-interactive Windows
+desktops. SuperDesktop starts its taskbar and provider processes. The harness
+measures it with Start closed, then clicks its Start button and measures it
+with Start open. WinRust runs its upstream `--preview start` mode, which opens
+only the Start panel. Both use fresh local settings and the same machine-wide
+Start menu shortcuts. Each measurement starts after five seconds of warmup.
+The harness saves the measured executable hashes, overall and per-process
+counters, and individual samples.
+
+Use the closed and open SuperDesktop samples to inspect the additional
+footprint of opening Start. The standalone WinRust panel sample describes its
+preview process. A whole-shell ratio requires both programs running with a
+taskbar and equivalent providers, desktop ownership, and indexing state in an
+isolated Windows session. The preview does not issue a file search or measure
+click-to-display latency.
+
 ### Matched release preview on 2026-12-20
 
 Windows 11 build 26300, 32 logical processors. The earlier Start benchmark
