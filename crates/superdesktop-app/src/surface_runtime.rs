@@ -2914,6 +2914,7 @@ struct LiveTaskbar {
     handle: gpui::WindowHandle<TaskbarView>,
     auto_hide: Option<TaskbarAutoHideRuntime>,
     start: Rc<RefCell<Option<gpui::WindowHandle<StartView>>>>,
+    task_view: Rc<RefCell<Option<gpui::WindowHandle<TaskViewSurface>>>>,
     show_desktop: Rc<RefCell<ShowDesktopSession>>,
     task_preview: TaskFlyoutSlot,
     hover_preview: Rc<RefCell<HoverPreviewController>>,
@@ -2971,31 +2972,72 @@ impl LiveTaskbar {
     }
 }
 
+fn taskbar_panel_callback<T>(
+    app: &mut App,
+    taskbars: &[LiveTaskbar],
+    primary_monitor: Option<&str>,
+    is_open: impl Fn(&LiveTaskbar) -> bool,
+    callback: impl Fn(&TaskbarCallbacks) -> T,
+) -> Option<T> {
+    let attached = || taskbars.iter().filter(|surface| surface.is_attached());
+    let closed = || attached().filter(|surface| !is_open(surface));
+    let is_primary = |surface: &LiveTaskbar| primary_monitor == Some(surface.monitor_name.as_str());
+    attached()
+        .filter(|surface| is_open(surface))
+        .chain(closed().filter(|surface| is_primary(surface)))
+        .chain(closed().filter(|surface| !is_primary(surface)))
+        .find_map(|surface| {
+            surface
+                .handle
+                .update(app, |view, _, _| view.callbacks.as_ref().map(&callback))
+                .ok()
+                .flatten()
+        })
+}
+
 fn invoke_taskbar_launcher(
     app: &mut App,
     taskbars: &[LiveTaskbar],
     primary_monitor: Option<&str>,
     invocation: LauncherInvocation,
 ) -> bool {
-    // A global shortcut should act on the launcher already open on any live display.
-    let attached = || taskbars.iter().filter(|surface| surface.is_attached());
-    let closed = || attached().filter(|surface| surface.start.borrow().is_none());
-    let is_primary = |surface: &LiveTaskbar| primary_monitor == Some(surface.monitor_name.as_str());
-    let callback = attached()
-        .filter(|surface| surface.start.borrow().is_some())
-        .chain(closed().filter(|surface| is_primary(surface)))
-        .chain(closed().filter(|surface| !is_primary(surface)))
-        .find_map(|surface| {
-            surface
-                .handle
-                .update(app, |view, _, _| {
-                    view.callbacks.as_ref().map(|callbacks| Rc::clone(&callbacks.start))
-                })
-                .ok()
-                .flatten()
-        });
+    let callback = taskbar_panel_callback(
+        app, taskbars, primary_monitor,
+        |surface| surface.start.borrow().is_some(),
+        |callbacks| Rc::clone(&callbacks.start),
+    );
     if let Some(callback) = callback {
         callback(invocation, app);
+        true
+    } else {
+        false
+    }
+}
+
+fn invoke_taskbar_task_view(app: &mut App, taskbars: &[LiveTaskbar], primary_monitor: Option<&str>) -> bool {
+    let callback = taskbar_panel_callback(
+        app, taskbars, primary_monitor,
+        |surface| surface.task_view.borrow().is_some(),
+        |callbacks| Rc::clone(&callbacks.task_view),
+    );
+    if let Some(callback) = callback {
+        callback(app);
+        true
+    } else {
+        false
+    }
+}
+
+fn invoke_taskbar_system_flyout(
+    app: &mut App, taskbars: &[LiveTaskbar], primary_monitor: Option<&str>, kind: SystemFlyoutKind,
+) -> bool {
+    let callback = taskbar_panel_callback(
+        app, taskbars, primary_monitor,
+        |surface| surface.system_flyout.borrow().is_some(),
+        |callbacks| Rc::clone(&callbacks.system_flyout),
+    );
+    if let Some(callback) = callback {
+        callback(kind, app);
         true
     } else {
         false
@@ -3149,6 +3191,28 @@ fn verify_discovered_taskbar(
         return Err("the reattached taskbar could not open Start again");
     }
     open_start(LauncherInvocation::ToggleStart, app);
+    if !invoke_taskbar_task_view(app, &live, new_primary)
+        || surface.task_view.borrow().is_none()
+        || live[0].task_view.borrow().is_some()
+        || !invoke_taskbar_task_view(app, &live, old_primary)
+        || surface.task_view.borrow().is_some()
+        || live[0].task_view.borrow().is_some()
+    {
+        return Err("task view did not open on the new primary display and close on the same display");
+    }
+    trace_action("taskbar:task-view-primary-switch-verified");
+    for kind in [SystemFlyoutKind::Calendar, SystemFlyoutKind::NetworkPower] {
+        if !invoke_taskbar_system_flyout(app, &live, new_primary, kind)
+            || !surface.system_flyout.borrow().as_ref().is_some_and(|(open, _)| *open == kind)
+            || live[0].system_flyout.borrow().is_some()
+            || !invoke_taskbar_system_flyout(app, &live, old_primary, kind)
+            || surface.system_flyout.borrow().is_some()
+            || live[0].system_flyout.borrow().is_some()
+        {
+            return Err("system flyout did not open on the new primary display and close on the same display");
+        }
+    }
+    trace_action("taskbar:system-flyout-primary-switch-verified");
     trace_action("taskbar:detached-launcher-verification-complete");
     trace_action("taskbar:monitor-discovery-verification-complete");
     Ok(())
@@ -7029,6 +7093,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let detached_start = Rc::clone(&start_window);
                 let detached_system_flyout = Rc::clone(&system_flyout_window);
                 let detached_task_preview = Rc::clone(&flyout_window);
+                let detached_task_view = Rc::clone(&task_view_window);
                 let dismiss_popups = Box::new(move |app: &mut App| {
                     let start = detached_start.borrow_mut().take();
                     if let Some(start) = start {
@@ -7043,7 +7108,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     let other_popups: [Option<gpui::AnyWindowHandle>; 6] = [
                         detached_task_preview.borrow_mut().take().map(|preview| preview.handle.into()),
                         jump_list_window.borrow_mut().take().map(Into::into),
-                        task_view_window.borrow_mut().take().map(Into::into),
+                        detached_task_view.borrow_mut().take().map(Into::into),
                         notification_overflow_window.borrow_mut().take().map(Into::into),
                         detached_system_flyout.borrow_mut().take().map(|(_, window)| window.into()),
                         system_context_window.borrow_mut().take().map(|(_, _, window)| window.into()),
@@ -7058,6 +7123,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     handle: taskbar,
                     auto_hide,
                     start: start_window,
+                    task_view: task_view_window,
                     show_desktop: Rc::clone(&show_desktop_session),
                     task_preview: flyout_window,
                     hover_preview: live_hover_preview,
@@ -7975,42 +8041,22 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                             }
                                         }
                                         ShellHotkeyAction::OpenTaskView => {
-                                            let callback = taskbars.iter().filter(|surface| surface.is_attached()).find_map(|surface| {
-                                                surface.handle
-                                                    .update(app, |view, _, _| {
-                                                        view.callbacks.as_ref().map(|callbacks| {
-                                                            Rc::clone(&callbacks.task_view)
-                                                        })
-                                                    })
-                                                    .ok()
-                                                    .flatten()
-                                            });
-                                            if let Some(callback) = callback {
-                                                callback(app);
+                                            let primary = primary_taskbar_monitor(&task_monitors)
+                                                .map(|monitor| monitor.device_name.as_str());
+                                            if invoke_taskbar_task_view(app, &taskbars, primary) {
                                                 trace_action("shell-hotkey:task-view");
                                             }
                                         }
                                         ShellHotkeyAction::OpenNetworkPower
                                         | ShellHotkeyAction::OpenNotifications => {
-                                            let callback = taskbars.iter().filter(|surface| surface.is_attached()).find_map(|surface| {
-                                                surface.handle
-                                                    .update(app, |view, _, _| {
-                                                        view.callbacks.as_ref().map(|callbacks| {
-                                                            Rc::clone(&callbacks.system_flyout)
-                                                        })
-                                                    })
-                                                    .ok()
-                                                    .flatten()
-                                            });
-                                            if let Some(callback) = callback {
-                                                let kind = if action
-                                                    == ShellHotkeyAction::OpenNetworkPower
-                                                {
-                                                    SystemFlyoutKind::NetworkPower
-                                                } else {
-                                                    SystemFlyoutKind::Calendar
-                                                };
-                                                callback(kind, app);
+                                            let primary = primary_taskbar_monitor(&task_monitors)
+                                                .map(|monitor| monitor.device_name.as_str());
+                                            let kind = if action == ShellHotkeyAction::OpenNetworkPower {
+                                                SystemFlyoutKind::NetworkPower
+                                            } else {
+                                                SystemFlyoutKind::Calendar
+                                            };
+                                            if invoke_taskbar_system_flyout(app, &taskbars, primary, kind) {
                                                 trace_action("shell-hotkey:system-flyout");
                                             }
                                         }
