@@ -5,6 +5,8 @@ param(
     [ValidateSet('bottom', 'top')]
     [string]$TaskbarEdge = 'bottom',
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ("superdesktop-start-button-" + [Guid]::NewGuid().ToString('N'))),
+    [ValidateRange(0, 8000)]
+    [int]$IdleWarmupMilliseconds = 0,
     [switch]$RequireWarmCatalog,
     [switch]$IconFixture,
     [switch]$RequireWarmIcons
@@ -66,6 +68,9 @@ $samples = [Collections.Generic.List[object]]::new()
 $preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), 30000, $environment)
 try {
     [void](Wait-TraceEvents ' taskbar:owned-surfaces:1$' 1 5000)
+    if ($IdleWarmupMilliseconds -gt 0 -and $preview.WaitForExit($IdleWarmupMilliseconds)) {
+        throw "Private preview exited during the idle warmup. See $trace."
+    }
     for ($index = 1; $index -le 10; $index++) {
         $clickedAt = $preview.ClickStart()
         $draws = @(Wait-TraceEvents '^(\d+) start:first-draw-us:(\d+)$' $index)
@@ -113,6 +118,7 @@ if ($RequireWarmIcons -and (!$warmPaintsWithIcons -or $iconCounts[0] -ne 0)) {
 $result = [ordered]@{
     scenario = 'Posted mouse release on the real Start button to first GPUI draw on a private Windows desktop'
     taskbarEdge = $TaskbarEdge
+    idleWarmupMs = $IdleWarmupMilliseconds
     firstOpenMs = $samples[0].releaseToFirstDrawMs
     warmMedianMs = $warm[4]
     warmMaximumMs = $warm[-1]
