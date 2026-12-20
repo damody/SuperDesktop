@@ -40,6 +40,10 @@ pub fn encode_bc7(icon: &IconData) -> Option<Bc7Icon> {
     None
 }
 
+pub fn with_shell_icon_apartment<T>(load: impl FnOnce() -> T) -> T {
+    load()
+}
+
 /// Icon for a filesystem item: `.desktop` files use their `Icon=`, folders
 /// and files use the theme's place/MIME icons.
 pub fn shell_icon_for_path(path: &Path, edge: u32) -> Option<IconData> {

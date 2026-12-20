@@ -1967,10 +1967,12 @@ impl StartView {
                 cx.spawn(async move |this, cx| {
                     let icons = executor
                         .spawn(async move {
-                            pending
-                                .into_iter()
-                                .map(|(id, application, source)| (id, application, source.load()))
-                                .collect::<Vec<_>>()
+                            platform_win::common::icon::with_shell_icon_apartment(|| {
+                                pending
+                                    .into_iter()
+                                    .map(|(id, application, source)| (id, application, source.load()))
+                                    .collect::<Vec<_>>()
+                            })
                         })
                         .await;
                     // Let a finished application batch warm the next menu even if this one closed.

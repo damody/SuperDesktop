@@ -106,23 +106,35 @@ pub fn encode_bc7(icon: &IconData) -> Option<Bc7Icon> {
     })
 }
 
-/// Gets the Shell-owned icon for a filesystem item and returns owned pixels.
-pub fn shell_icon_for_path(path: &Path, edge: u32) -> Option<IconData> {
-    struct ShellIconApartment(bool);
-    impl Drop for ShellIconApartment {
-        fn drop(&mut self) {
-            if self.0 {
-                // SAFETY: This call balances successful COM initialization on this thread.
-                unsafe { CoUninitialize() };
-            }
+struct ShellIconApartment(bool);
+
+impl ShellIconApartment {
+    fn enter() -> Option<Self> {
+        // SAFETY: The apartment is used and released on the calling thread.
+        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        (initialized.is_ok() || initialized == RPC_E_CHANGED_MODE)
+            .then_some(Self(initialized.is_ok()))
+    }
+}
+
+impl Drop for ShellIconApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: This call balances successful COM initialization on this thread.
+            unsafe { CoUninitialize() };
         }
     }
-    // SAFETY: The apartment is used and released within this synchronous lookup.
-    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    if initialized.is_err() && initialized != RPC_E_CHANGED_MODE {
-        return None;
-    }
-    let _apartment = ShellIconApartment(initialized.is_ok());
+}
+
+/// Retains the calling thread's Shell apartment across a synchronous icon batch.
+pub fn with_shell_icon_apartment<T>(load: impl FnOnce() -> T) -> T {
+    let _apartment = ShellIconApartment::enter();
+    load()
+}
+
+/// Gets the Shell-owned icon for a filesystem item and returns owned pixels.
+pub fn shell_icon_for_path(path: &Path, edge: u32) -> Option<IconData> {
+    let _apartment = ShellIconApartment::enter()?;
     let edge = edge.clamp(1, MAX_ICON_EDGE);
     let wide = shell_compatible_path(path);
     for flags in [
