@@ -1,0 +1,138 @@
+#Requires -Version 7.0
+param(
+    [Parameter(Mandatory)][string]$Executable,
+    [Parameter(Mandatory)][string]$SuperExplorerExecutable,
+    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-folder-handoff-' + [Guid]::NewGuid().ToString('N')))
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$exe = (Get-Item -LiteralPath $Executable).FullName
+$explorerSource = (Get-Item -LiteralPath $SuperExplorerExecutable).FullName
+$root = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
+$explorer = Join-Path $root 'SuperExplorer.exe'
+Copy-Item -LiteralPath $explorerSource -Destination $explorer
+$profile = (New-Item -ItemType Directory -Path (Join-Path $root '隔離 & [設定檔]')).FullName
+$settings = (New-Item -ItemType Directory -Path (Join-Path $profile 'SuperDesktop')).FullName
+$trace = Join-Path $root 'start.log'
+$cases = @(
+    @{ label = '下載'; directory = 'Downloads'; proof = '下載確認 å' },
+    @{ label = '專案 å & [文件]'; directory = 'Documents/專案 å & [文件]'; proof = '專案確認 😀' }
+)
+foreach ($case in $cases) {
+    $folder = (New-Item -ItemType Directory -Path (Join-Path $profile $case.directory)).FullName
+    Set-Content -LiteralPath (Join-Path $folder $case.proof) -Value 'Folder handoff fixture'
+}
+@{
+    schema_version = 1
+    taskbar = @{ alignment = 'left'; all_monitors = $false; keep_windows_desktop_in_preview = $true }
+} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $settings 'settings.json')
+
+if (-not ('SuperDesktopPrivatePreview' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot 'PrivateDesktopFixture.cs')
+}
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$environment = [Collections.Generic.Dictionary[string,string]]::new()
+foreach ($name in @('USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'ProgramData')) {
+    $environment.Add($name, $profile)
+}
+$environment.Add('SUPERDESKTOP_LOCALE', 'zh-TW')
+$environment.Add('SUPERDESKTOP_VERIFICATION_SURFACE', $null)
+$environment.Add('SUPERDESKTOP_VERIFICATION_STATE_MATRIX', $null)
+$environment.Add('SUPERDESKTOP_ACTION_TRACE', $trace)
+$environment.Add('SUPEREXPLORER_PATH', $explorer)
+$environment.Add('EXPLORER_LOG_DIR', (Join-Path $root 'explorer-logs'))
+$environment.Add('EXPLORER_AUTO_CLOSE_MS', '9000')
+
+function Wait-For([scriptblock]$Condition, [string]$Failure) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $result = & $Condition
+        if ($result) { return $result }
+        Start-Sleep -Milliseconds 50
+    } while ($clock.ElapsedMilliseconds -lt 7000)
+    throw "$Failure See $trace."
+}
+
+function Test-Trace([string]$Pattern, [int]$Count = 1) {
+    (Test-Path -LiteralPath $trace) -and @(Select-String -LiteralPath $trace -Pattern $Pattern).Count -ge $Count
+}
+
+function Find-VisibleItem([IntPtr]$Window, [string]$Label, [switch]$FileRow) {
+    if ($Window -eq [IntPtr]::Zero) { return }
+    $rootElement = [Windows.Automation.AutomationElement]::FromHandle($Window)
+    $automation = [Windows.Automation.AutomationElement]
+    $condition = if ($FileRow) {
+        [Windows.Automation.PropertyCondition]::new($automation::ControlTypeProperty, [Windows.Automation.ControlType]::ListItem)
+    } else {
+        [Windows.Automation.PropertyCondition]::new($automation::NameProperty, $Label)
+    }
+    foreach ($element in $rootElement.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) {
+        $name = $element.Current.Name
+        if ($FileRow -and $name -cne $Label -and !$name.StartsWith("$Label ", [StringComparison]::Ordinal)) {
+            continue
+        }
+        $bounds = $element.Current.BoundingRectangle
+        if ($bounds.Width -gt 0 -and $bounds.Height -gt 0 -and !$element.Current.IsOffscreen) {
+            return $bounds
+        }
+    }
+}
+
+$children = [Collections.Generic.List[Diagnostics.Process]]::new()
+$seen = [Collections.Generic.HashSet[int]]::new()
+$checks = [Collections.Generic.List[object]]::new()
+$preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), 23000, $environment)
+try {
+    $null = Wait-For { Test-Trace ' taskbar:owned-surfaces:1$' } 'The private taskbar was not ready.'
+    for ($index = 0; $index -lt $cases.Count; $index++) {
+        $case = $cases[$index]
+        [void]$preview.ClickStart()
+        $null = Wait-For { Test-Trace ' start:owned-opened$' ($index + 1) } 'Start did not open.'
+        $preview.TypeStartText($case.label)
+        $result = Wait-For { Find-VisibleItem ($preview.StartMenuHandle()) $case.label } "The result '$($case.label)' did not appear."
+        $preview.ClickStartMenuAt([int]($result.Left + $result.Width / 2), [int]($result.Top + $result.Height / 2), $false)
+        $null = Wait-For { Test-Trace ' superexplorer:launched$' ($index + 1) } 'The bridge did not launch SuperExplorer.'
+
+        $entry = Wait-For {
+            Get-CimInstance Win32_Process -Filter "ParentProcessId=$($preview.Id) AND Name='SuperExplorer.exe'" |
+                Where-Object { $_.ExecutablePath -ieq $explorer -and !$seen.Contains([int]$_.ProcessId) } |
+                Select-Object -First 1
+        } 'The isolated SuperExplorer child was not found.'
+        $child = Get-Process -Id $entry.ProcessId
+        $null = $child.Handle
+        [void]$seen.Add($child.Id)
+        $children.Add($child)
+        try {
+            $null = Wait-For { Find-VisibleItem ($preview.ApplicationWindowHandle($child.Id)) $case.proof -FileRow } "SuperExplorer did not show '$($case.proof)'."
+        } catch {
+            $window = $preview.ApplicationWindowHandle($child.Id)
+            if ($window -ne [IntPtr]::Zero) {
+                [Windows.Automation.AutomationElement]::FromHandle($window).FindAll(
+                    [Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition
+                ) | ForEach-Object { $_.Current.Name } | Set-Content -LiteralPath (Join-Path $root "explorer-uia-$index.txt")
+            }
+            throw
+        }
+        $checks.Add([pscustomobject]@{ query = $case.label; fileVisible = $case.proof; processId = $child.Id })
+    }
+    foreach ($child in $children) {
+        if (!$child.WaitForExit(12000) -or $child.ExitCode -ne 0) {
+            throw "SuperExplorer fixture $($child.Id) did not exit normally."
+        }
+    }
+    if (!$preview.WaitForExit(24000) -or $preview.ExitCode -ne 0) {
+        throw "The private preview did not exit normally. See $trace."
+    }
+} finally {
+    $preview.Dispose()
+    foreach ($child in $children) { $child.Dispose() }
+}
+
+[ordered]@{
+    superExplorer = $explorerSource
+    sha256 = (Get-FileHash -LiteralPath $explorer -Algorithm SHA256).Hash
+    checks = $checks
+    trace = $trace
+} | ConvertTo-Json -Depth 4 | Tee-Object -FilePath (Join-Path $root 'results.json')

@@ -359,22 +359,29 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
 
     public IntPtr StartMenuHandle()
     {
-        IntPtr start = IntPtr.Zero;
+        IntPtr start = ApplicationWindowHandle(Id);
+        if (start == IntPtr.Zero) throw new InvalidOperationException("Expected one private Start menu.");
+        return start;
+    }
+
+    public IntPtr ApplicationWindowHandle(int processId)
+    {
+        IntPtr result = IntPtr.Zero;
         int candidates = 0;
         if (!EnumDesktopWindows(desktop, (window, _) =>
         {
             GetWindowThreadProcessId(window, out int owner);
-            if (owner == Id && IsWindowVisible(window) && GetClientRect(window, out Rect rect)
+            if (owner == processId && IsWindowVisible(window) && GetClientRect(window, out Rect rect)
                 && rect.Right >= 320 && rect.Bottom >= 320)
             {
-                start = window;
+                result = window;
                 candidates++;
             }
             return true;
         }, IntPtr.Zero))
             throw new Win32Exception();
-        if (candidates != 1) throw new InvalidOperationException("Expected exactly one private Start menu.");
-        return start;
+        if (candidates > 1) throw new InvalidOperationException("Expected one private application window.");
+        return result;
     }
 
     public void ClickStartMenuAt(int screenX, int screenY, bool right)
