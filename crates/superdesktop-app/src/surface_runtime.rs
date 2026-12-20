@@ -4786,8 +4786,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     let verification_notifyicon_compatibility = verification_surface.as_deref() == Some("taskbar")
         && std::env::var("SUPERDESKTOP_VERIFICATION_NOTIFYICON_COMPAT")
             .is_ok_and(|value| value == "1");
+    let (taskbar_wake, taskbar_wakes) = async_channel::bounded(1);
     let mut initial_notification_client =
-        NotificationClient::adjacent(shell || verification_notifyicon_compatibility)?;
+        NotificationClient::adjacent(shell || verification_notifyicon_compatibility)?
+            .with_wake(taskbar_wake.clone());
     if shell
         && !matches!(
             initial_notification_client.request(
@@ -4842,7 +4844,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 .or_else(|| snapshot.monitors.first())
                 .cloned();
             let provider_refresh_batch = Arc::new(Mutex::new(ProviderRefreshBatch::default()));
-            let (taskbar_wake, taskbar_wakes) = async_channel::bounded(1);
             let provider_taskbar_wake = taskbar_wake.clone();
             let provider_batch_for_worker = Arc::clone(&provider_refresh_batch);
             let provider_stop_for_worker = Arc::clone(&status_commands.stopped);
@@ -7383,12 +7384,13 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             let fast_refresh = shell
                                 || active_animations
                                 || refresh_settings.borrow().taskbar.auto_hide
-                                || refresh_task_icons.borrow().in_flight.is_some()
-                                || refresh_notification_client.borrow().snapshot_pending();
+                                || refresh_task_icons.borrow().in_flight.is_some();
                             let fallback = Duration::from_millis(if fast_refresh { 50 } else { 125 });
                             let wait_started = Instant::now();
                             let earliest_refresh = wait_started + Duration::from_millis(25);
                             let fallback_deadline = wait_started + fallback;
+                            let notification_deadline = refresh_notification_client.borrow()
+                                .snapshot_deadline().unwrap_or(fallback_deadline);
                             let attention_deadline = if refresh_settings.borrow().accessibility.reduce_motion
                                 || force_reduce_motion
                             {
@@ -7399,6 +7401,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             let deadline = fallback_deadline
                                 .min(next_notification_refresh)
                                 .min(clock.next_sample)
+                                .min(notification_deadline)
                                 .min(attention_deadline.unwrap_or(fallback_deadline))
                                 .max(earliest_refresh);
                             let signalled = {

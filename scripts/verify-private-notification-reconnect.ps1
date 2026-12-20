@@ -86,11 +86,16 @@ try {
 
     $stopped = Get-VerifiedHost
     if ($stopped.ProcessId -ne $original.ProcessId) { throw 'The original private host already exited.' }
+    $stoppedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     Stop-Process -Id $stopped.ProcessId
     $restarted = Get-VerifiedHost $stopped.ProcessId
     if (!(Wait-For { (Count-Trace ' notification:host-reconnected$') -gt 0 } 4000)) {
         throw "The private taskbar did not admit the replacement host. See $trace."
     }
+    $reconnect = Select-String -LiteralPath $trace -Pattern '^(\d+) notification:host-reconnected$' |
+        Select-Object -Last 1
+    $reconnectMs = [long]$reconnect.Matches[0].Groups[1].Value - $stoppedAt
+    if ($reconnectMs -lt 0) { throw "The reconnection trace predates the host stop. See $trace." }
     Set-TestIcon $restarted.ProcessId $true
     Set-TestIcon $restarted.ProcessId $false
     if (!$preview.WaitForExit(21000) -or $preview.ExitCode -ne 0) {
@@ -99,6 +104,7 @@ try {
     [ordered]@{
         originalHostPid = $original.ProcessId
         restartedHostPid = $restarted.ProcessId
+        reconnectMs = $reconnectMs
         trayReconciliations = Count-Trace ' notification:snapshot-reconciled$'
         idleFullSnapshots = $idleFull
         idleUnchangedReplies = $idleUnchanged

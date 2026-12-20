@@ -19,6 +19,7 @@ pub struct NotificationClient {
     child: Option<Child>,
     input: Option<ChildStdin>,
     responses: Option<Receiver<NotificationHostResponse>>,
+    wake: Option<async_channel::Sender<()>>,
     compatibility_enabled: bool,
     consecutive_failures: u8,
     retry_at: Option<Instant>,
@@ -94,6 +95,7 @@ impl NotificationClient {
             child: None,
             input: None,
             responses: None,
+            wake: None,
             compatibility_enabled,
             consecutive_failures: 0,
             retry_at: None,
@@ -101,6 +103,11 @@ impl NotificationClient {
             conditional_snapshots: true,
             connection_generation: 0,
         })
+    }
+
+    pub(crate) fn with_wake(mut self, wake: async_channel::Sender<()>) -> Self {
+        self.wake = Some(wake);
+        self
     }
 
     pub(crate) fn connection_generation(&self) -> u64 {
@@ -181,8 +188,8 @@ impl NotificationClient {
         None
     }
 
-    pub fn snapshot_pending(&self) -> bool {
-        self.pending_snapshot.is_some()
+    pub(crate) fn snapshot_deadline(&self) -> Option<Instant> {
+        self.pending_snapshot.map(|pending| pending.deadline)
     }
 
     fn finish_snapshot(
@@ -350,16 +357,9 @@ impl NotificationClient {
             return Err("notification-stdout");
         };
         let (sender, receiver) = mpsc::channel();
+        let wake = self.wake.clone();
         std::thread::spawn(move || {
-            for line in BufReader::new(output).lines() {
-                let Ok(line) = line else { break };
-                let Ok(response) = serde_json::from_str(&line) else {
-                    break;
-                };
-                if sender.send(response).is_err() {
-                    break;
-                }
-            }
+            read_responses(BufReader::new(output), sender, wake.as_ref());
         });
         self.child = Some(child);
         self.input = Some(input);
@@ -379,6 +379,30 @@ impl NotificationClient {
     }
 }
 
+fn read_responses(
+    output: impl BufRead,
+    responses: mpsc::Sender<NotificationHostResponse>,
+    wake: Option<&async_channel::Sender<()>>,
+) {
+    for line in output.lines() {
+        let Ok(line) = line else { break };
+        let Ok(response) = serde_json::from_str(&line) else {
+            break;
+        };
+        if responses.send(response).is_err() {
+            break;
+        }
+        if let Some(wake) = wake {
+            let _ = wake.try_send(());
+        }
+    }
+    // Publish the disconnect before waking so a pending snapshot can observe it.
+    drop(responses);
+    if let Some(wake) = wake {
+        let _ = wake.try_send(());
+    }
+}
+
 impl Drop for NotificationClient {
     fn drop(&mut self) {
         self.reset();
@@ -388,6 +412,23 @@ impl Drop for NotificationClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_reader_signals_a_reply_and_disconnect() {
+        let response = NotificationHostResponse::Accepted {
+            changed: false,
+            generation: 2,
+        };
+        let bytes = serde_json::to_vec(&response).unwrap();
+        let (send_response, responses) = mpsc::channel();
+        let (send_wake, wakes) = async_channel::unbounded();
+        read_responses(bytes.as_slice(), send_response, Some(&send_wake));
+        assert_eq!(wakes.try_recv(), Ok(()));
+        assert_eq!(responses.try_recv(), Ok(response));
+        assert_eq!(wakes.try_recv(), Ok(()));
+        assert_eq!(responses.try_recv(), Err(TryRecvError::Disconnected));
+        assert!(wakes.try_recv().is_err());
+    }
 
     #[test]
     fn notification_presentation_ignores_repeated_snapshots_and_accepts_restarted_hosts() {
@@ -432,11 +473,13 @@ mod tests {
         let mut client = NotificationClient::adjacent(false).unwrap();
         let (sender, receiver) = mpsc::channel();
         client.responses = Some(receiver);
+        let deadline = Instant::now() + SNAPSHOT_TIMEOUT;
         client.pending_snapshot = Some(PendingSnapshot {
-            deadline: Instant::now() + SNAPSHOT_TIMEOUT,
+            deadline,
             known_generation: None,
         });
         assert!(client.poll_snapshot(true, None).is_none());
+        assert_eq!(client.snapshot_deadline(), Some(deadline));
         assert_eq!(
             client.request(&NotificationMutation::Health, Duration::ZERO),
             Err("notification-snapshot-pending")
@@ -451,7 +494,7 @@ mod tests {
                 "test-response".into()
             )))
         );
-        assert!(client.pending_snapshot.is_none());
+        assert_eq!(client.snapshot_deadline(), None);
         client.pending_snapshot = Some(PendingSnapshot {
             deadline: Instant::now(),
             known_generation: None,
