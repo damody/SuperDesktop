@@ -6,6 +6,7 @@
 #![cfg(target_os = "linux")]
 
 pub mod common;
+mod gnome_windows;
 mod icon_theme;
 mod notifications;
 mod sni;

@@ -1,0 +1,7 @@
+{
+  "uuid": "superdesktop-windows@damody.github.io",
+  "name": "SuperDesktop window list",
+  "description": "Lets the SuperDesktop taskbar list and switch Wayland windows. GNOME offers no protocol for this, so the taskbar asks GNOME Shell over D-Bus.",
+  "shell-version": ["45", "46", "47", "48"],
+  "url": "https://github.com/damody/SuperDesktop"
+}

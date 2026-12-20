@@ -16,6 +16,7 @@
 #            GNOME Shell as its X11 window manager (a GNOME on Xorg stand-in).
 # The command sees DISPLAY / WAYLAND_DISPLAY plus SD_SCREENSHOT_DISPLAY, the X
 # display whose root window `xwd -root` can capture (x11 mode only).
+# SD_GNOME_EXTENSION=<dir> installs and enables that GNOME Shell extension.
 set -euo pipefail
 mode="${1:?wayland|wayland-native|x11}"; shift
 home="${SD_SESSION_HOME:-/home/damody/work/sd-verify-home}"
@@ -45,6 +46,15 @@ trap cleanup EXIT
 wait_for() { for _ in $(seq 1 100); do eval "$1" && return 0; sleep 0.2; done; echo "timeout: $1" >&2; return 1; }
 # In x11 mode the Wayland compositor only hosts Xwayland, so it gets a bus of
 # its own; the X11 GNOME Shell and the command share this session's bus.
+# SD_GNOME_EXTENSION names an extension directory to install and enable.
+if [ -n "${SD_GNOME_EXTENSION:-}" ]; then
+    uuid="$(basename "$SD_GNOME_EXTENSION")"
+    mkdir -p "$XDG_DATA_HOME/gnome-shell/extensions"
+    rm -rf "$XDG_DATA_HOME/gnome-shell/extensions/$uuid"
+    cp -r "$SD_GNOME_EXTENSION" "$XDG_DATA_HOME/gnome-shell/extensions/$uuid"
+    gsettings set org.gnome.shell disable-user-extensions false
+    gsettings set org.gnome.shell enabled-extensions "['$uuid']"
+fi
 # A socket left by an interrupted session would pass the readiness check.
 rm -f "$XDG_RUNTIME_DIR"/wayland-0 "$XDG_RUNTIME_DIR"/wayland-0.lock
 before="$(ls /tmp/.X11-unix 2>/dev/null | sort)"

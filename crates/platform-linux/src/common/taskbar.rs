@@ -19,7 +19,7 @@ use super::appbar_shell_hook::{
     enqueue_shell_hook_event, strut_for,
 };
 use super::start_search::desktop_entry;
-use crate::{util, x11};
+use crate::{gnome_windows, util, x11};
 
 /// Polling interval of the inventory; X11 property changes are cheap to read.
 const INVENTORY_POLL: Duration = Duration::from_millis(250);
@@ -395,10 +395,7 @@ pub fn shelve_minimized_window_to_owned_identity(
     process_id: u32,
     window_identity: &str,
 ) -> Result<MinimizedShelfOutcome, String> {
-    let Ok(window) = x11::window_id(hwnd_identity) else {
-        return Ok(MinimizedShelfOutcome::NoLongerEligible);
-    };
-    let Some(observed) = snapshot_one(window) else {
+    let Some(observed) = snapshot_one(hwnd_identity) else {
         return Ok(MinimizedShelfOutcome::NoLongerEligible);
     };
     if observed.process_id != process_id
@@ -416,15 +413,57 @@ pub fn snapshot_task_windows() -> Result<Vec<OwnedTaskWindow>, String> {
     Ok(windows)
 }
 
-/// Keeps the window manager's client-list order for window switching.
+/// Keeps the window manager's client-list order for window switching. Wayland
+/// windows, known only through the GNOME Shell extension, follow.
 pub fn enumerate_task_windows() -> Result<Vec<OwnedTaskWindow>, String> {
     let connection = x11::connection()?;
     let context = SnapshotContext::new(connection);
-    Ok(connection
+    let mut windows = connection
         .client_list()
         .into_iter()
         .filter_map(|window| context.snapshot(window))
-        .collect())
+        .collect::<Vec<_>>();
+    if let Some(wayland) = gnome_windows::windows() {
+        windows.extend(
+            wayland
+                .iter()
+                .filter(|window| window.x11_window == 0)
+                .map(|window| gnome_task_window(window, context.current_desktop)),
+        );
+    }
+    Ok(windows)
+}
+
+fn gnome_task_window(window: &gnome_windows::GnomeWindow, current_desktop: Option<u32>) -> OwnedTaskWindow {
+    let identity = window.identity();
+    let application_identity = (!window.app_id.is_empty())
+        .then(|| desktop_entry::find_entry(&window.app_id))
+        .flatten()
+        .map(|entry| entry.path.to_string_lossy().into_owned())
+        .or_else(|| launched_desktop_file(window.pid).map(|path| path.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| format!("wayland-app:{}", if window.app_id.is_empty() { &window.wm_class } else { &window.app_id }));
+    OwnedTaskWindow {
+        hwnd_identity: identity,
+        process_id: window.pid,
+        window_identity: format!("win:{}:{identity:x}", window.pid),
+        application_identity,
+        title: window.title.clone(),
+        visible: true,
+        tool_window: window.skip_taskbar,
+        cloaked: match (u32::try_from(window.workspace).ok(), current_desktop) {
+            (Some(workspace), Some(current)) => workspace != current,
+            _ => false,
+        },
+        owned_transient: false,
+        minimized: window.minimized,
+        foreground: window.focused,
+    }
+}
+
+/// A Wayland window's frame in screen coordinates.
+fn gnome_frame(window: &gnome_windows::GnomeWindow) -> x11::Rect {
+    let (x, y, width, height) = window.frame;
+    x11::Rect { x, y, width, height }
 }
 
 struct SnapshotContext<'a> {
@@ -476,8 +515,15 @@ impl<'a> SnapshotContext<'a> {
     }
 }
 
-fn snapshot_one(window: u32) -> Option<OwnedTaskWindow> {
+fn snapshot_one(identity: isize) -> Option<OwnedTaskWindow> {
     let connection = x11::connection().ok()?;
+    if let Some(id) = gnome_windows::extension_window_id(identity) {
+        let current_desktop = connection.current_desktop();
+        return gnome_windows::window(id)
+            .filter(|window| window.x11_window == 0)
+            .map(|window| gnome_task_window(&window, current_desktop));
+    }
+    let window = x11::window_id(identity).ok()?;
     if !connection.client_list().contains(&window) {
         return None;
     }
@@ -544,7 +590,10 @@ fn launched_desktop_file(process_id: u32) -> Option<std::path::PathBuf> {
 
 pub fn task_window_monitor_name(hwnd_identity: isize) -> Option<String> {
     let connection = x11::connection().ok()?;
-    let rect = connection.geometry(x11::window_id(hwnd_identity).ok()?).ok()?;
+    let rect = match gnome_windows::extension_window_id(hwnd_identity) {
+        Some(id) => gnome_frame(&gnome_windows::window(id)?),
+        None => connection.geometry(x11::window_id(hwnd_identity).ok()?).ok()?,
+    };
     monitor_for_rect(&connection.monitors().ok()?, rect).map(|monitor| monitor.name.clone())
 }
 
@@ -679,12 +728,30 @@ impl TaskWindowInventory {
         {
             enqueue_shell_hook_event(hook_event(HSHELL_WINDOWACTIVATED, window));
         }
+        let wayland = windows
+            .keys()
+            .any(|identity| gnome_windows::extension_window_id(*identity).is_some())
+            .then(gnome_windows::windows)
+            .flatten()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|window| (window.identity(), window))
+            .collect::<BTreeMap<_, _>>();
+        let has_state = |identity: isize, state: &'static str| match wayland.get(&identity) {
+            Some(window) => match state {
+                "_NET_WM_STATE_DEMANDS_ATTENTION" => window.demands_attention,
+                _ => window.fullscreen,
+            },
+            None => x11::window_id(identity).is_ok_and(|window| connection.has_state(window, state)),
+        };
+        let geometry = |identity: isize| match wayland.get(&identity) {
+            Some(window) => Some(gnome_frame(window)),
+            None => connection.geometry(x11::window_id(identity).ok()?).ok(),
+        };
         let urgent = windows
             .keys()
             .copied()
-            .filter(|identity| {
-                connection.has_state(*identity as u32, "_NET_WM_STATE_DEMANDS_ATTENTION")
-            })
+            .filter(|identity| has_state(*identity, "_NET_WM_STATE_DEMANDS_ATTENTION"))
             .collect::<BTreeSet<_>>();
         for identity in urgent.difference(&self.urgent) {
             if let Some(window) = windows.get(identity) {
@@ -695,7 +762,7 @@ impl TaskWindowInventory {
             self.monitor_names = windows
                 .keys()
                 .filter_map(|identity| {
-                    let rect = connection.geometry(*identity as u32).ok()?;
+                    let rect = geometry(*identity)?;
                     Some((*identity, monitor_for_rect(&self.monitors, rect)?.name.clone()))
                 })
                 .collect();
@@ -703,8 +770,8 @@ impl TaskWindowInventory {
             self.monitor_names.clear();
         }
         self.fullscreen_monitor = active
-            .filter(|identity| connection.has_state(*identity as u32, "_NET_WM_STATE_FULLSCREEN"))
-            .and_then(|identity| connection.geometry(identity as u32).ok())
+            .filter(|identity| has_state(*identity, "_NET_WM_STATE_FULLSCREEN"))
+            .and_then(geometry)
             .and_then(|rect| {
                 let monitor = monitor_for_rect(&self.monitors, rect)?;
                 self.monitors
@@ -836,6 +903,9 @@ pub fn promote_owned_popup_topmost(hwnd_identity: isize) -> Result<(), String> {
 }
 
 pub fn apply_window_action(hwnd_identity: isize, action: WindowAction) -> Result<(), String> {
+    if let Some(id) = gnome_windows::extension_window_id(hwnd_identity) {
+        return apply_gnome_window_action(id, action);
+    }
     let window = x11::window_id(hwnd_identity)?;
     let connection = x11::connection()?;
     const ADD: u32 = 1;
@@ -858,13 +928,29 @@ pub fn apply_window_action(hwnd_identity: isize, action: WindowAction) -> Result
     }
 }
 
+fn apply_gnome_window_action(id: u64, action: WindowAction) -> Result<(), String> {
+    match action {
+        WindowAction::Activate | WindowAction::RestoreAndActivate => gnome_windows::call("Activate", id),
+        WindowAction::Minimize => gnome_windows::call("Minimize", id),
+        WindowAction::Maximize => {
+            gnome_windows::call("Maximize", id)?;
+            gnome_windows::call("Activate", id)
+        }
+        WindowAction::Restore => {
+            let minimized = gnome_windows::window(id).is_some_and(|window| window.minimized);
+            gnome_windows::call(if minimized { "Activate" } else { "Unmaximize" }, id)
+        }
+        WindowAction::Close => gnome_windows::call("Close", id),
+    }
+}
+
 pub fn apply_window_action_to_owned_identity(
     hwnd_identity: isize,
     process_id: u32,
     window_identity: &str,
     action: WindowAction,
 ) -> Result<(), String> {
-    let observed = snapshot_one(x11::window_id(hwnd_identity)?).ok_or("task-window-retired")?;
+    let observed = snapshot_one(hwnd_identity).ok_or("task-window-retired")?;
     if observed.process_id != process_id || observed.window_identity != window_identity {
         return Err("task-window-identity-mismatch".into());
     }
@@ -877,8 +963,11 @@ fn switchable_task_window(window_identity: &str) -> Result<OwnedTaskWindow, Stri
         .and_then(|identity| identity.split_once(':'))
         .ok_or("invalid-task-window-identity")?;
     let pid = pid.parse::<u32>().map_err(|_| "invalid-task-window-identity")?;
-    let window = u32::from_str_radix(handle, 16).map_err(|_| "invalid-task-window-identity")?;
-    let observed = snapshot_one(window).ok_or("task-window-retired")?;
+    let identity = u64::from_str_radix(handle, 16)
+        .ok()
+        .and_then(|value| isize::try_from(value).ok())
+        .ok_or("invalid-task-window-identity")?;
+    let observed = snapshot_one(identity).ok_or("task-window-retired")?;
     if observed.process_id != pid || observed.window_identity != window_identity {
         return Err("task-window-identity-mismatch".into());
     }
