@@ -10,7 +10,23 @@ if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
 $source = $ast.Extent.Text
 # Keep production file and manifest handling. Substitute Windows app deployment and trust.
 $mocks = @{
-    'Assert-SignedIdentity' = 'function Assert-SignedIdentity { param($Package, $Certificate) }'
+    'Assert-SignedIdentity' = @'
+function Assert-SignedIdentity($Package, $Certificate, [ref]$AddedTrust) {
+    if (!$script:fixture.Trusted) {
+        $script:fixture.Trusted = $true
+        $AddedTrust.Value = 'fixture-certificate'
+    }
+    if ($script:fixture.FailTrustVerification) { throw 'Injected signature verification failure.' }
+}
+'@
+    'Remove-AddedIdentityTrust' = @'
+function Remove-AddedIdentityTrust($CertificateStorePath) {
+    if ($CertificateStorePath -cne 'fixture-certificate') { throw 'Unexpected trust removal target.' }
+    $script:fixture.TrustRemovalAttempts++
+    if ($script:fixture.FailTrustRemoval) { throw 'Injected certificate removal failure.' }
+    $script:fixture.Trusted = $false
+}
+'@
     'Get-RegisteredIdentity' = 'function Get-RegisteredIdentity { $script:fixture.Registration }'
 }
 $definitions = $ast.FindAll({
@@ -73,22 +89,29 @@ $cases = @(
     @{ id='same-version'; prior=$true; incoming='0.1.0.0'; unhealthy=0; fail=0; adds=''; remove=0; ok=$true; final='0.1.0.0'; backup=$false; external=$false }
     @{ id='upgrade'; prior=$true; incoming='0.2.0.0'; unhealthy=0; fail=0; adds='0.2.0.0'; remove=0; ok=$true; final='0.2.0.0'; backup=$false; external=$false }
     @{ id='failed-update'; prior=$true; incoming='0.2.0.0'; unhealthy=0; fail=1; adds='0.2.0.0'; remove=0; ok=$false; final='0.1.0.0'; backup=$false; external=$false }
-    @{ id='locked-payload'; prior=$true; incoming='0.2.0.0'; unhealthy=0; fail=0; adds=''; remove=0; ok=$false; final='0.1.0.0'; backup=$false; external=$false; lock=$true }
+    @{ id='locked-payload'; prior=$true; incoming='0.2.0.0'; unhealthy=0; fail=0; adds=''; remove=0; ok=$false; final='0.1.0.0'; backup=$false; external=$false; lock=$true; newTrust=$true }
     @{ id='restore-registration'; prior=$true; incoming='0.2.0.0'; unhealthy=1; fail=0; adds='0.2.0.0,0.1.0.0'; remove=0; ok=$false; final='0.1.0.0'; backup=$false; external=$false }
-    @{ id='retain-recovery-files'; prior=$true; incoming='0.2.0.0'; unhealthy=1; fail=2; adds='0.2.0.0,0.1.0.0'; remove=0; ok=$false; final='0.2.0.0'; backup=$true; external=$false }
+    @{ id='retain-recovery-files'; prior=$true; incoming='0.2.0.0'; unhealthy=1; fail=2; adds='0.2.0.0,0.1.0.0'; remove=0; ok=$false; final='0.2.0.0'; backup=$true; external=$false; newTrust=$true }
     @{ id='failed-first-registration'; prior=$false; incoming='0.2.0.0'; unhealthy=1; fail=0; adds='0.2.0.0'; remove=1; ok=$false; final=''; backup=$false; external=$false }
     @{ id='external-identity-preserved'; prior=$true; incoming='0.2.0.0'; unhealthy=0; fail=0; adds=''; remove=0; ok=$false; final='0.1.0.0'; backup=$false; external=$true }
+    @{ id='failed-signature-verification'; prior=$false; incoming='0.2.0.0'; unhealthy=0; fail=0; adds=''; remove=0; ok=$false; final=''; backup=$false; external=$false; failTrustVerification=$true }
+    @{ id='failed-trust-rollback'; prior=$false; incoming='0.2.0.0'; unhealthy=1; fail=0; adds='0.2.0.0'; remove=1; ok=$false; final=''; backup=$false; external=$false; failTrustRemoval=$true }
 )
 $report = @(foreach ($case in $cases) {
     $caseWork = New-Item -ItemType Directory -Path (Join-Path $work $case.id)
     $target = Join-Path $caseWork.FullName 'installed'
     $payload = Join-Path $caseWork.FullName 'staging'
+    $previouslyTrusted = $case.prior -and !$case.ContainsKey('newTrust')
     $script:fixture = @{
         Registration = $null
         Adds = [Collections.Generic.List[string]]::new()
         Removals = 0
         UnhealthyAdd = $case.unhealthy
         FailAdd = $case.fail
+        Trusted = $previouslyTrusted
+        TrustRemovalAttempts = 0
+        FailTrustVerification = $case.ContainsKey('failTrustVerification')
+        FailTrustRemoval = $case.ContainsKey('failTrustRemoval')
     }
     if ($case.prior) {
         New-Payload $target '0.1.0.0' 'older'
@@ -126,17 +149,20 @@ $report = @(foreach ($case in $cases) {
     $expectedFiles = if ($expectedLabel) { 10 } else { 0 }
     $expectHelper = ($case.ok -and $case.ContainsKey('indexed')) -or $case.ContainsKey('priorIndexed')
     if ($expectHelper) { $expectedFiles++ }
+    $expectTrustRemoval = !$previouslyTrusted -and !$case.ok -and !$case.backup -and !$case.external
+    $expectTrusted = $previouslyTrusted -or $case.ok -or $case.backup -or $fixture.FailTrustRemoval
     if ([string]::IsNullOrEmpty($failure) -ne $case.ok -or ($fixture.Adds -join ',') -ne $case.adds -or
         $fixture.Removals -ne $case.remove -or $final -ne $case.final -or
         ($backup.Count -eq 1) -ne $case.backup -or $files.Count -ne $expectedFiles -or
         (Test-Path -LiteralPath (Join-Path $target $indexedHelper) -PathType Leaf) -ne $expectHelper -or
-        ($case.backup -and $failure -notmatch 'Rollback incomplete')) {
+        $fixture.TrustRemovalAttempts -ne [int]$expectTrustRemoval -or $fixture.Trusted -ne $expectTrusted -or
+        (($case.backup -or $fixture.FailTrustRemoval) -and $failure -notmatch 'Rollback incomplete')) {
         throw "Unexpected deployment result for $($case.id). $failure"
     }
     foreach ($file in $files | Where-Object Extension -ne '.msix') {
         if ([IO.File]::ReadAllText($file.FullName) -ne $expectedLabel) { throw "Unexpected payload contents in $($file.FullName)." }
     }
-    [ordered]@{ case = $case.id; passed = $true; adds = @($fixture.Adds.ToArray()); removals = $fixture.Removals; resultingIdentity = $final; preservedBackup = $case.backup }
+    [ordered]@{ case = $case.id; passed = $true; adds = @($fixture.Adds.ToArray()); removals = $fixture.Removals; resultingIdentity = $final; preservedBackup = $case.backup; certificateTrusted = $fixture.Trusted; trustRemovalAttempts = $fixture.TrustRemovalAttempts }
 })
 $report | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $work 'report.json')
 "SuperDesktop identity transaction passed for $($report.Count) cases. See $work."

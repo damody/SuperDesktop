@@ -60,7 +60,7 @@ function Assert-RegularFile([string]$Path) {
     }
 }
 
-function Assert-SignedIdentity([string]$Package, [string]$Certificate) {
+function Assert-SignedIdentity([string]$Package, [string]$Certificate, [ref]$AddedTrust) {
     Import-Module PKI -ErrorAction Stop
     if (-not (Get-PSDrive -Name Cert -ErrorAction SilentlyContinue)) {
         New-PSDrive -Name Cert -PSProvider Microsoft.PowerShell.Security\Certificate -Root '\' | Out-Null
@@ -76,12 +76,17 @@ function Assert-SignedIdentity([string]$Package, [string]$Certificate) {
         $trustedCertificate = "Cert:\LocalMachine\TrustedPeople\$($publicCertificate.Thumbprint)"
         if (!(Test-Path -LiteralPath $trustedCertificate)) {
             Import-Certificate -FilePath $Certificate -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+            $AddedTrust.Value = $trustedCertificate
         }
         $signature = Get-AuthenticodeSignature -LiteralPath $Package
         if ($signature.Status -notin 'Valid','UnknownError') {
             throw 'Windows did not accept the SuperDesktop identity signature.'
         }
     } finally { $publicCertificate.Dispose() }
+}
+
+function Remove-AddedIdentityTrust([string]$CertificateStorePath) {
+    Remove-Item -LiteralPath $CertificateStorePath -ErrorAction Stop
 }
 
 $package = (Resolve-Path -LiteralPath $PackagePath).Path
@@ -122,14 +127,14 @@ if ($previous -and !$reuseIdentity) {
         throw 'The installed identity package does not match the registered version for rollback.'
     }
 }
-Assert-SignedIdentity $package $certificate
-
 $backupDirectory = $null
 $backedUp = @()
 $changedFiles = @()
+$addedTrust = $null
 $registrationAttempted = $false
 $preserveBackup = $false
 try {
+    Assert-SignedIdentity $package $certificate ([ref]$addedTrust)
     if ($PayloadDirectory) {
         $backupDirectory = Join-Path $install ('.superdesktop-rollback-' + [Guid]::NewGuid().ToString('N'))
         [IO.Directory]::CreateDirectory($backupDirectory) | Out-Null
@@ -157,6 +162,7 @@ try {
 } catch {
     $failure = $_
     $rollbackErrors = @()
+    $registrationRecovered = $true
     foreach ($name in $changedFiles) {
         try {
             $target = Join-Path $install $name
@@ -194,11 +200,22 @@ try {
                 Remove-AppxPackage -Package $current.FullName
                 if (Get-RegisteredIdentity) { throw 'The partial notification identity could not be removed.' }
             }
+        } catch {
+            $registrationRecovered = $false
+            $rollbackErrors += $_.Exception.Message
+        }
+    }
+    # Keep the new trust if registration recovery failed and a deployed package
+    # may still rely on it. A previously trusted certificate is never removed.
+    $preserveBackup = $rollbackErrors.Count -ne 0
+    if ($addedTrust -and $registrationRecovered) {
+        try {
+            Remove-AddedIdentityTrust $addedTrust
         } catch { $rollbackErrors += $_.Exception.Message }
     }
     if ($rollbackErrors.Count -ne 0) {
-        $preserveBackup = $true
-        throw "$($failure.Exception.Message) Rollback incomplete. Backup: $backupDirectory. $($rollbackErrors -join ' ')"
+        $backupNote = if ($backupDirectory -and $preserveBackup) { " Backup: $backupDirectory." } else { '' }
+        throw "$($failure.Exception.Message) Rollback incomplete.$backupNote $($rollbackErrors -join ' ')"
     }
     throw $failure
 } finally {
