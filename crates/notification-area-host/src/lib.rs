@@ -23,6 +23,7 @@ pub const MAX_NOTIFICATION_HISTORY: usize = 100;
 pub const MAX_COMPLETED_CALLBACKS: usize = 512;
 pub const MAX_CALLBACK_AGE_MS: u64 = 5_000;
 const WINDOWS_NOTIFICATION_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
+const WINDOWS_NOTIFICATION_SYNCHRONIZED_RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
 
 pub struct NativeCompatibilityRegistry {
     pub registry: NotificationRegistry,
@@ -116,9 +117,16 @@ impl NativeCompatibilityRegistry {
         if !self.windows_events_enabled {
             return;
         }
+        // The Windows listener reports changes independently of this backup refresh.
+        // Keep the shorter interval while acquiring or recovering the snapshot.
+        let interval = if cfg!(windows) && self.registry.windows_events.synchronized {
+            WINDOWS_NOTIFICATION_SYNCHRONIZED_RECONCILE_INTERVAL
+        } else {
+            WINDOWS_NOTIFICATION_RECONCILE_INTERVAL
+        };
         let due = self
             .last_windows_reconcile
-            .is_none_or(|last| last.elapsed() >= WINDOWS_NOTIFICATION_RECONCILE_INTERVAL);
+            .is_none_or(|last| last.elapsed() >= interval);
         let should_retry_access = due
             && self.windows_events.as_ref().is_none_or(|source| {
                 source.access_status().access != WindowsNotificationAccess::Allowed
