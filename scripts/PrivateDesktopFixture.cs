@@ -419,6 +419,16 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
         return postedAt;
     }
 
+    public long PostTaskbarThemeChange()
+    {
+        const uint ThemeChanged = 0x031A;
+        var taskbar = TaskbarHandle();
+        long postedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (!PostMessage(taskbar, ThemeChanged, IntPtr.Zero, IntPtr.Zero))
+            throw new Win32Exception();
+        return postedAt;
+    }
+
     // The launcher fixture uses a left-aligned taskbar with the Search icon shown.
     public long ClickSearch() { return ClickTaskbar(66); }
 

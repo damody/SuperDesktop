@@ -1741,6 +1741,7 @@ fn set_taskbar_application_pin(
     match store.save(target, &next) {
         Ok(saved) => {
             *current = saved;
+            platform_win::common::taskbar::request_taskbar_refresh();
             true
         }
         Err(_) => false,
@@ -5701,6 +5702,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     match pin_order_store.borrow_mut().save(&pin_order_target, &next) {
                                         Ok(saved) => {
                                             *pin_order_settings.borrow_mut() = saved;
+                                            platform_win::common::taskbar::request_taskbar_refresh();
                                             trace_action("taskbar:pin-order-saved");
                                         }
                                         Err(error) => report_error("taskbar:pin-order-save", error),
@@ -6339,6 +6341,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                             Ok(saved) => {
                                                                 *live_for_action.borrow_mut() =
                                                                     saved;
+                                                                platform_win::common::taskbar::request_taskbar_refresh();
                                                                 trace_action(match command {
                                                                     TaskbarContextCommand::CycleSearchMode => "taskbar:search-mode-cycled",
                                                                     TaskbarContextCommand::ToggleTaskView => "taskbar:task-view-toggled",
@@ -6409,6 +6412,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                                                             app.refresh_windows();
                                                                                         }
                                                                                         *save_live.borrow_mut() = saved.clone();
+                                                                                        platform_win::common::taskbar::request_taskbar_refresh();
                                                                                         trace_action("taskbar:settings-saved");
                                                                                         Ok(saved)
                                                                                     }
@@ -6526,6 +6530,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     {
                                         Ok(saved) => {
                                             *taskbar_resize_settings.borrow_mut() = saved;
+                                            platform_win::common::taskbar::request_taskbar_refresh();
                                             *taskbar_resize_settle.borrow_mut() =
                                                 Some(Instant::now() + Duration::from_millis(350));
                                             trace_action("taskbar:resize-saved");
@@ -7413,7 +7418,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             let fast_refresh = shell
                                 || active_animations
                                 || refresh_settings.borrow().taskbar.auto_hide;
-                            let fallback = Duration::from_millis(if fast_refresh { 50 } else { 125 });
+                            let fallback = Duration::from_millis(if fast_refresh { 50 } else { 250 });
                             let wait_started = Instant::now();
                             let earliest_refresh = wait_started + Duration::from_millis(25);
                             let fallback_deadline = wait_started + fallback;
@@ -7426,10 +7431,15 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             } else {
                                 refresh_attention.borrow().next_edge()
                             };
+                            let flyout_open = refresh_taskbars.borrow().iter()
+                                .any(|surface| surface.system_flyout.borrow().is_some());
                             let deadline = fallback_deadline
+                                .min(task_windows.next_refresh_deadline())
+                                .min(next_monitor_refresh)
                                 .min(next_notification_refresh)
                                 .min(clock.next_sample)
                                 .min(notification_deadline)
+                                .min(if flyout_open { next_flyout_refresh } else { fallback_deadline })
                                 .min(attention_deadline.unwrap_or(fallback_deadline))
                                 .max(earliest_refresh);
                             let signalled = {

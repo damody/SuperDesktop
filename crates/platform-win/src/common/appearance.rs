@@ -81,9 +81,11 @@ pub fn set_desktop_appearance_preferences(theme: ThemePreference, high_contrast:
     changed
 }
 
-pub(crate) fn invalidate_system_appearance() {
+pub(crate) fn invalidate_system_appearance() -> bool {
     let _ = SYSTEM_CONTRAST.try_with(|cached| cached.set(None));
-    let _ = SYSTEM_APPEARANCE_CHANGED.try_with(|changed| changed.set(true));
+    SYSTEM_APPEARANCE_CHANGED
+        .try_with(|changed| !changed.replace(true))
+        .unwrap_or(false)
 }
 
 pub fn take_system_appearance_change() -> bool {

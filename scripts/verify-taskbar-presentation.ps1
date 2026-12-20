@@ -6,7 +6,8 @@ param(
     [switch]$VerifyPreviewRetirement,
     [switch]$MeasureChildControlUpdates,
     [switch]$MeasureResume,
-    [switch]$VerifyResume
+    [switch]$VerifyResume,
+    [switch]$MeasureAppearance
 )
 
 Set-StrictMode -Version Latest
@@ -83,6 +84,19 @@ function Measure-Resume {
     } while ($deadline.ElapsedMilliseconds -lt 1500)
     throw "The private taskbar did not complete the resume checks. See $trace."
 }
+function Measure-Appearance {
+    $posted = $preview.PostTaskbarThemeChange()
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        foreach ($line in (Get-Content -LiteralPath $trace)) {
+            if ($line -match '^(\d+) theme:(light|dark|high-contrast)$' -and [long]$Matches[1] -ge $posted) {
+                return ([long]$Matches[1] - $posted)
+            }
+        }
+        Start-Sleep -Milliseconds 10
+    } while ($deadline.ElapsedMilliseconds -lt 1200)
+    throw "The private taskbar did not refresh its appearance. See $trace."
+}
 try {
     $startupDeadline = [Diagnostics.Stopwatch]::StartNew()
     while (!(Test-Path -LiteralPath $trace) -or
@@ -118,6 +132,13 @@ try {
         $fixture.Dispose()
     }
     Wait-ForPresentedTasks 'destroyed' $baselineCount $start
+    if ($MeasureAppearance) {
+        $appearanceLatencies = foreach ($pause in 103, 203, 277, 349, 191, 413) {
+            Start-Sleep -Milliseconds $pause
+            Measure-Appearance
+        }
+        $appearanceLatencies | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runDirectory 'appearance-latency.json')
+    }
     if ($MeasureResume -or $VerifyResume) {
         $resumeMeasurements = foreach ($pause in 51, 89, 163, 280, 379, 207) {
             Start-Sleep -Milliseconds $pause

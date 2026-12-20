@@ -123,17 +123,15 @@ unsafe extern "system" fn taskbar_resize_subclass_proc(
     id: usize,
     ref_data: usize,
 ) -> LRESULT {
-    if matches!(message, WM_SYSCOLORCHANGE | WM_THEMECHANGED)
+    let appearance_changed = matches!(message, WM_SYSCOLORCHANGE | WM_THEMECHANGED)
         || (message == WM_SETTINGCHANGE
-            && (wparam.0 == 0 || wparam.0 == SPI_SETHIGHCONTRAST.0 as usize))
-    {
-        super::appearance::invalidate_system_appearance();
-    }
+            && (wparam.0 == 0 || wparam.0 == SPI_SETHIGHCONTRAST.0 as usize));
+    let appearance_change_queued = appearance_changed && super::appearance::invalidate_system_appearance();
     let geometry_changed = matches!(message, WM_DISPLAYCHANGE | WM_DPICHANGED)
         || (message == WM_SETTINGCHANGE && wparam.0 == SPI_SETWORKAREA.0 as usize);
     let resumed = message == WM_POWERBROADCAST && wparam.0 == PBT_APMRESUMEAUTOMATIC as usize;
     let clock_changed = message == WM_TIMECHANGE;
-    if geometry_changed || resumed || clock_changed {
+    let display_change_queued = if geometry_changed || resumed || clock_changed {
         let recorded = TASKBAR_DISPLAY_EVENTS.try_with(|pending| {
             let previous = pending.get();
             let mut events = previous;
@@ -143,9 +141,12 @@ unsafe extern "system" fn taskbar_resize_subclass_proc(
             pending.set(events);
             events != previous
         });
-        if matches!(recorded, Ok(true)) {
-            let _ = catch_unwind(AssertUnwindSafe(wake_taskbar_refresh));
-        }
+        matches!(recorded, Ok(true))
+    } else {
+        false
+    };
+    if appearance_change_queued || display_change_queued {
+        let _ = catch_unwind(AssertUnwindSafe(request_taskbar_refresh));
     }
     let docked_top = ref_data & TASKBAR_DOCKED_TOP != 0;
     if TASKBAR_AUTO_HIDE_REVEAL_MESSAGE
@@ -801,7 +802,8 @@ thread_local! {
     static TRACK_TASK_WINDOW_MONITORS: Cell<bool> = const { Cell::new(false) };
 }
 
-fn wake_taskbar_refresh() {
+/// Wakes the taskbar's owner from the Windows UI thread.
+pub fn request_taskbar_refresh() {
     let _ = TASKBAR_REFRESH_WAKE.try_with(|wake| {
         if let Some(wake) = wake.borrow().as_ref() {
             wake();
@@ -876,7 +878,7 @@ unsafe extern "system" fn task_window_event(
             true
         });
         if matches!(recorded, Ok(true)) {
-            wake_taskbar_refresh();
+            request_taskbar_refresh();
         }
     }));
 }
@@ -918,8 +920,17 @@ impl TaskWindowInventory {
     fn fullscreen_recheck_due(&self, now: Instant) -> bool {
         // Revalidate a hidden taskbar even if a foreground or desktop switch
         // notification was missed. Healthy hooks still drive normal idle checks.
-        now >= self.fullscreen_check_at
-            && (!self.fullscreen_location_hook || self.fullscreen_monitor.is_some())
+        self.fullscreen_fallback_deadline().is_some_and(|deadline| now >= deadline)
+    }
+
+    fn fullscreen_fallback_deadline(&self) -> Option<Instant> {
+        (!self.fullscreen_location_hook || self.fullscreen_monitor.is_some())
+            .then_some(self.fullscreen_check_at)
+    }
+
+    pub fn next_refresh_deadline(&self) -> Instant {
+        self.fullscreen_fallback_deadline()
+            .map_or(self.reconcile_at, |deadline| self.reconcile_at.min(deadline))
     }
 
     pub fn subscribe() -> Self {
@@ -1670,15 +1681,21 @@ mod tests {
         let now = Instant::now();
         inventory.fullscreen_check_at = now + TASK_WINDOW_FALLBACK_INTERVAL;
         let due = inventory.fullscreen_check_at;
+        inventory.reconcile_at = now + TASK_WINDOW_RECONCILE_INTERVAL;
         inventory.fullscreen_location_hook = true;
         assert!(!inventory.fullscreen_recheck_due(due));
+        assert_eq!(inventory.next_refresh_deadline(), inventory.reconcile_at);
         inventory.fullscreen_monitor = Some(FullscreenMonitor(1));
         assert!(!inventory.fullscreen_recheck_due(now));
         assert!(inventory.fullscreen_recheck_due(due));
+        assert_eq!(inventory.next_refresh_deadline(), due);
         inventory.fullscreen_monitor = None;
         assert!(!inventory.fullscreen_recheck_due(due));
         inventory.fullscreen_location_hook = false;
         assert!(inventory.fullscreen_recheck_due(due));
+        assert_eq!(inventory.next_refresh_deadline(), due);
+        inventory.invalidate(now);
+        assert_eq!(inventory.next_refresh_deadline(), now);
     }
 
     #[test]
@@ -1835,7 +1852,7 @@ mod tests {
         send(WM_SYSCOLORCHANGE, 0);
         assert!(super::super::appearance::take_system_appearance_change());
         assert!(!super::super::appearance::take_system_appearance_change());
-        assert_eq!(wakes.get(), 0);
+        assert_eq!(wakes.replace(0), 1);
         assert_eq!(
             take_owned_taskbar_display_events(),
             TaskbarDisplayEvents::default()
