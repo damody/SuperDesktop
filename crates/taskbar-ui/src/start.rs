@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use futures::future::{Either, join_all, select};
 use gpui::{
-    AppContext, Bounds, ContentMask, Context, DispatchPhase, ElementInputHandler, EntityInputHandler,
+    Bounds, ContentMask, Context, DispatchPhase, ElementInputHandler, EntityInputHandler,
     FocusHandle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage, ScrollHandle,
     ShapedLine, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, TextAlign,
@@ -1243,6 +1243,7 @@ pub struct StartView {
     pending_catalog: Option<StartSnapshot>,
     classic_catalog_ready: bool,
     resize_state: StartResizePersistence,
+    resize_save: Option<Task<()>>,
     resize_subscription: Option<Subscription>,
     activation_subscription: Option<Subscription>,
 }
@@ -1321,6 +1322,7 @@ impl StartView {
             pending_catalog: None,
             classic_catalog_ready: false,
             resize_state: StartResizePersistence::default(),
+            resize_save: None,
             resize_subscription: None,
             activation_subscription: None,
         }
@@ -1494,6 +1496,7 @@ impl StartView {
     }
 
     pub fn flush_window_size(&mut self, window: &Window) -> bool {
+        self.resize_save = None;
         self.resize_state
             .observe(self.resize_limits.clamp(Self::logical_window_size(window)));
         self.flush_resize()
@@ -1659,11 +1662,9 @@ impl StartView {
             let Some(generation) = this.resize_state.observe(size) else {
                 return;
             };
-            cx.spawn(async move |this, cx| {
-                cx.background_spawn(async {
-                    std::thread::sleep(Duration::from_millis(250));
-                })
-                .await;
+            let delay = cx.background_executor().timer(Duration::from_millis(250));
+            this.resize_save = Some(cx.spawn(async move |this, cx| {
+                delay.await;
                 this.update(cx, |this, _| {
                     if this
                         .resize_state
@@ -1674,8 +1675,7 @@ impl StartView {
                     }
                 })
                 .ok();
-            })
-            .detach();
+            }));
         }));
         self.activation_subscription =
             Some(cx.observe_window_activation(window, |this, window, cx| {

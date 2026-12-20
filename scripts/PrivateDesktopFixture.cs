@@ -463,6 +463,40 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
         return start;
     }
 
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+
+    public Rect StartMenuWindowBounds()
+    {
+        IntPtr window = StartMenuHandle();
+        IntPtr previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try
+        {
+            if (!GetWindowRect(window, out Rect bounds)) throw new Win32Exception();
+            return bounds;
+        }
+        finally
+        {
+            if (previous != IntPtr.Zero) SetThreadDpiAwarenessContext(previous);
+        }
+    }
+
+    public void ResizeStartMenu(int width, int height)
+    {
+        const uint NoMoveZOrderOrActivation = 0x0016;
+        IntPtr window = StartMenuHandle();
+        IntPtr previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try
+        {
+            if (!SetWindowPos(window, IntPtr.Zero, 0, 0, width, height, NoMoveZOrderOrActivation))
+                throw new Win32Exception();
+        }
+        finally
+        {
+            if (previous != IntPtr.Zero) SetThreadDpiAwarenessContext(previous);
+        }
+    }
+
     public IntPtr ApplicationWindowHandle(int processId)
     {
         IntPtr result = IntPtr.Zero;
