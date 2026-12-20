@@ -21,7 +21,7 @@ pub struct SystemPerformanceView {
     cpu_percent: Option<u8>,
     page: PerformancePage,
     open_disk_root: OpenDiskRoot,
-    _sampling: Task<()>,
+    sampling: Option<Task<()>>,
 }
 
 enum PerformancePage {
@@ -32,7 +32,21 @@ enum PerformancePage {
 
 impl SystemPerformanceView {
     pub fn new(catalog: Catalog, open_disk_root: OpenDiskRoot, cx: &mut Context<Self>) -> Self {
-        let sampling = cx.spawn(async move |view, cx| {
+        let mut view = Self {
+            catalog,
+            focus: cx.focus_handle(),
+            snapshot: None,
+            cpu_percent: None,
+            page: PerformancePage::Overview,
+            open_disk_root,
+            sampling: None,
+        };
+        view.start_overview_sampling(cx);
+        view
+    }
+
+    fn start_overview_sampling(&mut self, cx: &mut Context<Self>) {
+        self.sampling = Some(cx.spawn(async move |view, cx| {
             let background = cx.background_executor().clone();
             loop {
                 let sample = background.spawn(async { read_system_performance() }).await;
@@ -50,7 +64,7 @@ impl SystemPerformanceView {
                         }) || view.cpu_percent != cpu_percent;
                         view.snapshot = Some(sample);
                         view.cpu_percent = cpu_percent;
-                        if changed && matches!(view.page, PerformancePage::Overview) {
+                        if changed {
                             cx.notify();
                         }
                     })
@@ -60,20 +74,27 @@ impl SystemPerformanceView {
                 }
                 background.timer(Duration::from_secs(1)).await;
             }
-        });
-        Self {
-            catalog,
-            focus: cx.focus_handle(),
-            snapshot: None,
-            cpu_percent: None,
-            page: PerformancePage::Overview,
-            open_disk_root,
-            _sampling: sampling,
+        }));
+    }
+
+    fn stop_overview_sampling(&mut self) {
+        self.sampling = None;
+        // The next CPU percentage must use two samples from the new visit.
+        self.snapshot = None;
+        self.cpu_percent = None;
+    }
+
+    pub fn show_overview(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.page, PerformancePage::Overview) {
+            self.page = PerformancePage::Overview;
+            self.start_overview_sampling(cx);
+            cx.notify();
         }
     }
 
     pub fn show_process_memory(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.page, PerformancePage::ProcessMemory(_)) {
+            self.stop_overview_sampling();
             self.page = PerformancePage::ProcessMemory(
                 cx.new(|cx| ProcessMemoryView::new(self.catalog, cx)),
             );
@@ -83,6 +104,7 @@ impl SystemPerformanceView {
 
     pub fn show_disk_usage(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.page, PerformancePage::DiskUsage(_)) {
+            self.stop_overview_sampling();
             let open_root = Arc::clone(&self.open_disk_root);
             self.page = PerformancePage::DiskUsage(
                 cx.new(|cx| DiskUsageView::new(self.catalog, open_root, cx)),
@@ -105,6 +127,11 @@ impl SystemPerformanceView {
                 .snapshot
                 .is_some_and(|sample| sample.memory.is_some() && sample.process_count.is_some())
     }
+
+    #[doc(hidden)]
+    pub fn overview_sampling_paused(&self) -> bool {
+        self.sampling.is_none() && self.snapshot.is_none()
+    }
 }
 
 impl Render for SystemPerformanceView {
@@ -125,10 +152,7 @@ impl Render for SystemPerformanceView {
                     matches!(self.page, PerformancePage::Overview),
                     &colors,
                 )
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.page = PerformancePage::Overview;
-                    cx.notify();
-                })),
+                .on_click(cx.listener(|view, _, _, cx| view.show_overview(cx))),
             )
             .child(
                 performance_button(

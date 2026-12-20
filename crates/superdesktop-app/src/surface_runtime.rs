@@ -7010,29 +7010,54 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     let background = cx.background_executor().clone();
                     let application = cx.to_async();
                     cx.foreground_executor().spawn(async move {
-                        let _ = application.try_update(|app| {
-                            first.update(app, |view, _, cx| view.show_process_memory(cx))
-                        });
-                        background.timer(Duration::from_millis(2400)).await;
-                        let sampled = application.try_update(|app| {
+                        background.timer(Duration::from_millis(1700)).await;
+                        let overview = application.try_update(|app| {
                             first.update(app, |view, _, cx| {
-                                let available = view.has_measurements() && view.has_process_memory(cx);
-                                view.show_disk_usage(cx);
+                                let available = view.has_measurements();
+                                view.show_process_memory(cx);
                                 available
                             })
                         });
-                        background.timer(Duration::from_millis(850)).await;
+                        if !matches!(overview, Ok(Ok(true))) {
+                            return;
+                        }
+                        background.timer(Duration::from_millis(1500)).await;
+                        let processes = application.try_update(|app| {
+                            first.update(app, |view, _, cx| {
+                                let paused = view.overview_sampling_paused() && view.has_process_memory(cx);
+                                view.show_disk_usage(cx);
+                                paused
+                            })
+                        });
+                        if !matches!(processes, Ok(Ok(true))) {
+                            return;
+                        }
+                        trace_action("performance:overview-paused-in-process-memory");
+                        background.timer(Duration::from_millis(1500)).await;
                         let disks = application.try_update(|app| {
-                            first.update(app, |view, window, cx| {
-                                let available = view.has_disk_usage(cx);
+                            first.update(app, |view, _, cx| {
+                                let available = view.overview_sampling_paused() && view.has_disk_usage(cx);
                                 if available {
                                     trace_action("performance:disk-capacity-read");
+                                    trace_action("performance:overview-paused-in-disk-usage");
                                 }
+                                view.show_overview(cx);
+                                available && !view.has_measurements()
+                            })
+                        });
+                        if !matches!(disks, Ok(Ok(true))) {
+                            return;
+                        }
+                        background.timer(Duration::from_millis(1700)).await;
+                        let resumed = application.try_update(|app| {
+                            first.update(app, |view, window, _| {
+                                let available = view.has_measurements();
                                 window.remove_window();
                                 available
                             })
                         });
-                        if matches!((sampled, disks), (Ok(Ok(true)), Ok(Ok(true)))) {
+                        if matches!(resumed, Ok(Ok(true))) {
+                            trace_action("performance:overview-resumed");
                             background.timer(Duration::from_millis(120)).await;
                             if matches!(application.try_update(|app| first.update(app, |_, _, _| ())), Ok(Err(_))) {
                                 trace_action("performance:verification-complete");
