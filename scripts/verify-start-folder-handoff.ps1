@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$Executable,
     [Parameter(Mandatory)][string]$SuperExplorerExecutable,
-    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-folder-handoff-' + [Guid]::NewGuid().ToString('N')))
+    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-folder-handoff-' + [Guid]::NewGuid().ToString('N'))),
+    [switch]$VerifyReveal
 )
 
 Set-StrictMode -Version Latest
@@ -16,12 +17,20 @@ $profile = (New-Item -ItemType Directory -Path (Join-Path $root '隔離 & [設�
 $settings = (New-Item -ItemType Directory -Path (Join-Path $profile 'SuperDesktop')).FullName
 $trace = Join-Path $root 'start.log'
 $cases = @(
-    @{ label = '下載'; directory = 'Downloads'; proof = '下載確認 å' },
-    @{ label = '專案 å & [文件]'; directory = 'Documents/專案 å & [文件]'; proof = '專案確認 😀' }
+    @{ label = '下載'; directory = 'Downloads'; proof = '下載確認 å'; selectFile = $false },
+    @{ label = '專案 å & [文件]'; directory = 'Documents/專案 å & [文件]'; proof = '專案確認 😀'; selectFile = $false }
 )
+if ($VerifyReveal) {
+    $target = '選取報告 å & [完成] 😀.txt'
+    $cases += @{ label = $target; directory = 'Desktop/定位 & [資料夾]'; proof = $target; selectFile = $true }
+}
+$controlFile = '同資料夾的另一個檔案'
 foreach ($case in $cases) {
     $folder = (New-Item -ItemType Directory -Path (Join-Path $profile $case.directory)).FullName
     Set-Content -LiteralPath (Join-Path $folder $case.proof) -Value 'Folder handoff fixture'
+    if ($case.selectFile) {
+        Set-Content -LiteralPath (Join-Path $folder $controlFile) -Value 'Selection control'
+    }
 }
 @{
     schema_version = 1
@@ -80,10 +89,35 @@ function Find-VisibleItem([IntPtr]$Window, [string]$Label, [switch]$FileRow) {
     }
 }
 
+function Test-SelectedFile([IntPtr]$Window, [string]$FileName) {
+    if ($Window -eq [IntPtr]::Zero) { return $false }
+    $rootElement = [Windows.Automation.AutomationElement]::FromHandle($Window)
+    $condition = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::ListItem
+    )
+    $selected = @(
+        foreach ($row in $rootElement.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) {
+            $pattern = $null
+            if ($row.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern) -and
+                $pattern.Current.IsSelected) {
+                [string]$row.Current.Name
+            }
+        }
+    )
+    if ($selected.Count -ne 1) { return $false }
+    foreach ($name in @($FileName, [IO.Path]::GetFileNameWithoutExtension($FileName))) {
+        if ($selected[0] -ceq $name -or $selected[0].StartsWith("$name ", [StringComparison]::Ordinal)) {
+            return $true
+        }
+    }
+    return $false
+}
+
 $children = [Collections.Generic.List[Diagnostics.Process]]::new()
 $seen = [Collections.Generic.HashSet[int]]::new()
 $checks = [Collections.Generic.List[object]]::new()
-$preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), 23000, $environment)
+$captureMs = if ($VerifyReveal) { 28000 } else { 23000 }
+$preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), $captureMs, $environment)
 try {
     $null = Wait-For { Test-Trace ' taskbar:owned-surfaces:1$' } 'The private taskbar was not ready.'
     for ($index = 0; $index -lt $cases.Count; $index++) {
@@ -92,7 +126,11 @@ try {
         $null = Wait-For { Test-Trace ' start:owned-opened$' ($index + 1) } 'Start did not open.'
         $preview.TypeStartText($case.label)
         $result = Wait-For { Find-VisibleItem ($preview.StartMenuHandle()) $case.label } "The result '$($case.label)' did not appear."
-        $preview.ClickStartMenuAt([int]($result.Left + $result.Width / 2), [int]($result.Top + $result.Height / 2), $false)
+        $preview.ClickStartMenuAt([int]($result.Left + $result.Width / 2), [int]($result.Top + $result.Height / 2), [bool]$case.selectFile)
+        if ($case.selectFile) {
+            $action = Wait-For { Find-VisibleItem ($preview.StartMenuHandle()) '開啟檔案路徑' } 'The file location command was unavailable.'
+            $preview.ClickStartMenuAt([int]($action.Left + $action.Width / 2), [int]($action.Top + $action.Height / 2), $false)
+        }
         $null = Wait-For { Test-Trace ' superexplorer:launched$' ($index + 1) } 'The bridge did not launch SuperExplorer.'
 
         $entry = Wait-For {
@@ -105,7 +143,12 @@ try {
         [void]$seen.Add($child.Id)
         $children.Add($child)
         try {
-            $null = Wait-For { Find-VisibleItem ($preview.ApplicationWindowHandle($child.Id)) $case.proof -FileRow } "SuperExplorer did not show '$($case.proof)'."
+            if ($case.selectFile) {
+                $null = Wait-For { Find-VisibleItem ($preview.ApplicationWindowHandle($child.Id)) $controlFile -FileRow } 'The unselected control file was not visible.'
+                $null = Wait-For { Test-SelectedFile ($preview.ApplicationWindowHandle($child.Id)) $case.proof } "SuperExplorer did not select only '$($case.proof)'."
+            } else {
+                $null = Wait-For { Find-VisibleItem ($preview.ApplicationWindowHandle($child.Id)) $case.proof -FileRow } "SuperExplorer did not show '$($case.proof)'."
+            }
         } catch {
             $window = $preview.ApplicationWindowHandle($child.Id)
             if ($window -ne [IntPtr]::Zero) {
@@ -115,14 +158,19 @@ try {
             }
             throw
         }
-        $checks.Add([pscustomobject]@{ query = $case.label; fileVisible = $case.proof; processId = $child.Id })
+        $checks.Add([pscustomobject]@{
+            query = $case.label
+            fileVisible = $case.proof
+            fileSelected = [bool]$case.selectFile
+            processId = $child.Id
+        })
     }
     foreach ($child in $children) {
         if (!$child.WaitForExit(12000) -or $child.ExitCode -ne 0) {
             throw "SuperExplorer fixture $($child.Id) did not exit normally."
         }
     }
-    if (!$preview.WaitForExit(24000) -or $preview.ExitCode -ne 0) {
+    if (!$preview.WaitForExit($captureMs + 1000) -or $preview.ExitCode -ne 0) {
         throw "The private preview did not exit normally. See $trace."
     }
 } finally {
