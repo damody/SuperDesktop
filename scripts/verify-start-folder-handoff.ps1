@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string]$SuperExplorerExecutable,
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-folder-handoff-' + [Guid]::NewGuid().ToString('N'))),
     [switch]$VerifyReveal,
-    [switch]$VerifyReuse
+    [switch]$VerifyReuse,
+    [switch]$VerifyMultiWindow
 )
 
 Set-StrictMode -Version Latest
@@ -17,16 +18,18 @@ Copy-Item -LiteralPath $explorerSource -Destination $explorer
 $profile = (New-Item -ItemType Directory -Path (Join-Path $root '隔離 & [設定檔]')).FullName
 $settings = (New-Item -ItemType Directory -Path (Join-Path $profile 'SuperDesktop')).FullName
 $trace = Join-Path $root 'start.log'
+$reuseWindow = $VerifyReuse -or $VerifyMultiWindow
 $cases = @(
     @{ label = '下載'; directory = 'Downloads'; proof = '下載確認 å'; selectFile = $false },
     @{ label = '專案 å & [文件]'; directory = 'Documents/專案 å & [文件]'; proof = '專案確認 😀'; selectFile = $false }
 )
-if ($VerifyReuse) {
+if ($reuseWindow) {
     $cases += $cases[0]
 }
 if ($VerifyReveal) {
+    if ($VerifyMultiWindow) { $cases += $cases[1] }
     $target = '選取報告 å & [完成] 😀.txt'
-    $directory = if ($VerifyReuse) { 'Downloads' } else { 'Desktop/定位 & [資料夾]' }
+    $directory = if ($reuseWindow) { 'Downloads' } else { 'Desktop/定位 & [資料夾]' }
     $cases += @{ label = $target; directory = $directory; proof = $target; selectFile = $true }
 }
 $controlFile = '同資料夾的另一個檔案'
@@ -57,8 +60,8 @@ $environment.Add('SUPERDESKTOP_VERIFICATION_STATE_MATRIX', $null)
 $environment.Add('SUPERDESKTOP_ACTION_TRACE', $trace)
 $environment.Add('SUPEREXPLORER_PATH', $explorer)
 $environment.Add('EXPLORER_LOG_DIR', (Join-Path $root 'explorer-logs'))
-if ($VerifyReuse) {
-    $environment.Add('EXPLORER_AUTO_CLOSE_MS', '15000')
+if ($reuseWindow) {
+    $environment.Add('EXPLORER_AUTO_CLOSE_MS', $(if ($VerifyMultiWindow) { '24000' } else { '15000' }))
     $extensionState = (New-Item -ItemType Directory -Path (Join-Path $profile 'extension-state')).FullName
     $environment.Add('EXPLORER_UITEST_EXTENSION_STATE_ROOT', $extensionState)
     $environment.Add('SUPEREXPLORER_UITEST_LAUNCH_SCOPE', [Guid]::NewGuid().ToString('N'))
@@ -91,7 +94,7 @@ function Find-VisibleItem([IntPtr]$Window, [string]$Label, [switch]$FileRow) {
         [Windows.Automation.PropertyCondition]::new($automation::NameProperty, $Label)
     }
     foreach ($element in $rootElement.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) {
-        $name = $element.Current.Name
+        $name = [string]$element.Current.Name
         if ($FileRow -and $name -cne $Label -and !$name.StartsWith("$Label ", [StringComparison]::Ordinal)) {
             continue
         }
@@ -137,12 +140,29 @@ function Count-Tabs([IntPtr]$Window) {
 $children = [Collections.Generic.List[Diagnostics.Process]]::new()
 $seen = [Collections.Generic.HashSet[int]]::new()
 $checks = [Collections.Generic.List[object]]::new()
-$captureMs = if ($VerifyReveal) { 28000 } else { 23000 }
+$captureMs = if ($VerifyMultiWindow) { 36000 } elseif ($VerifyReveal) { 28000 } else { 23000 }
 $preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), $captureMs, $environment)
 $originalWindow = [IntPtr]::Zero
+$peer = $null
+$peerWindow = [IntPtr]::Zero
+$peerMarker = '對照視窗確認 å'
 try {
     $null = Wait-For { Test-Trace ' taskbar:owned-surfaces:1$' } 'The private taskbar was not ready.'
     for ($index = 0; $index -lt $cases.Count; $index++) {
+        if ($VerifyMultiWindow -and $index -eq 2) {
+            $peerFolder = (New-Item -ItemType Directory -Path (Join-Path $profile '對照 & [資料夾]')).FullName
+            Set-Content -LiteralPath (Join-Path $peerFolder $peerMarker) -Value 'Peer window fixture'
+            $peerEnvironment = [Collections.Generic.Dictionary[string,string]]::new($environment)
+            $peerEnvironment['EXPLORER_INITIAL_PATH'] = $peerFolder
+            $peerEnvironment['SUPEREXPLORER_REUSE_INITIAL_FOLDER'] = $null
+            $peerEnvironment['EXPLORER_LOG_DIR'] = Join-Path $root 'peer-logs'
+            $peerEnvironment['EXPLORER_UITEST_EXTENSION_STATE_ROOT'] = (New-Item -ItemType Directory -Path (Join-Path $profile 'peer-state')).FullName
+            $peer = $preview.StartAdditionalApplication($explorer, $root, $peerEnvironment)
+            $children.Add($peer)
+            $null = Wait-For { Find-VisibleItem ($preview.ApplicationWindowHandle($peer.Id)) $peerMarker -FileRow } 'The peer window did not open its own folder.'
+            $peerWindow = $preview.ApplicationWindowHandle($peer.Id)
+        }
+        if ($null -ne $peer) { $preview.RaiseApplicationWithoutActivation($peer.Id, $children[0].Id) }
         $case = $cases[$index]
         [void]$preview.ClickStart()
         $null = Wait-For { Test-Trace ' start:owned-opened$' ($index + 1) } 'Start did not open.'
@@ -155,7 +175,7 @@ try {
         }
         $null = Wait-For { Test-Trace ' superexplorer:launched$' ($index + 1) } 'The bridge did not launch SuperExplorer.'
 
-        if ($VerifyReuse -and $index -gt 0) {
+        if ($reuseWindow -and $index -gt 0) {
             $child = $children[0]
         } else {
             $entry = Wait-For {
@@ -185,7 +205,7 @@ try {
             throw
         }
         $tabCount = $null
-        if ($VerifyReuse) {
+        if ($reuseWindow) {
             $window = $preview.ApplicationWindowHandle($child.Id)
             if ($index -eq 0) { $originalWindow = $window }
             if ($window -ne $originalWindow) { throw 'The original SuperExplorer window was replaced.' }
@@ -197,6 +217,10 @@ try {
                     $preview.ApplicationWindowHandle([int]$_.ProcessId) -ne [IntPtr]::Zero })
             if ($otherWindows.Count -ne 0) { throw 'The handoff opened an additional SuperExplorer window.' }
         }
+        if ($null -ne $peer -and ($preview.ApplicationWindowHandle($peer.Id) -ne $peerWindow -or
+            !(Find-VisibleItem $peerWindow $peerMarker -FileRow) -or (Count-Tabs $peerWindow) -ne 1)) {
+            throw 'The handoff changed the competing window or one of its tabs.'
+        }
         $checks.Add([pscustomobject]@{
             query = $case.label
             fileVisible = $case.proof
@@ -205,7 +229,7 @@ try {
             tabCount = $tabCount
         })
     }
-    $childExitTimeout = if ($VerifyReuse) { 17000 } else { 12000 }
+    $childExitTimeout = if ($VerifyMultiWindow) { 26000 } elseif ($reuseWindow) { 17000 } else { 12000 }
     foreach ($child in $children) {
         if (!$child.WaitForExit($childExitTimeout) -or $child.ExitCode -ne 0) {
             throw "SuperExplorer fixture $($child.Id) did not exit normally."
@@ -219,11 +243,12 @@ try {
     foreach ($child in $children) { $child.Dispose() }
 }
 
-if ($VerifyReuse) {
+if ($reuseWindow) {
     $launchLog = Join-Path $root 'explorer-logs/explorer.log'
     $folderForwards = @(Select-String -LiteralPath $launchLog -Pattern 'event="startup_forwarded_initial_folder"').Count
     $selectionForwards = @(Select-String -LiteralPath $launchLog -Pattern 'event="startup_forwarded_intercepted_tab"').Count
-    if ($folderForwards -ne 2 -or $selectionForwards -ne [int][bool]$VerifyReveal) {
+    $expectedFolderForwards = if ($VerifyMultiWindow -and $VerifyReveal) { 3 } else { 2 }
+    if ($folderForwards -ne $expectedFolderForwards -or $selectionForwards -ne [int][bool]$VerifyReveal) {
         throw "The Explorer launch log did not confirm the expected folder and selection forwards. See $launchLog."
     }
 }
@@ -231,7 +256,8 @@ if ($VerifyReuse) {
 [ordered]@{
     superExplorer = $explorerSource
     sha256 = (Get-FileHash -LiteralPath $explorer -Algorithm SHA256).Hash
-    reusedWindow = [bool]$VerifyReuse
+    reusedWindow = [bool]$reuseWindow
+    competingWindowVerified = [bool]$VerifyMultiWindow
     checks = $checks
     trace = $trace
 } | ConvertTo-Json -Depth 4 | Tee-Object -FilePath (Join-Path $root 'results.json')

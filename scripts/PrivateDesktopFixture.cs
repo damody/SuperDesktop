@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -11,10 +12,12 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
 {
     private const uint GenericAll = 0x10000000;
     private const uint CreateUnicodeEnvironment = 0x00000400;
+    private const uint CreateNoWindow = 0x08000000;
     private const uint WaitTimeout = 258;
 
     private IntPtr desktop;
     private IntPtr process;
+    private string desktopName;
     public int Id { get; private set; }
 
     private SuperDesktopPrivatePreview() {}
@@ -139,6 +142,35 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
 
     private void Launch(string exe, string cwd, string arguments, Dictionary<string, string> overrides)
     {
+        desktopName = "SuperDesktopPreview-" + Guid.NewGuid().ToString("N");
+        desktop = CreateDesktop(desktopName, IntPtr.Zero, IntPtr.Zero, 0, GenericAll, IntPtr.Zero);
+        if (desktop == IntPtr.Zero) throw new Win32Exception();
+        var started = LaunchOnDesktop(exe, cwd, arguments, overrides);
+        process = started.Process;
+        Id = started.ProcessId;
+        CloseHandle(started.Thread);
+    }
+
+    public Process StartAdditionalApplication(string exe, string cwd, Dictionary<string, string> overrides)
+    {
+        if (desktop == IntPtr.Zero) throw new InvalidOperationException("The private desktop is not available.");
+        var started = LaunchOnDesktop(exe, cwd, "", overrides, CreateNoWindow);
+        try
+        {
+            var application = Process.GetProcessById(started.ProcessId);
+            // Hold an open handle for the lifetime of the fixture Process object.
+            _ = application.Handle;
+            return application;
+        }
+        finally
+        {
+            CloseHandle(started.Thread);
+            CloseHandle(started.Process);
+        }
+    }
+
+    private ProcessInfo LaunchOnDesktop(string exe, string cwd, string arguments, Dictionary<string, string> overrides, uint flags = 0)
+    {
         var variables = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (DictionaryEntry variable in Environment.GetEnvironmentVariables())
             variables[(string)variable.Key] = (string)variable.Value;
@@ -153,19 +185,14 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
             block.Append(variable.Key).Append('=').Append(variable.Value).Append('\0');
         var environment = Marshal.StringToHGlobalUni(block.ToString());
 
-        string name = "SuperDesktopPreview-" + Guid.NewGuid().ToString("N");
         try
         {
-            desktop = CreateDesktop(name, IntPtr.Zero, IntPtr.Zero, 0, GenericAll, IntPtr.Zero);
-            if (desktop == IntPtr.Zero) throw new Win32Exception();
-            var startup = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Desktop = name };
+            var startup = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Desktop = desktopName };
             var command = new StringBuilder("\"" + exe + "\" " + arguments);
             if (!CreateProcess(exe, command, IntPtr.Zero, IntPtr.Zero, false,
-                CreateUnicodeEnvironment, environment, cwd, ref startup, out var started))
+                CreateUnicodeEnvironment | flags, environment, cwd, ref startup, out var started))
                 throw new Win32Exception();
-            process = started.Process;
-            Id = started.ProcessId;
-            CloseHandle(started.Thread);
+            return started;
         }
         finally { Marshal.FreeHGlobal(environment); }
     }
@@ -475,6 +502,28 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetWindow(IntPtr window, uint command);
+
+    public void RaiseApplicationWithoutActivation(int processId, int otherProcessId)
+    {
+        const uint NoSizeMoveOrActivation = 0x0013;
+        const uint NextWindow = 2;
+        IntPtr window = ApplicationWindowHandle(processId);
+        IntPtr other = ApplicationWindowHandle(otherProcessId);
+        if (window == IntPtr.Zero || other == IntPtr.Zero || window == other)
+            throw new InvalidOperationException("Expected two private application windows.");
+        if (!SetWindowPos(window, IntPtr.Zero, 0, 0, 0, 0, NoSizeMoveOrActivation))
+            throw new Win32Exception();
+        IntPtr current = window;
+        for (int index = 0; index < 256 && current != IntPtr.Zero; index++)
+        {
+            current = GetWindow(current, NextWindow);
+            if (current == other) return;
+        }
+        throw new InvalidOperationException("The competing window was not ahead of the target in desktop Z order.");
+    }
 
     public Rect StartMenuWindowBounds()
     {
