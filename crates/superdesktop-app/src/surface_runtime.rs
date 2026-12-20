@@ -2955,6 +2955,17 @@ impl TaskbarAutoHideRuntime {
     }
 }
 
+fn stop_taskbar_reveal_worker(
+    stop: &AtomicBool,
+    worker: &RefCell<Option<std::thread::JoinHandle<()>>>,
+) {
+    stop.store(true, Ordering::Release);
+    if let Some(worker) = worker.borrow_mut().take() {
+        worker.thread().unpark();
+        let _ = worker.join();
+    }
+}
+
 fn current_taskbar_monitor(monitor: &Mutex<Option<MonitorRecord>>) -> Option<MonitorRecord> {
     monitor.lock().ok()?.clone()
 }
@@ -3046,6 +3057,9 @@ fn reconcile_taskbar_auto_hide(
             runtime.fast_hidden.store(false, Ordering::Release);
         } else if effect == AutoHideEffect::Hide {
             runtime.fast_hidden.store(true, Ordering::Release);
+            if let Some(worker) = runtime.reveal_worker.borrow().as_ref() {
+                worker.thread().unpark();
+            }
         }
         if effect == AutoHideEffect::Show {
             trace_action("taskbar:auto-hide-shown");
@@ -5277,10 +5291,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     let width = geometry.width;
                     let height = geometry.height;
                     window.on_window_should_close(cx, move |window, _| {
-                        close_worker_stop.store(true, Ordering::Release);
-                        if let Some(worker) = close_worker_handle.borrow_mut().take() {
-                            let _ = worker.join();
-                        }
+                        stop_taskbar_reveal_worker(&close_worker_stop, &close_worker_handle);
                         if close_shared_provider {
                             close_status_commands.stop();
                             if let Some(worker) = close_provider_worker.borrow_mut().take() {
@@ -5361,8 +5372,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             .name("superdesktop-auto-hide-reveal".into())
                             .spawn(move || {
                                 while !worker_stop.load(Ordering::Acquire) {
+                                    if !worker_hidden.load(Ordering::Acquire) {
+                                        std::thread::park();
+                                        continue;
+                                    }
                                     if worker_enabled.load(Ordering::Acquire)
-                                        && worker_hidden.load(Ordering::Acquire)
                                         && let Some(monitor) = worker_monitor.lock().ok().and_then(|monitor| monitor.clone())
                                     {
                                         let edge = TaskbarEdge::from_top(worker_top_edge.load(Ordering::Acquire));
@@ -5401,7 +5415,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                             }
                                         }
                                     }
-                                    std::thread::sleep(Duration::from_millis(50));
+                                    std::thread::park_timeout(Duration::from_millis(50));
                                 }
                             })
                             .map_err(|_| "taskbar-auto-hide-worker-spawn")?;
@@ -6719,10 +6733,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 });
                 let taskbar = taskbar.map_err(|_| "taskbar-window-open")?;
                 if let Some(error) = factory_error.borrow_mut().take() {
-                    auto_hide_worker_stop.store(true, Ordering::Release);
-                    if let Some(worker) = auto_hide_worker_handle.borrow_mut().take() {
-                        let _ = worker.join();
-                    }
+                    stop_taskbar_reveal_worker(&auto_hide_worker_stop, &auto_hide_worker_handle);
                     let _ = taskbar.update(cx, |_, window, _| window.remove_window());
                     return Err(error);
                 }
@@ -7018,8 +7029,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             }
 
             if first_taskbar.is_some() && !state_matrix && !hidden_start_verification {
-                let auto_hide_background = cx.background_executor().clone();
-                let auto_hide_foreground = cx.foreground_executor().clone();
                 let auto_hide_app = cx.to_async();
                 let auto_hide_taskbars = Rc::clone(&live_taskbars);
                 let auto_hide_settings = Rc::clone(&persisted_settings);
@@ -7027,58 +7036,51 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let auto_hide_context = Rc::clone(&taskbar_context_window);
                 let auto_hide_settings_window = Rc::clone(&taskbar_settings_window);
                 let auto_hide_leases = Rc::clone(&leases);
-                auto_hide_foreground
-                    .spawn(async move {
-                        let epoch = Instant::now();
-                        loop {
-                            auto_hide_background.timer(Duration::from_millis(50)).await;
-                            let requested = auto_hide_settings.borrow().taskbar.auto_hide;
-                            if !auto_hide_taskbars.borrow().iter().any(|surface| {
-                                surface.auto_hide.as_ref().is_some_and(|runtime| {
-                                    runtime.needs_reconciliation(requested)
-                                })
-                            }) {
+                let auto_hide_epoch = Instant::now();
+                let reconcile_auto_hide = move || {
+                    let requested = auto_hide_settings.borrow().taskbar.auto_hide;
+                    if !auto_hide_taskbars.borrow().iter().any(|surface| {
+                        surface.auto_hide.as_ref().is_some_and(|runtime| {
+                            runtime.needs_reconciliation(requested)
+                        })
+                    }) {
+                        return;
+                    }
+                    let settings = auto_hide_settings.borrow().taskbar.clone();
+                    let attention_hold = !auto_hide_attention
+                        .borrow()
+                        .active_windows()
+                        .is_empty();
+                    let context_open = auto_hide_context.borrow().is_some();
+                    let settings_open = auto_hide_settings_window.borrow().is_some();
+                    if let Err(error) = auto_hide_app.try_update(|app| {
+                        for surface in auto_hide_taskbars.borrow().iter() {
+                            let Some(runtime) = &surface.auto_hide else {
+                                continue;
+                            };
+                            if !runtime.needs_reconciliation(requested) {
                                 continue;
                             }
-                            let settings = auto_hide_settings.borrow().taskbar.clone();
-                            let attention_hold = !auto_hide_attention
-                                .borrow()
-                                .active_windows()
-                                .is_empty();
-                            let context_open = auto_hide_context.borrow().is_some();
-                            let settings_open = auto_hide_settings_window.borrow().is_some();
-                            if let Err(error) = auto_hide_app.try_update(|app| {
-                                for surface in auto_hide_taskbars.borrow().iter() {
-                                    let Some(runtime) = &surface.auto_hide else {
-                                        continue;
-                                    };
-                                    if !runtime.needs_reconciliation(requested) {
-                                        continue;
-                                    }
-                                    let _ = surface.handle.update(app, |view, window, _| {
-                                        reconcile_taskbar_auto_hide(
-                                            runtime,
-                                            shell,
-                                            &settings,
-                                            attention_hold,
-                                            context_open,
-                                            settings_open,
-                                            &auto_hide_leases,
-                                            view,
-                                            window,
-                                            epoch,
-                                        );
-                                    });
-                                }
-                            }) {
-                                report_error("taskbar:auto-hide-update", error);
-                            }
+                            let _ = surface.handle.update(app, |view, window, _| {
+                                reconcile_taskbar_auto_hide(
+                                    runtime,
+                                    shell,
+                                    &settings,
+                                    attention_hold,
+                                    context_open,
+                                    settings_open,
+                                    &auto_hide_leases,
+                                    view,
+                                    window,
+                                    auto_hide_epoch,
+                                );
+                            });
                         }
-                    })
-                    .detach();
-            }
+                    }) {
+                        report_error("taskbar:auto-hide-update", error);
+                    }
+                };
 
-            if first_taskbar.is_some() && !state_matrix && !hidden_start_verification {
                 let refresh_background = cx.background_executor().clone();
                 let refresh_foreground = cx.foreground_executor().clone();
                 let refresh_app = cx.to_async();
@@ -7137,6 +7139,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let mut active_animations = false;
                         loop {
                             refresh_background.timer(Duration::from_millis(50)).await;
+                            reconcile_auto_hide();
                             if let Some(hotkeys) = refresh_shell_hotkeys.as_ref() {
                                 hotkeys.set_launcher_shortcut_enabled(
                                     refresh_settings.borrow().taskbar.launcher_shortcut_enabled,
@@ -7940,10 +7943,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let Some(runtime) = &surface.auto_hide else {
                                     continue;
                                 };
-                                runtime.stop_reveal_worker.store(true, Ordering::Release);
-                                if let Some(worker) = runtime.reveal_worker.borrow_mut().take() {
-                                    let _ = worker.join();
-                                }
+                                stop_taskbar_reveal_worker(
+                                    &runtime.stop_reveal_worker,
+                                    &runtime.reveal_worker,
+                                );
                                 let Some(monitor) = runtime.current_monitor() else {
                                     continue;
                                 };
@@ -10440,7 +10443,8 @@ mod live_parity_tests {
             "taskbar:preview-shell-hook-owned",
             "taskbar:auto-hide-teardown-visible",
             "superdesktop-auto-hide-reveal",
-            "std::thread::sleep(Duration::from_millis(50))",
+            "std::thread::park()",
+            "std::thread::park_timeout(Duration::from_millis(50))",
         ] {
             assert!(production.contains(token), "missing {token}");
         }
