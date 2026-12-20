@@ -155,6 +155,7 @@ impl WindowsNotificationEventSource {
         }
     }
 
+    /// Consume pending changes before reading a snapshot so callbacks during the read stay pending.
     pub fn take_dirty(&self) -> bool {
         self.dirty.swap(false, Ordering::AcqRel)
     }
@@ -193,7 +194,6 @@ impl WindowsNotificationEventSource {
             }
         }
         reduce_notifications(&mut notifications);
-        self.dirty.store(false, Ordering::Release);
         Ok(WindowsNotificationBatch {
             notifications,
             status: WindowsNotificationEventStatus {
