@@ -91,13 +91,17 @@ try {
     $stoppedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     Stop-Process -Id $stopped.ProcessId
     $restarted = Get-VerifiedHost $stopped.ProcessId
-    if (!(Wait-For { (Count-Trace ' notification:host-reconnected$') -gt 0 } 4000)) {
+    $reconnect = $null
+    $reconnectClock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $reconnect = Select-String -LiteralPath $trace -Pattern '^(\d+) notification:host-reconnected$' |
+            Where-Object { [long]$_.Matches[0].Groups[1].Value -ge $stoppedAt } | Select-Object -First 1
+        if (!$reconnect) { Start-Sleep -Milliseconds 40 }
+    } until ($reconnect -or $reconnectClock.ElapsedMilliseconds -ge 4000)
+    if (!$reconnect) {
         throw "The private taskbar did not admit the replacement host. See $trace."
     }
-    $reconnect = Select-String -LiteralPath $trace -Pattern '^(\d+) notification:host-reconnected$' |
-        Select-Object -Last 1
     $reconnectMs = [long]$reconnect.Matches[0].Groups[1].Value - $stoppedAt
-    if ($reconnectMs -lt 0) { throw "The reconnection trace predates the host stop. See $trace." }
     $snapshotLostMs = $null
     if ($VerifySnapshotLoss) {
         $lost = Select-String -LiteralPath $trace -Pattern '^(\d+) notification:snapshot-lost$' |
