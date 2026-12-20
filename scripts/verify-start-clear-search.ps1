@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$Executable,
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-clear-search-' + [Guid]::NewGuid().ToString('N'))),
-    [switch]$VerifyPathReplacement
+    [switch]$VerifyPathReplacement,
+    [switch]$VerifyCloseReopen
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -89,7 +90,9 @@ try {
     $null = Wait-For { Select-String -LiteralPath $trace -Quiet -Pattern ' start:owned-opened$' } 'Start did not open.'
     $preview.TypeStartText('oldfixture')
     $null = Wait-For { Find-StartControl 'oldfixture.txt' ([Windows.Automation.ControlType]::ListItem) } 'The old local result did not appear.'
-    $clear = Wait-For { Find-StartControl '清除搜尋' ([Windows.Automation.ControlType]::Button) } 'The Clear search button did not appear.'
+    $clear = if (!$VerifyCloseReopen) {
+        Wait-For { Find-StartControl '清除搜尋' ([Windows.Automation.ControlType]::Button) } 'The Clear search button did not appear.'
+    }
     $helperPid = Wait-For {
         if (Test-Path -LiteralPath $started) { [int](Get-Content -LiteralPath $started -Raw) }
     } 'The delayed index query did not start.'
@@ -98,11 +101,21 @@ try {
     try {
         if ($oldHelper.Path -ine $helper) { throw 'The active query used an unexpected executable.' }
         $clock = [Diagnostics.Stopwatch]::StartNew()
-        $preview.ClickStartMenuAt([int]($clear.Left + $clear.Width / 2), [int]($clear.Top + $clear.Height / 2), $false)
-        if (!$oldHelper.WaitForExit(550)) { throw 'The old index query kept running after Clear search.' }
+        if ($VerifyCloseReopen) {
+            [void]$preview.ClickStart()
+        } else {
+            $preview.ClickStartMenuAt([int]($clear.Left + $clear.Width / 2), [int]($clear.Top + $clear.Height / 2), $false)
+        }
+        if (!$oldHelper.WaitForExit(550)) { throw 'The old index query kept running after resetting Start.' }
         $cancellationMs = $clock.ElapsedMilliseconds
     } finally {
         $oldHelper.Dispose()
+    }
+    if ($VerifyCloseReopen) {
+        $null = Wait-For { Select-String -LiteralPath $trace -Quiet -Pattern ' start:closed$' } 'Start did not close.'
+        $null = Wait-For { $preview.ApplicationWindowHandle($preview.Id) -eq [IntPtr]::Zero } 'The closed Start window stayed visible.'
+        [void]$preview.ClickStart()
+        $null = Wait-For { @(Select-String -LiteralPath $trace -Pattern ' start:owned-opened$').Count -eq 2 } 'Start did not reopen.'
     }
     $null = Wait-For {
         !(Find-StartControl 'oldfixture.txt' ([Windows.Automation.ControlType]::ListItem)) -and
@@ -139,7 +152,7 @@ try {
         if (Find-StartControl 'oldfixture.txt' ([Windows.Automation.ControlType]::ListItem)) { throw 'The old result reappeared after the path lookup.' }
     }
     if (!$preview.WaitForExit(15000) -or $preview.ExitCode -ne 0) { throw 'The private preview did not exit normally.' }
-    [ordered]@{ previousQueryCancelledMs = $cancellationMs; replacementResult = 'newfixture.txt'; pathReplacement = $pathReplacement; trace = $trace } |
+    [ordered]@{ previousQueryCancelledMs = $cancellationMs; closedAndReopened = [bool]$VerifyCloseReopen; replacementResult = 'newfixture.txt'; pathReplacement = $pathReplacement; trace = $trace } |
         ConvertTo-Json | Tee-Object -FilePath (Join-Path $root 'results.json')
 } finally {
     $preview.Dispose()
