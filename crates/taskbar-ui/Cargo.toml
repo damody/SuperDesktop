@@ -17,6 +17,7 @@ platform-win = { path = "../platform-win" }
 settings-store = { path = "../settings-store" }
 shell-core = { path = "../shell-core" }
 shell-provider-protocol = { path = "../shell-provider-protocol" }
+unicode-segmentation = "1.13"
 
 [dev-dependencies]
 gpui_windows.workspace = true

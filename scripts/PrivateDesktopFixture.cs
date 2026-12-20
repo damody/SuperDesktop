@@ -444,6 +444,16 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
         }
     }
 
+    public void PressStartBackspace()
+    {
+        const uint KeyDown = 0x0100, KeyUp = 0x0101;
+        var backspace = new IntPtr(0x08);
+        IntPtr window = StartMenuHandle();
+        if (!PostMessage(window, KeyDown, backspace, new IntPtr(0x000E0001)) ||
+            !PostMessage(window, KeyUp, backspace, new IntPtr(unchecked((int)0xC00E0001))))
+            throw new Win32Exception();
+    }
+
     public Rect StartMenuClientBounds()
     {
         return WindowClientBounds(StartMenuHandle());

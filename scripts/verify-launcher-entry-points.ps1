@@ -75,6 +75,10 @@ try {
     Wait-For { Test-Trace ' start:owned-opened$' 2 } 'Search did not open the launcher.'
     $preview.TypeStartText('=9*9')
     Wait-For { Has-Calculation '81' } 'Typing immediately after Search did not show the calculation.'
+    $preview.TypeStartText("e`u{301}")
+    Wait-For { !(Has-Calculation '81') } 'The combining character did not change the query.'
+    $preview.PressStartBackspace()
+    Wait-For { Has-Calculation '81' } 'One Backspace did not remove the complete combining character.'
     if (!$preview.WaitForExit(18000) -or $preview.ExitCode -ne 0) {
         throw "The private preview did not exit normally. See $trace."
     }
@@ -86,5 +90,6 @@ try {
     startCalculation = 5
     preservedSearchCalculation = 14
     freshSearchCalculation = 81
+    calculationAfterGraphemeBackspace = 81
     trace = $trace
 } | ConvertTo-Json | Tee-Object -FilePath (Join-Path $root 'results.json')
