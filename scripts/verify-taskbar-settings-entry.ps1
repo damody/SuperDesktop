@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$Executable,
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-taskbar-settings-entry-' + [Guid]::NewGuid().ToString('N'))),
     [switch]$VerifyAppearance,
-    [switch]$VerifyDocking
+    [switch]$VerifyDocking,
+    [switch]$VerifyScrollbarTrack
 )
 
 Set-StrictMode -Version Latest
@@ -127,6 +128,22 @@ foreach ($reopen in @($false, $true)) {
         Click-Control '工作列設定'
         $null = Wait-For { Test-Trace ' taskbar:settings-opened$' } 'The consolidated settings window did not open.'
         if (!$reopen) {
+            if ($VerifyScrollbarTrack) {
+                $track = Wait-For { Find-VisibleControl '工作列設定捲軸' } 'The settings scrollbar was unavailable.'
+                $search = Wait-For { Find-VisibleControl '搜尋, 隱藏' $track.Window } 'Search was unavailable at the top of settings.'
+                $trackX = [int]($track.Bounds.Left + $track.Bounds.Width / 2)
+                $inset = [Math]::Max(4, [int]($track.Bounds.Height * 0.04))
+                $preview.ClickOwnedWindowAt($track.Window, $trackX, [int]($track.Bounds.Bottom - $inset))
+                $null = Wait-For {
+                    $shifted = Find-VisibleControl '搜尋, 隱藏' $track.Window
+                    !$shifted -or $shifted.Bounds.Top -lt ($search.Bounds.Top - 60)
+                } 'Clicking below the scrollbar thumb did not scroll down.'
+                $preview.ClickOwnedWindowAt($track.Window, $trackX, [int]($track.Bounds.Top + $inset))
+                $null = Wait-For {
+                    $restored = Find-VisibleControl '搜尋, 隱藏' $track.Window
+                    $restored -and [Math]::Abs($restored.Bounds.Top - $search.Bounds.Top) -le 3
+                } 'Clicking above the scrollbar thumb did not return to the initial position.'
+            }
             Click-Control '搜尋, 隱藏'
             $null = Wait-For { Test-Trace ' taskbar:settings-saved$' } 'The Search setting was not saved.'
             Click-Control '開始選單應用程式分類, 開啟'
@@ -236,6 +253,7 @@ foreach ($reopen in @($false, $true)) {
     persistedAfterRestart = $true
     searchOpenedLauncherInBothRuns = $true
     startCategoryHiddenInBothRuns = $true
+    scrollbarTrackPagedBothDirections = [bool]$VerifyScrollbarTrack
     highContrastVerifiedAfterRestart = [bool]$VerifyAppearance
     reducedMotionVerifiedAfterRestart = [bool]$VerifyAppearance
     topTaskbarVerifiedAfterRestart = [bool]$VerifyDocking
