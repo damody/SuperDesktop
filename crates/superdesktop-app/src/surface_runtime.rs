@@ -7276,7 +7276,12 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             };
                             let (notification_result, notification_host) = {
                                 let mut client = refresh_notification_client.borrow_mut();
-                                let result = client.poll_snapshot(notification_tick.is_multiple_of(10));
+                                let known_generation = notification_presentation
+                                    .known_generation(client.connection_generation());
+                                let result = client.poll_snapshot(
+                                    notification_tick.is_multiple_of(10),
+                                    known_generation,
+                                );
                                 (result, client.connection_generation())
                             };
                             let now = Instant::now();

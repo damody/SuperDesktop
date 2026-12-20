@@ -367,6 +367,10 @@ pub enum NotificationMutation {
         expected_generation: u64,
     },
     Snapshot,
+    /// A matching generation receives an unchanged Accepted reply.
+    SnapshotSince {
+        generation: u64,
+    },
     Health,
 }
 
@@ -419,7 +423,7 @@ impl Validate for NotificationMutation {
                     Ok(())
                 }
             }
-            Self::Snapshot | Self::Health => Ok(()),
+            Self::Snapshot | Self::SnapshotSince { .. } | Self::Health => Ok(()),
         }
     }
 }

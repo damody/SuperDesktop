@@ -1,7 +1,8 @@
 #Requires -Version 7.0
 param(
     [Parameter(Mandatory)][string]$Executable,
-    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-notification-reconnect-' + [Guid]::NewGuid().ToString('N')))
+    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-notification-reconnect-' + [Guid]::NewGuid().ToString('N'))),
+    [switch]$RequireConditionalSnapshots
 )
 
 Set-StrictMode -Version Latest
@@ -10,6 +11,7 @@ $exe = (Get-Item -LiteralPath $Executable).FullName
 $expectedHost = (Get-Item -LiteralPath (Join-Path (Split-Path -Parent $exe) 'notification-area-host.exe')).FullName
 $root = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
 $trace = Join-Path $root 'notification.log'
+$transport = Join-Path $root 'transport.log'
 if (-not ('SuperDesktopPrivatePreview' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot 'PrivateDesktopFixture.cs')
 }
@@ -19,7 +21,7 @@ $environment.Add('SUPERDESKTOP_VERIFICATION_SURFACE', 'taskbar')
 $environment.Add('SUPERDESKTOP_VERIFICATION_STATE_MATRIX', $null)
 $environment.Add('SUPERDESKTOP_VERIFICATION_NOTIFYICON_COMPAT', '1')
 $environment.Add('SUPERDESKTOP_ACTION_TRACE', $trace)
-$environment.Add('SUPERDESKTOP_NOTIFYICON_TRACE', (Join-Path $root 'transport.log'))
+$environment.Add('SUPERDESKTOP_NOTIFYICON_TRACE', $transport)
 
 function Count-Trace([string]$Pattern) {
     if (!(Test-Path -LiteralPath $trace)) { return 0 }
@@ -70,9 +72,16 @@ try {
     Set-TestIcon $original.ProcessId $false
     Set-TestIcon $original.ProcessId $true
     $beforeIdle = Count-Trace ' notification:snapshot-reconciled$'
+    $fullBeforeIdle = @(Select-String -LiteralPath $transport -Pattern '^snapshot-icons=').Count
+    $unchangedBeforeIdle = @(Select-String -LiteralPath $transport -Pattern '^snapshot-unchanged$').Count
     Start-Sleep -Milliseconds 1150
     if ((Count-Trace ' notification:snapshot-reconciled$') -ne $beforeIdle) {
         throw "An unchanged tray was reapplied. See $trace."
+    }
+    $idleFull = @(Select-String -LiteralPath $transport -Pattern '^snapshot-icons=').Count - $fullBeforeIdle
+    $idleUnchanged = @(Select-String -LiteralPath $transport -Pattern '^snapshot-unchanged$').Count - $unchangedBeforeIdle
+    if ($RequireConditionalSnapshots -and ($idleFull -ne 0 -or $idleUnchanged -lt 1)) {
+        throw "Expected only unchanged replies while idle. Saw $idleFull full and $idleUnchanged unchanged. See $transport."
     }
 
     $stopped = Get-VerifiedHost
@@ -91,6 +100,8 @@ try {
         originalHostPid = $original.ProcessId
         restartedHostPid = $restarted.ProcessId
         trayReconciliations = Count-Trace ' notification:snapshot-reconciled$'
+        idleFullSnapshots = $idleFull
+        idleUnchangedReplies = $idleUnchanged
         trace = $trace
     } | ConvertTo-Json
 } finally {

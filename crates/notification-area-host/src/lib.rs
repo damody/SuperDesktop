@@ -124,7 +124,7 @@ impl NativeCompatibilityRegistry {
         if should_retry_access {
             match WindowsNotificationEventSource::new_with_access_request(false) {
                 Ok(source) => {
-                    self.registry.windows_events = source.access_status();
+                    self.registry.set_windows_status(source.access_status());
                     self.windows_events = Some(source);
                 }
                 Err(reason) => {
@@ -621,7 +621,12 @@ impl NotificationRegistry {
                 self.notifications.clear();
                 self.accepted(changed)
             }
-            NotificationMutation::Snapshot => NotificationHostResponse::Snapshot(self.snapshot()),
+            NotificationMutation::SnapshotSince { generation } if generation == self.generation => {
+                self.accepted(false)
+            }
+            NotificationMutation::Snapshot | NotificationMutation::SnapshotSince { .. } => {
+                NotificationHostResponse::Snapshot(self.snapshot())
+            }
             NotificationMutation::Health => {
                 NotificationHostResponse::Health(NotificationHostHealth {
                     healthy: true,
@@ -868,6 +873,31 @@ mod tests {
             },
             always_visible: false,
         }
+    }
+
+    #[test]
+    fn conditional_snapshot_omits_unchanged_icons_and_returns_updated_icons() {
+        let mut registry = NotificationRegistry::default();
+        registry.apply(NotificationMutation::RegisterClient {
+            client_id: "client".into(),
+        });
+        registry.apply(NotificationMutation::Add { icon: icon(1) });
+        let generation = registry.generation;
+        assert_eq!(
+            registry.apply(NotificationMutation::SnapshotSince { generation }),
+            NotificationHostResponse::Accepted {
+                changed: false,
+                generation,
+            },
+        );
+        registry.apply(NotificationMutation::Modify { icon: icon(2) });
+        let NotificationHostResponse::Snapshot(snapshot) =
+            registry.apply(NotificationMutation::SnapshotSince { generation })
+        else {
+            panic!("an updated icon must be sent to the client");
+        };
+        assert!(snapshot.generation > generation);
+        assert_eq!(snapshot.icons, vec![icon(2)]);
     }
 
     fn notification(index: u64) -> OwnedNotification {

@@ -22,8 +22,15 @@ pub struct NotificationClient {
     compatibility_enabled: bool,
     consecutive_failures: u8,
     retry_at: Option<Instant>,
-    snapshot_deadline: Option<Instant>,
+    pending_snapshot: Option<PendingSnapshot>,
+    conditional_snapshots: bool,
     connection_generation: u64,
+}
+
+#[derive(Clone, Copy)]
+struct PendingSnapshot {
+    deadline: Instant,
+    known_generation: Option<u64>,
 }
 
 pub(crate) enum NotificationRefresh {
@@ -39,6 +46,10 @@ pub(crate) struct NotificationPresentation {
 impl NotificationPresentation {
     pub(crate) fn new(host: u64, snapshot: Option<&NotificationSnapshot>) -> Self {
         Self { host, generation: snapshot.map(|snapshot| snapshot.generation) }
+    }
+
+    pub(crate) fn known_generation(&self, host: u64) -> Option<u64> {
+        self.generation.filter(|_| self.host == host)
     }
 
     pub(crate) fn reconcile(
@@ -86,7 +97,8 @@ impl NotificationClient {
             compatibility_enabled,
             consecutive_failures: 0,
             retry_at: None,
-            snapshot_deadline: None,
+            pending_snapshot: None,
+            conditional_snapshots: true,
             connection_generation: 0,
         })
     }
@@ -101,19 +113,22 @@ impl NotificationClient {
         timeout: Duration,
     ) -> Result<NotificationHostResponse, &'static str> {
         let deadline = Instant::now() + timeout;
-        if let Some(pending_until) = self.snapshot_deadline {
+        if let Some(pending) = self.pending_snapshot {
             // Responses are ordered on the single pipe. A user action can
             // consume an outstanding snapshot only within its own budget.
-            let waiting = pending_until
+            let waiting = pending
+                .deadline
                 .min(deadline)
                 .saturating_duration_since(Instant::now());
             let previous = self.receive(waiting);
             if matches!(previous, Err("notification-response-timeout"))
-                && Instant::now() < pending_until
+                && Instant::now() < pending.deadline
             {
                 return Err("notification-snapshot-pending");
             }
-            self.finish(previous)?;
+            if let Some(previous) = self.finish_snapshot(pending, previous) {
+                previous?;
+            }
             if Instant::now() >= deadline {
                 return Err("notification-response-timeout");
             }
@@ -126,33 +141,71 @@ impl NotificationClient {
     }
 
     /// Progresses an outstanding periodic refresh without waiting on the UI thread.
-    /// At most one snapshot can be on the wire at a time.
+    /// At most one snapshot can be on the wire at a time. An unchanged reply
+    /// leaves the displayed snapshot in place without a presentation update.
     pub fn poll_snapshot(
         &mut self,
         refresh_due: bool,
+        known_generation: Option<u64>,
     ) -> Option<Result<NotificationHostResponse, &'static str>> {
-        if let Some(deadline) = self.snapshot_deadline {
+        if let Some(pending) = self.pending_snapshot {
             let result = match self.responses.as_ref().map(Receiver::try_recv) {
                 Some(Ok(response)) => Ok(response),
-                Some(Err(TryRecvError::Empty)) if Instant::now() < deadline => return None,
+                Some(Err(TryRecvError::Empty)) if Instant::now() < pending.deadline => return None,
                 Some(Err(TryRecvError::Empty)) => Err("notification-response-timeout"),
                 Some(Err(TryRecvError::Disconnected)) | None => {
                     Err("notification-response-unavailable")
                 }
             };
-            return Some(self.finish(result));
+            return self.finish_snapshot(pending, result);
         }
         if !refresh_due || !self.restart_allowed(Instant::now()) {
             return None;
         }
+        let same_connection = self.child.is_some();
         if let Err(reason) = self.ensure_started() {
             return Some(Err(reason));
         }
-        if let Err(reason) = self.send(&NotificationMutation::Snapshot) {
+        let known_generation =
+            known_generation.filter(|_| same_connection && self.conditional_snapshots);
+        let request = known_generation.map_or(NotificationMutation::Snapshot, |generation| {
+            NotificationMutation::SnapshotSince { generation }
+        });
+        if let Err(reason) = self.send(&request) {
             return Some(self.finish(Err(reason)));
         }
-        self.snapshot_deadline = Some(Instant::now() + SNAPSHOT_TIMEOUT);
+        self.pending_snapshot = Some(PendingSnapshot {
+            deadline: Instant::now() + SNAPSHOT_TIMEOUT,
+            known_generation,
+        });
         None
+    }
+
+    fn finish_snapshot(
+        &mut self,
+        pending: PendingSnapshot,
+        result: Result<NotificationHostResponse, &'static str>,
+    ) -> Option<Result<NotificationHostResponse, &'static str>> {
+        let mut skip = false;
+        if let Some(known_generation) = pending.known_generation {
+            match &result {
+                Ok(NotificationHostResponse::Accepted {
+                    changed: false,
+                    generation,
+                }) if *generation == known_generation => {
+                    skip = true;
+                }
+                Ok(NotificationHostResponse::Rejected(_)) => {
+                    // Older hosts reject the conditional request. Keep the last
+                    // snapshot and resume full requests on this connection.
+                    self.conditional_snapshots = false;
+                    skip = true;
+                }
+                _ => {}
+            }
+        }
+        let result = self.finish(result);
+        (!skip).then_some(result)
     }
 
     fn restart_allowed(&mut self, now: Instant) -> bool {
@@ -205,7 +258,7 @@ impl NotificationClient {
         &mut self,
         result: Result<NotificationHostResponse, &'static str>,
     ) -> Result<NotificationHostResponse, &'static str> {
-        self.snapshot_deadline = None;
+        self.pending_snapshot = None;
         if result.is_err() {
             self.record_failure(Instant::now());
             self.reset();
@@ -307,6 +360,7 @@ impl NotificationClient {
         self.child = Some(child);
         self.input = Some(input);
         self.responses = Some(receiver);
+        self.conditional_snapshots = true;
         self.connection_generation = self.connection_generation.saturating_add(1);
         Ok(())
     }
@@ -374,29 +428,64 @@ mod tests {
         let mut client = NotificationClient::adjacent(false).unwrap();
         let (sender, receiver) = mpsc::channel();
         client.responses = Some(receiver);
-        client.snapshot_deadline = Some(Instant::now() + SNAPSHOT_TIMEOUT);
-        assert!(client.poll_snapshot(true).is_none());
+        client.pending_snapshot = Some(PendingSnapshot {
+            deadline: Instant::now() + SNAPSHOT_TIMEOUT,
+            known_generation: None,
+        });
+        assert!(client.poll_snapshot(true, None).is_none());
         assert_eq!(
             client.request(&NotificationMutation::Health, Duration::ZERO),
             Err("notification-snapshot-pending")
         );
-        assert!(client.snapshot_deadline.is_some());
+        assert!(client.pending_snapshot.is_some());
         sender
             .send(NotificationHostResponse::Rejected("test-response".into()))
             .unwrap();
         assert_eq!(
-            client.poll_snapshot(false),
+            client.poll_snapshot(false, None),
             Some(Ok(NotificationHostResponse::Rejected(
                 "test-response".into()
             )))
         );
-        assert!(client.snapshot_deadline.is_none());
-        client.snapshot_deadline = Some(Instant::now());
+        assert!(client.pending_snapshot.is_none());
+        client.pending_snapshot = Some(PendingSnapshot {
+            deadline: Instant::now(),
+            known_generation: None,
+        });
         assert_eq!(
-            client.poll_snapshot(false),
+            client.poll_snapshot(false, None),
             Some(Err("notification-response-timeout"))
         );
         assert!(client.responses.is_none());
+    }
+
+    #[test]
+    fn unchanged_and_legacy_replies_do_not_clear_the_presented_snapshot() {
+        let mut client = NotificationClient::adjacent(false).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        client.responses = Some(receiver);
+        let pending = PendingSnapshot {
+            deadline: Instant::now() + SNAPSHOT_TIMEOUT,
+            known_generation: Some(0),
+        };
+        client.pending_snapshot = Some(pending);
+        sender
+            .send(NotificationHostResponse::Accepted {
+                changed: false,
+                generation: 0,
+            })
+            .unwrap();
+        assert!(client.poll_snapshot(false, Some(0)).is_none());
+        assert!(client.pending_snapshot.is_none());
+        assert!(client.conditional_snapshots);
+
+        client.pending_snapshot = Some(pending);
+        sender
+            .send(NotificationHostResponse::Rejected("unknown variant".into()))
+            .unwrap();
+        assert!(client.poll_snapshot(false, Some(0)).is_none());
+        assert!(client.pending_snapshot.is_none());
+        assert!(!client.conditional_snapshots);
     }
 
     #[test]
@@ -407,7 +496,7 @@ mod tests {
             client.record_failure(now);
         }
         assert!(!client.restart_allowed(now));
-        assert!(client.poll_snapshot(true).is_none());
+        assert!(client.poll_snapshot(true, None).is_none());
         assert!(client.restart_allowed(now + RESTART_COOLDOWN));
         assert_eq!(client.consecutive_failures, 0);
     }

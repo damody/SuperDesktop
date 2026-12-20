@@ -44,9 +44,15 @@ fn main() -> io::Result<()> {
         } else {
             match serde_json::from_slice::<NotificationMutation>(&frame) {
                 Ok(mutation) => {
+                    let conditional =
+                        matches!(mutation, NotificationMutation::SnapshotSince { .. });
                     let response = registry.apply_mutation(mutation, unix_time_ms());
                     if let NotificationHostResponse::Snapshot(snapshot) = &response {
                         trace_compatibility(&format!("snapshot-icons={}", snapshot.icons.len()));
+                    } else if conditional
+                        && matches!(response, NotificationHostResponse::Accepted { changed: false, .. })
+                    {
+                        trace_compatibility("snapshot-unchanged");
                     }
                     response
                 }
