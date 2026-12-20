@@ -166,6 +166,13 @@ impl Drop for ComApartment {
     }
 }
 
+/// Keeps the calling thread's COM apartment alive across a series of status reads.
+pub fn with_system_status_apartment<T>(read: impl FnOnce() -> T) -> T {
+    // Individual providers still report COM failures through their usual status fields.
+    let _apartment = ComApartment::enter();
+    read()
+}
+
 pub fn audio_status() -> Result<AudioStatus, String> {
     let _apartment = ComApartment::enter()?;
     let (endpoint, endpoint_id) = default_audio_endpoint()?;

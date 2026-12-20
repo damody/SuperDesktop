@@ -6,6 +6,10 @@ use shell_provider_protocol::{
 use system_status_host::SystemStatusRuntime;
 
 fn main() -> io::Result<()> {
+    platform_win::common::system_status::with_system_status_apartment(serve)
+}
+
+fn serve() -> io::Result<()> {
     let mut runtime = SystemStatusRuntime::default();
     let input = io::stdin().lock();
     let mut output = io::stdout().lock();
