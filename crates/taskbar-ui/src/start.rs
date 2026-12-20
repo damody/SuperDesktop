@@ -960,6 +960,20 @@ const START_PANEL_PADDING: f32 = 16.0;
 const START_BACK_HEADER_HEIGHT: f32 = 40.0;
 const START_RESULT_MIN_HEIGHT: f32 = 50.0;
 
+struct CatalogScrollAnchor {
+    id: String,
+    index: usize,
+}
+
+impl CatalogScrollAnchor {
+    fn target_index(&self, results: &[SearchResult]) -> Option<usize> {
+        results
+            .iter()
+            .position(|item| item.id == self.id)
+            .filter(|&index| index != self.index)
+    }
+}
+
 fn result_icon_range(count: usize, top_item: usize, viewport_height: f32) -> Range<usize> {
     let top_item = top_item.min(count.saturating_sub(1));
     let visible_rows = (viewport_height / START_RESULT_MIN_HEIGHT).ceil() as usize;
@@ -1218,6 +1232,7 @@ pub struct StartView {
     composition_cursor: Option<usize>,
     home_scroll: ScrollHandle,
     results_scroll: ScrollHandle,
+    catalog_scroll_anchor: Option<CatalogScrollAnchor>,
     scrollbar_drag: Rc<Cell<Option<Pixels>>>,
     icon_cache: BTreeMap<String, Option<Arc<RenderImage>>>,
     icon_load_active: bool,
@@ -1295,6 +1310,7 @@ impl StartView {
             composition_cursor: None,
             home_scroll: ScrollHandle::new(),
             results_scroll: ScrollHandle::new(),
+            catalog_scroll_anchor: None,
             scrollbar_drag: Rc::default(),
             icon_cache: BTreeMap::new(),
             icon_load_active: false,
@@ -1390,6 +1406,7 @@ impl StartView {
                 Either::Right((packaged, remaining)) => {
                     if !packaged.is_empty() {
                         this.update(cx, |this, cx| {
+                            this.capture_catalog_scroll_anchor();
                             this.model.show_available_packaged_apps(&packaged);
                             cx.notify();
                         })
@@ -1402,6 +1419,7 @@ impl StartView {
             };
             this.update(cx, |this, cx| {
                 let focused_id = this.model.focused_result().map(|result| result.id);
+                this.capture_catalog_scroll_anchor();
                 if let Some(snapshot) = &this.pending_catalog {
                     Self::apply_catalog(&mut this.model, catalog, snapshot);
                 }
@@ -1426,6 +1444,7 @@ impl StartView {
                 };
                 if !packaged.is_empty() {
                     let focused_id = this.model.focused_result().map(|result| result.id);
+                    this.capture_catalog_scroll_anchor();
                     this.model.add_late_packaged_matches(&packaged);
                     let mut catalog = std::mem::take(&mut this.model.all_apps);
                     catalog.extend(packaged);
@@ -1483,7 +1502,31 @@ impl StartView {
 
     fn reset_results_scroll(&mut self) {
         self.results_scroll = ScrollHandle::new();
+        self.catalog_scroll_anchor = None;
         self.scrollbar_drag.set(None);
+    }
+
+    fn capture_catalog_scroll_anchor(&mut self) {
+        if self.catalog_scroll_anchor.is_some()
+            || self.model.page == StartPage::Home
+            || !self.model.query.trim().is_empty()
+            || self.results_scroll.offset().y >= px(0.)
+            || self.scrollbar_drag.get().is_some()
+        {
+            return;
+        }
+        let mut index = self.results_scroll.top_item();
+        if self.results_scroll.bounds_for_item(index).is_some_and(|row| {
+            row.bottom() + self.results_scroll.offset().y <= self.results_scroll.bounds().top()
+        }) {
+            index += 1;
+        }
+        if let Some(result) = self.model.results().get(index) {
+            self.catalog_scroll_anchor = Some(CatalogScrollAnchor {
+                id: result.id.clone(),
+                index,
+            });
+        }
     }
 
     fn search_cursor_utf16(&self) -> usize {
@@ -1995,9 +2038,19 @@ impl StartView {
         } else {
             Vec::new()
         };
+        let mut top_item = self.results_scroll.top_item();
+        if let Some(index) = self
+            .catalog_scroll_anchor
+            .take()
+            .filter(|_| self.scrollbar_drag.get().is_none())
+            .and_then(|anchor| anchor.target_index(&list_results))
+        {
+            self.results_scroll.scroll_to_top_of_item(index);
+            top_item = index;
+        }
         let list_icon_range = result_icon_range(
             list_results.len(),
-            self.results_scroll.top_item(),
+            top_item,
             window.viewport_size().height.as_f32(),
         );
         let focused_beyond_icon_range = self.model.focused_result
@@ -3518,6 +3571,23 @@ mod tests {
         assert!(!start.application_groups().contains_key(&StartAppCategory::Development));
         start.show_all_apps();
         assert_eq!(start.results(), vec![&browser]);
+    }
+
+    #[test]
+    fn catalog_scroll_anchor_tracks_the_visible_application_across_a_merge() {
+        let visible = result("visible", "Zulu");
+        let existing = result("existing", "Beta");
+        let inserted = result("inserted", "Alpha");
+        let anchor = CatalogScrollAnchor {
+            id: visible.id.clone(),
+            index: 1,
+        };
+        assert_eq!(anchor.target_index(&[existing.clone(), visible.clone()]), None);
+        assert_eq!(
+            anchor.target_index(&[inserted.clone(), existing.clone(), visible]),
+            Some(2)
+        );
+        assert_eq!(anchor.target_index(&[inserted, existing]), None);
     }
 
     #[test]
