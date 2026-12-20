@@ -63,7 +63,7 @@ use taskbar_ui::{
     HoverPreviewController, JumpListModel, JumpListView, LauncherInvocation, NotificationAreaModel,
     NotificationCenterAction, NotificationOverflowView, PreviewCard, ProgressState, ProviderState,
     ShowDesktopObservation, ShowDesktopPlan, ShowDesktopSession, ShowDesktopTarget, StartActions,
-    StartPowerAction, StartRenderProbe, StartResizeLimits, StartSnapshot, StartTaskbarPinActions, StartView, StatusRegion,
+    StartIconBatch, StartPowerAction, StartRenderProbe, StartResizeLimits, StartSnapshot, StartTaskbarPinActions, StartView, StatusRegion,
     SystemControlContextCommand, SystemControlContextKind, SystemControlContextView,
     SystemFlyoutKind, SystemFlyoutPresentation, SystemFlyoutTheme, SystemFlyoutView,
     SystemPerformanceView, SystemStatusAction, TaskAction, TaskFlyoutView, TaskViewEffect, TaskViewModel, TaskViewSurface,
@@ -4845,6 +4845,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     let start_render_probe = match (shell, duration) {
         (false, Some(_)) => match std::env::var("SUPERDESKTOP_VERIFICATION_START_RENDER").as_deref() {
             Ok("without-icons") => StartRenderProbe::WithoutIcons,
+            Ok("load-icons-without-painting") => StartRenderProbe::LoadIconsWithoutPainting,
             Ok("background-only") => StartRenderProbe::BackgroundOnly,
             _ => StartRenderProbe::Full,
         },
@@ -6054,8 +6055,15 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                             }),
                                         });
                                         if started.is_some() {
-                                            view = view.with_icon_batch_observer(Rc::new(|count| {
-                                                trace_action(&format!("start:icon-batch:{count}"));
+                                            view = view.with_icon_batch_observer(Rc::new(|batch| {
+                                                match batch {
+                                                    StartIconBatch::Requested(count) => {
+                                                        trace_action(&format!("start:icon-batch:{count}"));
+                                                    }
+                                                    StartIconBatch::Ready(count) => {
+                                                        trace_action(&format!("start:icon-batch-ready:{count}"));
+                                                    }
+                                                }
                                             }));
                                         }
                                         view.load_catalog(snapshot, move || {

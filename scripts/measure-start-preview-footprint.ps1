@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'CompareWinRust')][string]$WinRustTopbarExecutable,
     [Parameter(Mandatory, ParameterSetName = 'IsolateRendering')][switch]$IsolateRendering,
     [Parameter(ParameterSetName = 'IsolateRendering')][switch]$FullOnly,
+    [Parameter(ParameterSetName = 'IsolateRendering')][switch]$LoadIconsWithoutPainting,
     [ValidateRange(0, 240)][int]$FixtureShortcutCount = 0,
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('start-preview-footprint-' + [Guid]::NewGuid().ToString('N')))
 )
@@ -67,7 +68,10 @@ function Measure-Phase($Preview, [string]$RunDirectory, [string]$Phase, [IntPtr]
     }
 }
 
-$order = if ($FullOnly) {
+if ($LoadIconsWithoutPainting -and $FullOnly) { throw 'Choose one rendering probe.' }
+$order = if ($LoadIconsWithoutPainting) {
+    @('load-icons-without-painting', 'load-icons-without-painting')
+} elseif ($FullOnly) {
     @('superdesktop', 'superdesktop')
 } elseif ($IsolateRendering) {
     @('superdesktop', 'without-icons', 'background-only', 'background-only', 'without-icons', 'superdesktop')
@@ -113,7 +117,8 @@ $runs = @(
         $runError = $null
         try {
             if ($product -eq 'superdesktop') {
-                $preview = [SuperDesktopPrivatePreview]::Start($desktopExe, (Split-Path -Parent $desktopExe), 60000, $environment)
+                $captureMs = if ($LoadIconsWithoutPainting) { 40000 } else { 60000 }
+                $preview = [SuperDesktopPrivatePreview]::Start($desktopExe, (Split-Path -Parent $desktopExe), $captureMs, $environment)
                 if ($preview.WaitForExit(5000)) { throw 'SuperDesktop exited during warmup.' }
                 $closed = Measure-Phase $preview $directory 'taskbar-start-closed' ([IntPtr]::Zero)
                 [void]$preview.ClickStart()
@@ -147,11 +152,15 @@ $runs = @(
                 if (!($trace -match ' start:owned-opened$') -or !($trace -match ' start:closed$')) {
                     throw "The Start toggle did not complete in $mode."
                 }
-                if ($mode -ne 'superdesktop' -and ($trace -match ' start:icon-batch:')) {
+                if ($mode -in @('without-icons', 'background-only') -and ($trace -match ' start:icon-batch:')) {
                     throw "Start loaded icons in $mode."
+                }
+                if ($LoadIconsWithoutPainting -and !($trace -match ' start:icon-batch-ready:[1-9]\d*$')) {
+                    throw 'Start did not load any icons for the loading probe.'
                 }
                 $probe = switch ($mode) {
                     'without-icons' { 'WithoutIcons' }
+                    'load-icons-without-painting' { 'LoadIconsWithoutPainting' }
                     'background-only' { 'BackgroundOnly' }
                 }
                 if ($probe -and !($trace -match " start:render-probe:$probe$")) {
@@ -188,7 +197,7 @@ $runs = @(
 $complete = @($runs | Where-Object { $_.error }).Count -eq 0
 [ordered]@{
     scope = if ($IsolateRendering) {
-        'Private Windows desktops. SuperDesktop before Start, during Start in three rendering modes, and after Start closes.'
+        'Private Windows desktops. SuperDesktop before Start, while Start is open in the selected rendering modes, and after Start closes.'
     } else {
         'Private Windows desktops. SuperDesktop taskbar before, during, and after Start. WinRust standalone Start preview only.'
     }

@@ -56,7 +56,7 @@ pub use show_desktop::{
 };
 pub use start::{
     StartAccessibilityNode, StartActions, StartAvailability, StartControl, StartEffect,
-    StartFailure, StartModel, StartPage, StartPowerAction, StartRenderProbe, StartResizeLimits, StartSnapshot,
+    StartFailure, StartIconBatch, StartModel, StartPage, StartPowerAction, StartRenderProbe, StartResizeLimits, StartSnapshot,
     StartSource, StartTaskbarPinActions, StartView,
 };
 pub use start_search::StartSearch;

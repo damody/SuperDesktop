@@ -1208,7 +1208,13 @@ pub enum StartRenderProbe {
     #[default]
     Full,
     WithoutIcons,
+    LoadIconsWithoutPainting,
     BackgroundOnly,
+}
+
+pub enum StartIconBatch {
+    Requested(usize),
+    Ready(usize),
 }
 
 struct SearchTextLayout {
@@ -1240,7 +1246,7 @@ pub struct StartView {
     scrollbar_drag: Rc<Cell<Option<Pixels>>>,
     icon_cache: BTreeMap<String, Option<Arc<RenderImage>>>,
     icon_load_active: bool,
-    icon_batch_observer: Option<Rc<dyn Fn(usize)>>,
+    icon_batch_observer: Option<Rc<dyn Fn(StartIconBatch)>>,
     render_probe: StartRenderProbe,
     show_categories: bool,
     pending_catalog: Option<StartSnapshot>,
@@ -1646,7 +1652,7 @@ impl StartView {
         self
     }
 
-    pub fn with_icon_batch_observer(mut self, observer: Rc<dyn Fn(usize)>) -> Self {
+    pub fn with_icon_batch_observer(mut self, observer: Rc<dyn Fn(StartIconBatch)>) -> Self {
         self.icon_batch_observer = Some(observer);
         self
     }
@@ -1953,7 +1959,7 @@ impl StartView {
                 .collect::<Vec<_>>();
             if !pending.is_empty() {
                 if let Some(observer) = &self.icon_batch_observer {
-                    observer(pending.len());
+                    observer(StartIconBatch::Requested(pending.len()));
                 }
                 self.icon_load_active = true;
                 let executor = cx.background_executor().clone();
@@ -1986,12 +1992,20 @@ impl StartView {
                         this.icon_cache.extend(local.into_iter().map(|(id, icon)| {
                             (id, icon.as_ref().and_then(icon_render_image))
                         }));
+                        if this.render_probe == StartRenderProbe::LoadIconsWithoutPainting
+                            && let Some(observer) = &this.icon_batch_observer
+                        {
+                            observer(StartIconBatch::Ready(this.ready_icon_count()));
+                        }
                         cx.notify();
                     })
                     .ok();
                 })
                 .detach();
             }
+        }
+        if self.render_probe == StartRenderProbe::LoadIconsWithoutPainting {
+            return BTreeMap::new();
         }
         results
             .into_iter()
