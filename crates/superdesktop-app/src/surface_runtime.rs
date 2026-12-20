@@ -2542,7 +2542,11 @@ impl TaskIconCache {
         changed
     }
 
-    fn request_missing(&mut self, executor: &gpui::BackgroundExecutor) {
+    fn request_missing(
+        &mut self,
+        executor: &gpui::BackgroundExecutor,
+        wake: &async_channel::Sender<()>,
+    ) {
         if self.in_flight.is_some() {
             return;
         }
@@ -2560,6 +2564,7 @@ impl TaskIconCache {
         }
         let (sender, receiver) = mpsc::sync_channel(1);
         self.in_flight = Some(receiver);
+        let wake = wake.clone();
         executor
             .spawn(async move {
                 let results = sources
@@ -2569,7 +2574,9 @@ impl TaskIconCache {
                         (source, icon)
                     })
                     .collect();
-                let _ = sender.send(results);
+                if sender.send(results).is_ok() {
+                    let _ = wake.try_send(());
+                }
             })
             .detach();
     }
@@ -7367,8 +7374,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         );
                         let mut pending_notification = None;
                         let mut pending_superexplorer_focus = None::<PendingSuperExplorerFocus>;
+                        let window_wake = taskbar_wake.clone();
                         let mut task_windows = TaskWindowInventory::subscribe_with_wake(move || {
-                            let _ = taskbar_wake.try_send(());
+                            let _ = window_wake.try_send(());
                         });
                         let mut task_inputs = None;
                         let mut tasks = TaskbarTasks::default();
@@ -7400,8 +7408,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             // changes can wake either mode before its fallback check.
                             let fast_refresh = shell
                                 || active_animations
-                                || refresh_settings.borrow().taskbar.auto_hide
-                                || refresh_task_icons.borrow().in_flight.is_some();
+                                || refresh_settings.borrow().taskbar.auto_hide;
                             let fallback = Duration::from_millis(if fast_refresh { 50 } else { 125 });
                             let wait_started = Instant::now();
                             let earliest_refresh = wait_started + Duration::from_millis(25);
@@ -7675,7 +7682,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 trace_action("taskbar:icons-ready");
                             }
                             if tasks_changed || (icons_in_flight && icons.in_flight.is_none()) {
-                                icons.request_missing(&refresh_background);
+                                icons.request_missing(&refresh_background, &taskbar_wake);
                             }
                             drop(icons);
                             let (_, status_result, taskbar_result) =
