@@ -2085,7 +2085,7 @@ fn alt_tab_cards() -> (Vec<PreviewCard>, bool) {
     (cards, has_foreground)
 }
 
-fn alt_tab_monitor(monitors: &[MonitorRecord]) -> Option<&MonitorRecord> {
+fn primary_taskbar_monitor(monitors: &[MonitorRecord]) -> Option<&MonitorRecord> {
     monitors.iter().find(|monitor| monitor.primary).or_else(|| monitors.first())
 }
 
@@ -2974,13 +2974,17 @@ impl LiveTaskbar {
 fn invoke_taskbar_launcher(
     app: &mut App,
     taskbars: &[LiveTaskbar],
+    primary_monitor: Option<&str>,
     invocation: LauncherInvocation,
 ) -> bool {
     // A global shortcut should act on the launcher already open on any live display.
     let attached = || taskbars.iter().filter(|surface| surface.is_attached());
+    let closed = || attached().filter(|surface| surface.start.borrow().is_none());
+    let is_primary = |surface: &LiveTaskbar| primary_monitor == Some(surface.monitor_name.as_str());
     let callback = attached()
         .filter(|surface| surface.start.borrow().is_some())
-        .chain(attached().filter(|surface| surface.start.borrow().is_none()))
+        .chain(closed().filter(|surface| is_primary(surface)))
+        .chain(closed().filter(|surface| !is_primary(surface)))
         .find_map(|surface| {
             surface
                 .handle
@@ -3089,15 +3093,25 @@ fn verify_discovered_taskbar(
         .ok()
         .flatten()
         .ok_or("new taskbar is missing Start callback")?;
-    open_start(LauncherInvocation::FocusSearch, app);
+    let mut switched = monitors.clone();
+    switched[0].primary = false;
+    switched[1].primary = true;
+    let new_primary = primary_taskbar_monitor(&switched).map(|monitor| monitor.device_name.as_str());
+    let old_primary = Some(primary.device_name.as_str());
+    if !invoke_taskbar_launcher(app, &taskbars.borrow(), new_primary, LauncherInvocation::FocusSearch)
+        || taskbars.borrow()[0].start.borrow().is_some()
+    {
+        return Err("launcher did not use the updated primary display");
+    }
     let opened = new_start.borrow().ok_or("new taskbar could not open Start")?;
-    if !invoke_taskbar_launcher(app, &taskbars.borrow(), LauncherInvocation::FocusSearch)
+    trace_action("taskbar:launcher-primary-switch-verified");
+    if !invoke_taskbar_launcher(app, &taskbars.borrow(), old_primary, LauncherInvocation::FocusSearch)
         || new_start.borrow().as_ref().map(|handle| handle.window_id()) != Some(opened.window_id())
         || taskbars.borrow()[0].start.borrow().is_some()
     {
         return Err("launcher shortcut did not reuse Start on the secondary display");
     }
-    if !invoke_taskbar_launcher(app, &taskbars.borrow(), LauncherInvocation::ToggleStart) {
+    if !invoke_taskbar_launcher(app, &taskbars.borrow(), old_primary, LauncherInvocation::ToggleStart) {
         return Err("launcher shortcut could not toggle Start on the secondary display");
     }
     if new_start.borrow().is_some() {
@@ -3116,12 +3130,12 @@ fn verify_discovered_taskbar(
     {
         return Err("secondary Start survived after its taskbar detached");
     }
-    if !invoke_taskbar_launcher(app, &live, LauncherInvocation::FocusSearch)
+    if !invoke_taskbar_launcher(app, &live, new_primary, LauncherInvocation::FocusSearch)
         || live[0].start.borrow().is_none()
     {
         return Err("launcher could not move to the remaining display after detach");
     }
-    invoke_taskbar_launcher(app, &live, LauncherInvocation::ToggleStart);
+    invoke_taskbar_launcher(app, &live, new_primary, LauncherInvocation::ToggleStart);
     let monitor = &monitors[1];
     let update = AttachedTaskbarMonitor {
         monitor: monitor.clone(),
@@ -7608,7 +7622,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         }
                                         let monitors = admitted_taskbar_monitors(snapshot.monitors, all_monitors);
                                         let alt_tab_display_changed =
-                                            alt_tab_monitor(&task_monitors) != alt_tab_monitor(&monitors);
+                                            primary_taskbar_monitor(&task_monitors) != primary_taskbar_monitor(&monitors);
                                         layout_changed = task_monitors != monitors;
                                         if layout_changed {
                                             task_monitors.clone_from(&monitors);
@@ -7928,7 +7942,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 } else {
                                                     (LauncherInvocation::ToggleStart, "shell-hotkey:start-toggle")
                                                 };
-                                            if invoke_taskbar_launcher(app, &taskbars, invocation) {
+                                            let primary = primary_taskbar_monitor(&task_monitors)
+                                                .map(|monitor| monitor.device_name.as_str());
+                                            if invoke_taskbar_launcher(app, &taskbars, primary, invocation) {
                                                 trace_action(trace);
                                             } else {
                                                 report_error(
@@ -8000,7 +8016,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         }
                                         ShellHotkeyAction::AltTabForward
                                         | ShellHotkeyAction::AltTabBackward => {
-                                            if let Some(monitor) = alt_tab_monitor(&task_monitors) {
+                                            if let Some(monitor) = primary_taskbar_monitor(&task_monitors) {
                                                 open_or_cycle_alt_tab(
                                                     app,
                                                     &refresh_alt_tab_window,
@@ -10899,7 +10915,7 @@ mod live_parity_tests {
 
     #[test]
     fn alt_tab_uses_the_latest_primary_display_and_its_work_area() {
-        use super::{alt_tab_monitor, alt_tab_options};
+        use super::{alt_tab_options, primary_taskbar_monitor};
 
         let bounds = ScreenRect { left: 0, top: 0, right: 1920, bottom: 1080 };
         let first = MonitorRecord {
@@ -10919,18 +10935,18 @@ mod live_parity_tests {
             dpi_x: 144,
             dpi_y: 144,
         };
-        assert_eq!(alt_tab_monitor(std::slice::from_ref(&first)), Some(&first));
+        assert_eq!(primary_taskbar_monitor(std::slice::from_ref(&first)), Some(&first));
         let mut old_secondary = first;
         old_secondary.primary = false;
         let monitors = [old_secondary, second.clone()];
-        let selected = alt_tab_monitor(&monitors).unwrap();
+        let selected = primary_taskbar_monitor(&monitors).unwrap();
         assert_eq!(selected, &second);
         let Some(WindowBounds::Windowed(rect)) = alt_tab_options(selected, 4).window_bounds else {
             panic!("expected a bounded Alt+Tab window");
         };
         assert!(rect.origin.x >= px(-1920.0 / 1.5));
         assert!(rect.origin.x + rect.size.width <= px(0.0));
-        assert!(alt_tab_monitor(&[]).is_none());
+        assert!(primary_taskbar_monitor(&[]).is_none());
     }
 
     #[test]
