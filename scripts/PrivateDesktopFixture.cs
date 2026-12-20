@@ -357,6 +357,34 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
     // The task fixture hides Search and Task View, leaving the first task at x=44.
     public long ClickFirstTask() { return ClickTaskbar(66); }
 
+    public void OpenTaskbarContext()
+    {
+        IntPtr taskbar = TaskbarHandle();
+        if (!GetClientRect(taskbar, out Rect bounds)) throw new Win32Exception();
+        PostMouseClick(taskbar, bounds.Right / 2, bounds.Bottom / 2, true);
+    }
+
+    public IntPtr[] VisibleOwnedWindows()
+    {
+        var windows = new List<IntPtr>();
+        if (!EnumDesktopWindows(desktop, (window, _) =>
+        {
+            GetWindowThreadProcessId(window, out int owner);
+            if (owner == Id && IsWindowVisible(window)) windows.Add(window);
+            return true;
+        }, IntPtr.Zero))
+            throw new Win32Exception();
+        return windows.ToArray();
+    }
+
+    public void ClickOwnedWindowAt(IntPtr window, int screenX, int screenY)
+    {
+        if (GetWindowThreadProcessId(window, out int owner) == 0 || owner != Id)
+            throw new InvalidOperationException("The private preview no longer owns the selected window.");
+        ScreenPoint position = ClientPoint(window, screenX, screenY);
+        PostMouseClick(window, position.X, position.Y, false);
+    }
+
     public IntPtr StartMenuHandle()
     {
         IntPtr start = ApplicationWindowHandle(Id);
