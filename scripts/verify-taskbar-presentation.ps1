@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)]
     [string]$Executable,
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ("superdesktop-taskbar-presentation-" + [Guid]::NewGuid().ToString('N'))),
-    [switch]$VerifyPreviewRetirement
+    [switch]$VerifyPreviewRetirement,
+    [switch]$MeasureChildControlUpdates
 )
 
 Set-StrictMode -Version Latest
@@ -71,6 +72,11 @@ try {
         Wait-ForPresentedTasks 'created' ($baselineCount + 1) $start
         # Let the asynchronous fixture icon settle before observing visibility changes.
         Start-Sleep -Milliseconds 250
+        if ($MeasureChildControlUpdates) {
+            $childEventStart = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            $fixture.EmitChildWindowNameEvents(80, 25)
+            $childEventEnd = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        }
         $start = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
         $fixture.SetCloaked($true)
         Wait-ForPresentedTasks 'cloaked' $baselineCount $start
@@ -137,4 +143,13 @@ if ($presentationCount -lt 3 -or $settingsCopyCount -ne 1) {
     throw "Expected unchanged settings to reuse one snapshot across the $presentationCount presentations. Saw $settingsCopyCount copies. See $trace."
 }
 $observations.ToArray() | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runDirectory 'task-visibility.json')
+if ($MeasureChildControlUpdates) {
+    $wakes = @($events | Where-Object {
+        $_ -match '^(\d+) taskbar:refresh-event$' -and
+            [long]$Matches[1] -ge $childEventStart -and [long]$Matches[1] -le $childEventEnd
+    }).Count
+    [ordered]@{ childNameEvents = 80; durationMs = $childEventEnd - $childEventStart; eventWakes = $wakes } |
+        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runDirectory 'child-event-wakes.json')
+    Write-Output "The child control workload overlapped $wakes event wakes."
+}
 Write-Output "Taskbar window changes and clock verified with $settingsCopyCount copy across $presentationCount presentations. See $trace."

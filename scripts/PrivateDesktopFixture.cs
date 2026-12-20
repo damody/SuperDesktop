@@ -318,6 +318,34 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
             if (!ShowWindowAsync(window, command)) throw new Win32Exception();
         }
 
+        public void EmitChildWindowNameEvents(int count, int intervalMs)
+        {
+            Exception failure = null;
+            var worker = new Thread(() =>
+            {
+                IntPtr child = IntPtr.Zero;
+                try
+                {
+                    if (!SetThreadDesktop(desktop)) throw new Win32Exception();
+                    const uint ChildStyle = 0x40000000;
+                    const uint ObjectNameChange = 0x800C;
+                    child = CreateWindowEx(0, "STATIC", "Native control fixture", ChildStyle,
+                        0, 0, 1, 1, window, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                    if (child == IntPtr.Zero) throw new Win32Exception();
+                    for (int eventIndex = 0; eventIndex < count; eventIndex++)
+                    {
+                        NotifyWinEvent(ObjectNameChange, child, 0, 0);
+                        Thread.Sleep(intervalMs);
+                    }
+                }
+                catch (Exception error) { failure = error; }
+                finally { if (child != IntPtr.Zero) DestroyWindow(child); }
+            });
+            worker.Start();
+            worker.Join();
+            if (failure != null) throw failure;
+        }
+
         public void Dispose()
         {
             stop.Set();
@@ -327,6 +355,9 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
     }
 
     public TaskWindow CreateTaskWindow() { return new TaskWindow(desktop); }
+
+    [DllImport("user32.dll")]
+    private static extern void NotifyWinEvent(uint eventId, IntPtr hwnd, int objectId, int childId);
 
     public bool ChangeTrayIcon(TaskWindow fixture, int expectedHostPid, bool add)
     {

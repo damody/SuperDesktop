@@ -16,7 +16,7 @@ use std::{
 
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_SHOW,
     EVENT_OBJECT_STATECHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_DESKTOPSWITCH,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, OBJID_WINDOW,
     WINEVENT_OUTOFCONTEXT, WS_CHILD,
@@ -838,6 +838,11 @@ unsafe extern "system" fn task_window_event(
             match event {
                 EVENT_SYSTEM_DESKTOPSWITCH => events.rescan = true,
                 EVENT_SYSTEM_FOREGROUND => events.foreground = true,
+                EVENT_OBJECT_PARENTCHANGE
+                    if object == OBJID_WINDOW.0 && child == 0 && !hwnd.is_invalid() =>
+                {
+                    events.mark_window(hwnd.0 as isize);
+                }
                 EVENT_OBJECT_LOCATIONCHANGE
                     if object == OBJID_WINDOW.0 && child == 0 && !hwnd.is_invalid() =>
                 {
@@ -865,6 +870,14 @@ unsafe extern "system" fn task_window_event(
                 | EVENT_SYSTEM_MINIMIZEEND
                     if !hwnd.is_invalid() && object == OBJID_WINDOW.0 && child == 0 =>
                 {
+                    // OBJID_WINDOW also describes native control HWNDs. The
+                    // inventory only reads top-level windows, so control
+                    // activity should not wake the consumer.
+                    if unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32 & WS_CHILD.0 != 0 {
+                        return false;
+                    }
+                    // A retired HWND has no readable style and still needs
+                    // to reach the consumer for removal.
                     events.mark_window(hwnd.0 as isize);
                 }
                 _ => return false,
@@ -958,6 +971,7 @@ impl TaskWindowInventory {
                 (EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH),
                 (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
                 (EVENT_OBJECT_STATECHANGE, EVENT_OBJECT_NAMECHANGE),
+                (EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_PARENTCHANGE),
                 (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
             ] {
                 // SAFETY: this thread owns the message loop and unregisters each
@@ -1961,6 +1975,49 @@ mod tests {
             }
         };
         wait_for(&mut inventory, Some(("inventory before", false)));
+        let child = TestWindow(
+            unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    w!("inventory control"),
+                    WS_CHILD,
+                    0,
+                    0,
+                    1,
+                    1,
+                    Some(hwnd),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .unwrap(),
+        );
+        let before_control_activity = wake_count.get();
+        for event in [
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_STATECHANGE,
+            EVENT_OBJECT_NAMECHANGE,
+        ] {
+            unsafe {
+                task_window_event(HWINEVENTHOOK::default(), event, child.0, OBJID_WINDOW.0, 0, 0, 0)
+            };
+        }
+        assert_eq!(wake_count.get(), before_control_activity);
+        // A former top-level window must still be removed after reparenting.
+        let child_identity = child.0.0 as isize;
+        inventory.windows.insert(child_identity, snapshot_one(child.0).unwrap());
+        unsafe { NotifyWinEvent(EVENT_OBJECT_PARENTCHANGE, child.0, OBJID_WINDOW.0, 0) };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while inventory.windows.contains_key(&child_identity) {
+            let mut message = MSG::default();
+            let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) };
+            inventory.refresh(Instant::now()).unwrap();
+            assert!(Instant::now() < deadline, "parent change did not retire the task");
+        }
+        drop(child);
+
         let before_title_change = wake_count.get();
         // SAFETY: updates only the hidden, test-owned window.
         unsafe {
