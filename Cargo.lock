@@ -4119,6 +4119,7 @@ dependencies = [
  "gpui",
  "gpui_windows",
  "image",
+ "log",
  "platform-win",
  "raw-window-handle",
  "settings-store",

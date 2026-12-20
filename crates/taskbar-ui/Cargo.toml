@@ -21,4 +21,5 @@ unicode-segmentation = "1.13"
 
 [dev-dependencies]
 gpui_windows.workspace = true
+log = "0.4"
 raw-window-handle.workspace = true

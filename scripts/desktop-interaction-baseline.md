@@ -200,6 +200,23 @@ disabled, and a flat background in the same-size window. The comparison keeps
 the background catalog load and native window configuration in all three
 modes. `-FullOnly` repeats the normal Start lifecycle for release comparisons.
 
+To check the DirectX renderer after changes to its scratch targets, build and
+run the test window on a private desktop:
+
+```powershell
+cargo build --locked --offline --release -p taskbar-ui --example directx_render_targets_headful
+pwsh -File scripts/verify-directx-render-targets.ps1 `
+  -Executable target/release/examples/directx_render_targets_headful.exe
+```
+
+The test runs DirectComposition and the HWND swap chain separately. Each run
+paints a solid frame, a vector path, a path with nested content and backdrop
+blur, and both effects again after resizing. A second resize returns to a solid
+frame before applying blur alone. The report records the painted dimensions
+and fails on renderer errors. If the vendored renderer changed since the
+previous build, clean the `gpui_windows` release package from the target
+directory first so Cargo recompiles it from the updated vendor sources.
+
 ### Matched release preview on 2026-12-20
 
 Windows 11 build 26300, 32 logical processors. The earlier Start benchmark
