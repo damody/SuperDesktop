@@ -242,6 +242,8 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
                         const uint NoActivate = 0x08000000;
                         const uint VisibleOverlappedWindow = 0x10CF0000;
                         if (!SetThreadDesktop(desktop)) throw new Win32Exception();
+                        if (SetThreadDpiAwarenessContext(new IntPtr(-4)) == IntPtr.Zero)
+                            throw new Win32Exception();
                         window = CreateWindowEx(NoActivate, "STATIC", "SuperDesktop task activation fixture",
                             VisibleOverlappedWindow, 128, 144, 380, 270, IntPtr.Zero, IntPtr.Zero,
                             IntPtr.Zero, IntPtr.Zero);
@@ -284,8 +286,16 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
 
         public int[] Bounds()
         {
-            if (!GetWindowRect(window, out var rectangle)) throw new Win32Exception();
-            return new[] { rectangle.Left, rectangle.Top, rectangle.Right, rectangle.Bottom };
+            IntPtr previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
+            try
+            {
+                if (!GetWindowRect(window, out var rectangle)) throw new Win32Exception();
+                return new[] { rectangle.Left, rectangle.Top, rectangle.Right, rectangle.Bottom };
+            }
+            finally
+            {
+                if (previous != IntPtr.Zero) SetThreadDpiAwarenessContext(previous);
+            }
         }
 
         public void Minimize() { ChangeDisplayState(6); }

@@ -46,7 +46,7 @@ use windows::Win32::{
             GetWindowTextW, GetWindowThreadProcessId, HTCLIENT, HTTOP, HWND_TOPMOST, IsIconic,
             IsWindow, IsWindowVisible, PBT_APMRESUMEAUTOMATIC, PostMessageW,
             RegisterWindowMessageW, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_SETHIGHCONTRAST,
-            SPI_SETWORKAREA, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, SW_SHOWNOACTIVATE,
+            SPI_SETWORKAREA, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA,
             SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
             SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement,
             SetWindowPos, ShowWindow, ShowWindowAsync, WINDOWPLACEMENT, WM_CLOSE, WM_DISPLAYCHANGE,
@@ -594,28 +594,6 @@ pub fn shelve_minimized_window_to_owned_identity(
     unsafe { SetWindowPlacement(hwnd, &placement) }
         .map_err(|error| format!("minimized shelf placement failed: {error}"))?;
     Ok(MinimizedShelfOutcome::Shelved)
-}
-
-pub fn unshelve_minimized_window_to_owned_identity(
-    hwnd_identity: isize,
-    process_id: u32,
-    window_identity: &str,
-) -> Result<(), String> {
-    let hwnd = HWND(hwnd_identity as *mut c_void);
-    let observed = snapshot_one(hwnd).ok_or("task-window-retired")?;
-    if observed.process_id != process_id || observed.window_identity != window_identity {
-        return Err("task-window-identity-mismatch".into());
-    }
-    let mut placement = WINDOWPLACEMENT {
-        length: size_of::<WINDOWPLACEMENT>() as u32,
-        ..Default::default()
-    };
-    unsafe { GetWindowPlacement(hwnd, &mut placement) }
-        .map_err(|error| format!("minimized shelf restore query failed: {error}"))?;
-    placement.flags |= WPF_SETMINPOSITION;
-    placement.ptMinPosition = POINT { x: -1, y: -1 };
-    unsafe { SetWindowPlacement(hwnd, &placement) }
-        .map_err(|error| format!("minimized shelf restore failed: {error}"))
 }
 
 impl MinimizedWindowShelf {
@@ -1551,9 +1529,9 @@ pub fn apply_window_action(hwnd_identity: isize, action: WindowAction) -> Result
         WindowAction::Activate => unsafe { SetForegroundWindow(hwnd) }
             .ok()
             .map_err(|e| e.to_string()),
-        WindowAction::Restore => restore_and_show_window(hwnd),
+        WindowAction::Restore => show_with_saved_placement(hwnd),
         WindowAction::RestoreAndActivate => {
-            prepare_window_for_activation(hwnd)?;
+            show_with_saved_placement(hwnd)?;
             unsafe { SetForegroundWindow(hwnd).as_bool() }
                 .then_some(())
                 .ok_or_else(|| "task-window-foreground-denied".into())
@@ -1565,40 +1543,18 @@ pub fn apply_window_action(hwnd_identity: isize, action: WindowAction) -> Result
     }
 }
 
-fn prepare_window_for_activation(hwnd: HWND) -> Result<(), String> {
-    // These states are sampled from the live window because the taskbar snapshot
-    // may predate a minimize or maximize event.
-    if unsafe { IsIconic(hwnd).as_bool() } {
-        // A subsequent SW_SHOWNOACTIVATE would undo a restore to maximized.
-        unsafe { ShowWindowAsync(hwnd, SW_RESTORE) }
-            .ok()
-            .map_err(|error| error.to_string())?;
+fn show_with_saved_placement(hwnd: HWND) -> Result<(), String> {
+    // A second show command can undo the maximized state restored by SW_RESTORE.
+    let command = if unsafe { IsIconic(hwnd).as_bool() } {
+        SW_RESTORE
     } else if !unsafe { IsWindowVisible(hwnd).as_bool() } {
-        // SW_SHOWNA reveals the current placement, including a maximized window.
-        unsafe { ShowWindowAsync(hwnd, SW_SHOWNA) }
-            .ok()
-            .map_err(|error| error.to_string())?;
-    }
-    Ok(())
-}
-
-fn restore_and_show_window(hwnd: HWND) -> Result<(), String> {
-    // The minimized shelf restores its exact minimized placement before this
-    // call. Restore without changing normal geometry, z-order, or foreground.
-    let _ = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
-    let _ = unsafe { ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE) };
-    unsafe {
-        SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        )
-    }
-    .map_err(|error| error.to_string())
+        SW_SHOWNA
+    } else {
+        return Ok(());
+    };
+    unsafe { ShowWindowAsync(hwnd, command) }
+        .ok()
+        .map_err(|error| error.to_string())
 }
 
 pub fn apply_window_action_to_owned_identity(
@@ -2180,34 +2136,29 @@ mod tests {
     }
 
     #[test]
-    fn restore_path_reinstates_shelf_visibility_without_geometry_or_activation() {
+    fn restore_path_uses_one_show_command_for_the_saved_placement() {
         let source = include_str!("taskbar.rs");
         let restore = source
-            .split("fn restore_and_show_window")
+            .split("fn show_with_saved_placement")
             .nth(1)
             .and_then(|tail| {
                 tail.split("pub fn apply_window_action_to_owned_identity")
                     .next()
             })
             .unwrap();
-        for required in [
-            "ShowWindowAsync(hwnd, SW_RESTORE)",
-            "ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE)",
-            "SWP_NOMOVE",
-            "SWP_NOSIZE",
-            "SWP_NOZORDER",
-            "SWP_NOACTIVATE",
-            "SWP_SHOWWINDOW",
-        ] {
+        for required in ["IsIconic", "IsWindowVisible", "SW_RESTORE", "SW_SHOWNA"] {
             assert!(
                 restore.contains(required),
                 "missing restore token: {required}"
             );
         }
+        assert_eq!(restore.matches("ShowWindowAsync(").count(), 1);
+        assert!(!restore.contains("SetWindowPos"));
+        assert!(!restore.contains("SetForegroundWindow"));
     }
 
     #[test]
-    fn preparing_task_windows_keeps_their_bounds_and_maximized_state() {
+    fn restoring_task_windows_keeps_their_bounds_and_maximized_state() {
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, DispatchMessageW, IsZoomed, MSG, PM_REMOVE,
             PeekMessageW, WINDOW_STYLE, WS_MAXIMIZE, WS_POPUP,
@@ -2251,7 +2202,8 @@ mod tests {
                     apply_switchable_window_action(&stale, WindowAction::Close),
                     Err("task-window-identity-mismatch".into()),
                 );
-                prepare_window_for_activation(hwnd).expect("prepare visible task window");
+                apply_window_action(hwnd.0 as isize, WindowAction::Restore)
+                    .expect("restore visible task window");
                 let mut after = RECT::default();
                 GetWindowRect(hwnd, &mut after).expect("read bounds after activation");
                 assert_eq!(after, before);
@@ -2259,7 +2211,8 @@ mod tests {
 
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
                 assert!(IsIconic(hwnd).as_bool());
-                prepare_window_for_activation(hwnd).expect("prepare minimized task window");
+                apply_window_action(hwnd.0 as isize, WindowAction::Restore)
+                    .expect("restore minimized task window");
                 let mut message = MSG::default();
                 while PeekMessageW(&mut message, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
                     DispatchMessageW(&message);

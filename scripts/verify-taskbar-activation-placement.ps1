@@ -1,7 +1,8 @@
 #Requires -Version 7.0
 param(
     [Parameter(Mandatory)][string]$Executable,
-    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-task-placement-' + [Guid]::NewGuid().ToString('N')))
+    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-task-placement-' + [Guid]::NewGuid().ToString('N'))),
+    [switch]$VerifyShowDesktop
 )
 
 Set-StrictMode -Version Latest
@@ -26,11 +27,16 @@ $settings = New-Item -ItemType Directory -Path (Join-Path $root 'SuperDesktop')
 if (-not ('SuperDesktopPrivatePreview' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot 'PrivateDesktopFixture.cs')
 }
+if ($VerifyShowDesktop) {
+    Add-Type -AssemblyName UIAutomationClient
+    Add-Type -AssemblyName UIAutomationTypes
+}
 $environment = [Collections.Generic.Dictionary[string,string]]::new()
 $environment.Add('LOCALAPPDATA', $root)
 $environment.Add('SUPERDESKTOP_VERIFICATION_SURFACE', $null)
 $environment.Add('SUPERDESKTOP_VERIFICATION_STATE_MATRIX', $null)
 $environment.Add('SUPERDESKTOP_ACTION_TRACE', $trace)
+if ($VerifyShowDesktop) { $environment.Add('SUPERDESKTOP_LOCALE', 'en-US') }
 
 function Wait-For([scriptblock]$Condition, [int]$TimeoutMs) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -39,6 +45,21 @@ function Wait-For([scriptblock]$Condition, [int]$TimeoutMs) {
         Start-Sleep -Milliseconds 20
     } while ($clock.ElapsedMilliseconds -lt $TimeoutMs)
     return $false
+}
+
+function Click-ShowDesktop {
+    $taskbar = $preview.TaskbarHandle()
+    $element = [Windows.Automation.AutomationElement]::FromHandle($taskbar)
+    $controls = $element.FindAll(
+        [Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition
+    )
+    $corner = $controls | Where-Object { $_.Current.Name -in @('Show desktop', '顯示桌面') } | Select-Object -First 1
+    if (!$corner) {
+        $labels = $controls | ForEach-Object { $_.Current.Name } | Where-Object { $_ }
+        throw "The private taskbar Show Desktop button was not available. Visible labels: $($labels -join ', '). See $trace."
+    }
+    $bounds = $corner.Current.BoundingRectangle
+    $preview.ClickOwnedWindowAt($taskbar, [int]($bounds.Left + $bounds.Width / 2), [int]($bounds.Top + $bounds.Height / 2))
 }
 
 $preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), 22000, $environment)
@@ -54,6 +75,7 @@ try {
             if ($maximized) {
                 $target.Maximize()
                 if (!(Wait-For { $target.IsMaximized } 1500)) { throw 'The fixture did not maximize.' }
+                Start-Sleep -Milliseconds 150
             }
             $before = $target.Bounds()
             if ($minimized) {
@@ -89,12 +111,57 @@ try {
             $target.Dispose()
         }
     }
+    $showDesktop = $null
+    if ($VerifyShowDesktop) {
+        $fixtures = [Collections.Generic.List[object]]::new()
+        try {
+            $normal = $preview.CreateTaskWindow()
+            $fixtures.Add($normal)
+            $maximizedWindow = $preview.CreateTaskWindow()
+            $fixtures.Add($maximizedWindow)
+            $alreadyMinimized = $preview.CreateTaskWindow()
+            $fixtures.Add($alreadyMinimized)
+            $maximizedWindow.Maximize()
+            $alreadyMinimized.Minimize()
+            if (!(Wait-For { $maximizedWindow.IsMaximized -and $alreadyMinimized.IsMinimized } 1500)) {
+                throw 'The Show Desktop fixture did not reach the initial states.'
+            }
+            Start-Sleep -Milliseconds 150
+            $normalBefore = $normal.Bounds()
+            $maximizedBefore = $maximizedWindow.Bounds()
+            Click-ShowDesktop
+            if (!(Wait-For { $normal.IsMinimized -and $maximizedWindow.IsMinimized } 1500)) {
+                throw "Show Desktop did not minimize both fixture windows. See $trace."
+            }
+            Click-ShowDesktop
+            if (!(Wait-For { !$normal.IsMinimized -and !$maximizedWindow.IsMinimized } 1500)) {
+                throw "Show Desktop did not restore both fixture windows. See $trace."
+            }
+            Start-Sleep -Milliseconds 150
+            $normalAfter = $normal.Bounds()
+            $maximizedAfter = $maximizedWindow.Bounds()
+            $showDesktop = [ordered]@{
+                normalBefore = $normalBefore; normalAfter = $normalAfter
+                maximizedBefore = $maximizedBefore; maximizedAfter = $maximizedAfter
+                maximizedRestored = $maximizedWindow.IsMaximized
+                previouslyMinimizedPreserved = $alreadyMinimized.IsMinimized
+            }
+            $showDesktop | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'show-desktop-placement.json')
+            if ($normal.IsMaximized -or !$showDesktop.maximizedRestored -or !$showDesktop.previouslyMinimizedPreserved -or
+                ($normalBefore -join ',') -ne ($normalAfter -join ',') -or
+                ($maximizedBefore -join ',') -ne ($maximizedAfter -join ',')) {
+                throw "Show Desktop changed the fixture placement or display state. See $root."
+            }
+        } finally {
+            foreach ($fixture in $fixtures) { $fixture.Dispose() }
+        }
+    }
     if (!$preview.WaitForExit(23000) -or $preview.ExitCode -ne 0) {
         throw "The private preview did not exit normally. See $trace."
     }
 } finally {
     $preview.Dispose()
 }
-$report = [ordered]@{ trace = $trace; cases = @($cases) } | ConvertTo-Json -Depth 4
+$report = [ordered]@{ trace = $trace; cases = @($cases); showDesktop = $showDesktop } | ConvertTo-Json -Depth 4
 $report | Set-Content -LiteralPath (Join-Path $root 'results.json')
 $report

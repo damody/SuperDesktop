@@ -1848,16 +1848,6 @@ fn run_show_desktop_cycle(
         }
         ShowDesktopPlan::Restore(targets) => {
             for target in targets {
-                if let Err(error) =
-                    platform_win::common::taskbar::unshelve_minimized_window_to_owned_identity(
-                        target.hwnd_identity,
-                        target.process_id,
-                        &target.window_identity,
-                    )
-                {
-                    report_error("show-desktop:unshelve", error);
-                    continue;
-                }
                 minimized_window_shelf
                     .borrow_mut()
                     .begin_restore(&target.window_identity);
