@@ -146,12 +146,44 @@ try {
                 maximizedRestored = $maximizedWindow.IsMaximized
                 previouslyMinimizedPreserved = $alreadyMinimized.IsMinimized
             }
-            $showDesktop | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'show-desktop-placement.json')
             if ($normal.IsMaximized -or !$showDesktop.maximizedRestored -or !$showDesktop.previouslyMinimizedPreserved -or
                 ($normalBefore -join ',') -ne ($normalAfter -join ',') -or
                 ($maximizedBefore -join ',') -ne ($maximizedAfter -join ',')) {
+                $showDesktop | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'show-desktop-placement.json')
                 throw "Show Desktop changed the fixture placement or display state. See $root."
             }
+
+            Click-ShowDesktop
+            if (!(Wait-For { $normal.IsMinimized -and $maximizedWindow.IsMinimized } 1500)) {
+                throw "Show Desktop did not start a second cycle. See $trace."
+            }
+            $closedIdentity = $normal.Identity
+            $normal.Dispose()
+            [void]$fixtures.Remove($normal)
+            $replacement = $preview.CreateTaskWindow()
+            $fixtures.Add($replacement)
+            $replacementBefore = $replacement.Bounds()
+            Click-ShowDesktop
+            if (!(Wait-For { !$maximizedWindow.IsMinimized -and $maximizedWindow.IsMaximized } 1500)) {
+                throw "Show Desktop did not restore the surviving target. See $trace."
+            }
+            Start-Sleep -Milliseconds 150
+            $replacementAfter = $replacement.Bounds()
+            $showDesktop.replacement = [ordered]@{
+                closedIdentity = $closedIdentity
+                identity = $replacement.Identity
+                before = $replacementBefore
+                after = $replacementAfter
+                minimized = $replacement.IsMinimized
+                maximized = $replacement.IsMaximized
+            }
+            if ($showDesktop.replacement.minimized -or $showDesktop.replacement.maximized -or
+                ($replacementBefore -join ',') -ne ($replacementAfter -join ',') -or
+                !$alreadyMinimized.IsMinimized -or
+                ($maximizedBefore -join ',') -ne ($maximizedWindow.Bounds() -join ',')) {
+                throw "Show Desktop changed the new window or an existing placement. See $trace."
+            }
+            $showDesktop | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $root 'show-desktop-placement.json')
         } finally {
             foreach ($fixture in $fixtures) { $fixture.Dispose() }
         }

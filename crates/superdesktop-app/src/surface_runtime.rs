@@ -3020,6 +3020,10 @@ fn verify_discovered_taskbar(
             return Err("discovery did not preserve the existing taskbar and create a second");
         }
         let surface = &live[1];
+        if !Rc::ptr_eq(&live[0].show_desktop, &surface.show_desktop) {
+            return Err("starting Show Desktop on one display must be reversible on another");
+        }
+        trace_action("taskbar:shared-show-desktop-session-verified");
         (surface.handle, Rc::clone(&surface.start))
     };
     open_discovered_taskbars(app, taskbars, &monitors, tasks, open);
@@ -5255,6 +5259,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
 
             trace_action(&format!("desktop:owned-surfaces:{}", desktop_handles.len()));
             let live_taskbars = Rc::new(RefCell::new(Vec::<LiveTaskbar>::new()));
+            let show_desktop_session = Rc::new(RefCell::new(ShowDesktopSession::default()));
             let factory_leases = Rc::clone(&leases);
             let factory_settings_store = Rc::clone(&settings_store);
             let factory_settings_target = Rc::clone(&settings_target);
@@ -5320,7 +5325,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let start_window = Rc::new(RefCell::new(None::<gpui::WindowHandle<StartView>>));
                 let start_window_for_taskbar = Rc::clone(&start_window);
                 let start_window_for_status = Rc::clone(&start_window);
-                let show_desktop_session = Rc::new(RefCell::new(ShowDesktopSession::default()));
                 let show_desktop_session_for_taskbar = Rc::clone(&show_desktop_session);
                 let show_desktop_session_for_context = Rc::clone(&show_desktop_session);
                 let minimized_shelf_for_taskbar = Rc::clone(&minimized_window_shelf);
@@ -6989,7 +6993,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     handle: taskbar,
                     auto_hide,
                     start: start_window,
-                    show_desktop: show_desktop_session,
+                    show_desktop: Rc::clone(&show_desktop_session),
                     task_preview: flyout_window,
                     hover_preview: live_hover_preview,
                     active_preview_hwnd: live_preview_hwnd,

@@ -47,17 +47,18 @@ impl ShowDesktopSession {
                 .collect::<Vec<_>>();
             targets.sort();
             targets.dedup();
-            ShowDesktopPlan::Restore(targets)
-        } else {
-            let mut targets = snapshot
-                .iter()
-                .filter(|window| window.eligible() && !window.minimized)
-                .map(|window| window.target.clone())
-                .collect::<Vec<_>>();
-            targets.sort();
-            targets.dedup();
-            ShowDesktopPlan::Minimize(targets)
+            if !targets.is_empty() {
+                return ShowDesktopPlan::Restore(targets);
+            }
         }
+        let mut targets = snapshot
+            .iter()
+            .filter(|window| window.eligible() && !window.minimized)
+            .map(|window| window.target.clone())
+            .collect::<Vec<_>>();
+        targets.sort();
+        targets.dedup();
+        ShowDesktopPlan::Minimize(targets)
     }
 
     pub fn complete_minimize(&mut self, mut succeeded: Vec<ShowDesktopTarget>) {
@@ -137,7 +138,32 @@ mod tests {
         let new_window = observed(8, 80, true);
         assert_eq!(
             session.plan(&[pid_reused, identity_changed, new_window]),
-            ShowDesktopPlan::Restore(Vec::new())
+            ShowDesktopPlan::Minimize(Vec::new())
+        );
+    }
+
+    #[test]
+    fn closed_or_manually_restored_windows_do_not_consume_the_next_click() {
+        let closed = observed(4, 40, false);
+        let manually_restored = observed(5, 50, false);
+        let newcomer = observed(6, 60, false);
+        let mut session = ShowDesktopSession::default();
+        session.complete_minimize(vec![closed.target, manually_restored.target.clone()]);
+        assert_eq!(
+            session.plan(&[manually_restored.clone(), newcomer.clone()]),
+            ShowDesktopPlan::Minimize(vec![manually_restored.target, newcomer.target]),
+        );
+    }
+
+    #[test]
+    fn restoring_a_live_cycle_leaves_a_new_visible_window_untouched() {
+        let minimized = observed(4, 40, true);
+        let newcomer = observed(6, 60, false);
+        let mut session = ShowDesktopSession::default();
+        session.complete_minimize(vec![minimized.target.clone()]);
+        assert_eq!(
+            session.plan(&[minimized.clone(), newcomer]),
+            ShowDesktopPlan::Restore(vec![minimized.target]),
         );
     }
 
