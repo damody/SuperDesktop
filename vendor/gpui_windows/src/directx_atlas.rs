@@ -329,6 +329,10 @@ impl DirectXAtlasState {
             width: DevicePixels(1024),
             height: DevicePixels(1024),
         };
+        const FIRST_POLYCHROME_ATLAS_SIZE: Size<DevicePixels> = Size {
+            width: DevicePixels(512),
+            height: DevicePixels(512),
+        };
         // Max texture size for DirectX. See:
         // https://learn.microsoft.com/en-us/windows/win32/direct3d11/overviews-direct3d-11-resources-limits
         const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
@@ -340,6 +344,14 @@ impl DirectXAtlasState {
             AtlasTextureKind::Bc7Icon | AtlasTextureKind::Bc7Thumbnail
         ) {
             min_size.min(&MAX_ATLAS_SIZE)
+        } else if matches!(kind, AtlasTextureKind::Polychrome)
+            && self.polychrome_textures.textures.is_empty()
+            && min_size.width <= FIRST_POLYCHROME_ATLAS_SIZE.width
+            && min_size.height <= FIRST_POLYCHROME_ATLAS_SIZE.height
+        {
+            // Small popups usually fit their icons on one page. Keep the
+            // normal page size for larger images and any subsequent pages.
+            FIRST_POLYCHROME_ATLAS_SIZE
         } else {
             min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE)
         };
