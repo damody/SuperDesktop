@@ -34,6 +34,8 @@ impl ProcessLauncher {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(target_os = "linux")]
+        platform_win::common::admission::restore_session_display(&mut command);
         match command.spawn() {
             Ok(child) => {
                 let process_id = child.id();

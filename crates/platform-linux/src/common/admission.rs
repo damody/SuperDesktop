@@ -27,15 +27,33 @@ pub fn probe_current_session() -> Result<LiveAdmissionProbe, &'static str> {
     })
 }
 
+/// Where the session's `WAYLAND_DISPLAY` is kept while SuperDesktop itself
+/// runs on XWayland.
+const SESSION_WAYLAND_DISPLAY: &str = "SUPERDESKTOP_SESSION_WAYLAND_DISPLAY";
+
 /// GNOME's Wayland compositor offers neither layer-shell nor client-chosen
 /// window positions, so panels docked to screen edges run through XWayland
 /// there. `SUPERDESKTOP_BACKEND=wayland` keeps the native Wayland backend.
 /// Must run before any thread is spawned.
 pub fn prefer_xwayland_for_panels() {
     let forced_wayland = std::env::var("SUPERDESKTOP_BACKEND").is_ok_and(|value| value == "wayland");
-    if forced_wayland || std::env::var_os("DISPLAY").is_none() || std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    let Some(wayland_display) = std::env::var_os("WAYLAND_DISPLAY") else {
+        return;
+    };
+    if forced_wayland || std::env::var_os("DISPLAY").is_none() {
         return;
     }
     // SAFETY: called at the start of `main`, before other threads exist.
-    unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    unsafe {
+        std::env::set_var(SESSION_WAYLAND_DISPLAY, wayland_display);
+        std::env::remove_var("WAYLAND_DISPLAY");
+    }
+}
+
+/// Gives a launched application the session's Wayland display back, so it
+/// does not inherit SuperDesktop's XWayland-only environment.
+pub fn restore_session_display(command: &mut std::process::Command) {
+    if let Some(display) = std::env::var_os(SESSION_WAYLAND_DISPLAY) {
+        command.env("WAYLAND_DISPLAY", display).env_remove(SESSION_WAYLAND_DISPLAY);
+    }
 }

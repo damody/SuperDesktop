@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -347,7 +347,7 @@ pub fn task_manager_path() -> Result<PathBuf, &'static str> {
 
 pub fn launch_task_manager() -> Result<u32, &'static str> {
     let path = task_manager_path()?;
-    let mut child = Command::new(&path)
+    let mut child = util::gui_command(&path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -494,9 +494,10 @@ fn application_identity(process_id: u32, instance: &str, class: &str) -> String 
     {
         return found.clone();
     }
-    let resolved = desktop_entry::entry_for_window_class(class)
-        .or_else(|| desktop_entry::entry_for_window_class(instance))
-        .map(|entry| entry.path.to_string_lossy().into_owned())
+    let resolved = launched_desktop_file(process_id)
+        .or_else(|| desktop_entry::entry_for_window_class(class).map(|entry| entry.path))
+        .or_else(|| desktop_entry::entry_for_window_class(instance).map(|entry| entry.path))
+        .map(|path| path.to_string_lossy().into_owned())
         .or_else(|| {
             (process_id != 0)
                 .then(|| std::fs::read_link(format!("/proc/{process_id}/exe")).ok())
@@ -513,6 +514,32 @@ fn application_identity(process_id: u32, instance: &str, class: &str) -> String 
         cache.insert(key, resolved.clone());
     }
     resolved
+}
+
+/// The desktop entry a process was launched from, as GIO and SuperDesktop's
+/// own launcher record it in `GIO_LAUNCHED_DESKTOP_FILE`. The record is
+/// inherited by every descendant, so it only counts for the launched process:
+/// GIO stores that process's id, SuperDesktop its own (the parent's).
+fn launched_desktop_file(process_id: u32) -> Option<std::path::PathBuf> {
+    if process_id == 0 {
+        return None;
+    }
+    let environ = std::fs::read(format!("/proc/{process_id}/environ")).ok()?;
+    let variable = |name: &str| {
+        environ.split(|byte| *byte == 0).find_map(|entry| {
+            entry
+                .strip_prefix(name.as_bytes())
+                .and_then(|rest| rest.strip_prefix(b"="))
+                .map(|value| String::from_utf8_lossy(value).into_owned())
+        })
+    };
+    let path = std::path::PathBuf::from(variable("GIO_LAUNCHED_DESKTOP_FILE")?);
+    let launcher = variable("GIO_LAUNCHED_DESKTOP_FILE_PID")?.parse::<u32>().ok()?;
+    let parent = std::fs::read_to_string(format!("/proc/{process_id}/stat")).ok().and_then(|stat| {
+        // The command name may contain spaces; fields resume after its ')'.
+        stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse::<u32>().ok()
+    });
+    ((launcher == process_id || Some(launcher) == parent) && path.is_file()).then_some(path)
 }
 
 pub fn task_window_monitor_name(hwnd_identity: isize) -> Option<String> {
@@ -882,6 +909,42 @@ pub(crate) fn window_icon_pixels(hwnd_identity: isize, edge: u32) -> Option<shel
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launched_desktop_file_counts_only_for_the_launched_process() {
+        use std::process::Command;
+        let entry = std::env::temp_dir().join(format!("superdesktop-launched-{}.desktop", std::process::id()));
+        std::fs::write(&entry, "[Desktop Entry]\nType=Application\nName=Fixture\nExec=true\n").unwrap();
+        let spawn = |launcher: u32| {
+            Command::new("sleep")
+                .arg("5")
+                .env("GIO_LAUNCHED_DESKTOP_FILE", &entry)
+                .env("GIO_LAUNCHED_DESKTOP_FILE_PID", launcher.to_string())
+                .spawn()
+                .unwrap()
+        };
+        // Until exec, /proc still shows the parent's environment.
+        let wait_for_exec = |child: &std::process::Child| {
+            for _ in 0..200 {
+                if std::fs::read_to_string(format!("/proc/{}/comm", child.id())).is_ok_and(|comm| comm.trim() == "sleep") {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let mut by_parent = spawn(std::process::id());
+        let mut inherited = spawn(1);
+        wait_for_exec(&by_parent);
+        wait_for_exec(&inherited);
+        assert_eq!(launched_desktop_file(by_parent.id()), Some(entry.clone()));
+        assert_eq!(launched_desktop_file(inherited.id()), None);
+        assert_eq!(launched_desktop_file(std::process::id()), None);
+        for child in [&mut by_parent, &mut inherited] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        std::fs::remove_file(entry).unwrap();
+    }
 
     fn window(identity: &str, minimized: bool) -> OwnedTaskWindow {
         OwnedTaskWindow {

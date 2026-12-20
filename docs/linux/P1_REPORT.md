@@ -60,7 +60,7 @@ release 版 `superdesktop-app` 已在隔離的 headless GNOME 46 中，以 shell
 - **GNOME 自己的頂列與 dash 仍然存在**：Linux 不取代桌面 Shell。
   - GNOME on X11 下 work area 的頂端是 64；Wayland 下是 32。
 
-## 下一期（P2）
+## 下一期（P2，依計畫：開始選單搜尋與啟動；視窗清單是 P3）
 
 在工作階段裡開幾個一般應用程式視窗，驗證：
 

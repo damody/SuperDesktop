@@ -129,7 +129,7 @@ pub fn open_screen_snipping_overlay() -> Result<ScreenSnipCompletion, String> {
         if util::which(program).is_none() {
             continue;
         }
-        let status = std::process::Command::new(program)
+        let status = util::gui_command(program)
             .args(arguments)
             .status()
             .map_err(|error| format!("{program}: {error}"))?;

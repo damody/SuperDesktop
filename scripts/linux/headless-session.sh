@@ -45,6 +45,8 @@ trap cleanup EXIT
 wait_for() { for _ in $(seq 1 100); do eval "$1" && return 0; sleep 0.2; done; echo "timeout: $1" >&2; return 1; }
 # In x11 mode the Wayland compositor only hosts Xwayland, so it gets a bus of
 # its own; the X11 GNOME Shell and the command share this session's bus.
+# A socket left by an interrupted session would pass the readiness check.
+rm -f "$XDG_RUNTIME_DIR"/wayland-0 "$XDG_RUNTIME_DIR"/wayland-0.lock
 before="$(ls /tmp/.X11-unix 2>/dev/null | sort)"
 new_display() { comm -13 <(echo "$before") <(ls /tmp/.X11-unix 2>/dev/null | sort) | head -1 | sed 's/^X/:/'; }
 if [ "$mode" = wayland ]; then
@@ -80,6 +82,17 @@ else
     unset WAYLAND_DISPLAY
     export SD_SCREENSHOT_DISPLAY=":$free"
 fi
+# GNOME starts in the overview, which holds the keyboard; a desktop session
+# normally starts on the workspace. Toolkits must not reach the compositor's
+# default wayland-0 socket behind the X11 display's back.
+if [ "$mode" = x11 ]; then
+    export GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb
+fi
+sleep 2
+gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell \
+    --method org.freedesktop.DBus.Properties.Set org.gnome.Shell OverviewActive "<false>" >/dev/null 2>&1 \
+    || echo "could not leave the GNOME overview" >&2
+sleep 1
 timeout --kill-after=10 "${SD_SESSION_TIMEOUT:-300}" "$@"
 INNER
 chmod +x "$inner"

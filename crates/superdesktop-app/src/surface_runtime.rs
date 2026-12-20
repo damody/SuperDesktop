@@ -5998,6 +5998,12 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 ));
                                             }
                                         }
+                                        // X11 only gives keyboard focus to a mapped window, and
+                                        // the pop-up is mapped after its builder ran.
+                                        #[cfg(target_os = "linux")]
+                                        if !hidden_start_verification {
+                                            let _ = handle.update(app, |_, window, _| window.activate_window());
+                                        }
                                         *start_window_for_taskbar.borrow_mut() = Some(handle);
                                         trace_action("start:owned-opened");
                                     }

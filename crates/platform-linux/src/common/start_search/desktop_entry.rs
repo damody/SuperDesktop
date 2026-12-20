@@ -254,7 +254,7 @@ impl DesktopEntry {
             argv = terminal_command(argv);
         }
         let (program, arguments) = argv.split_first().ok_or_else(invalid)?;
-        let mut command = std::process::Command::new(program);
+        let mut command = crate::util::gui_command(program);
         command
             .args(arguments)
             .stdin(std::process::Stdio::null())

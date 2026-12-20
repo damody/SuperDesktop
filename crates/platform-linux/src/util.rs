@@ -19,6 +19,14 @@ pub(crate) fn is_executable(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
+/// A command for a program with a user interface: it gets the session's
+/// Wayland display even though SuperDesktop itself runs on XWayland.
+pub(crate) fn gui_command(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    crate::common::admission::restore_session_display(&mut command);
+    command
+}
+
 /// Starts a program without waiting for it. The child is reaped by a
 /// detached thread so no zombie remains.
 pub(crate) fn spawn_detached<I, S>(program: impl AsRef<OsStr>, arguments: I) -> std::io::Result<()>
@@ -26,7 +34,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut child = Command::new(program)
+    let mut child = gui_command(program)
         .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -101,13 +109,13 @@ where
 /// no dialog tool is available, so destructive actions never run unconfirmed.
 pub(crate) fn confirm(title: &str, question: &str) -> bool {
     if which("zenity").is_some() {
-        return Command::new("zenity")
+        return gui_command("zenity")
             .args(["--question", "--default-cancel", "--title", title, "--text", question])
             .status()
             .is_ok_and(|status| status.success());
     }
     if which("kdialog").is_some() {
-        return Command::new("kdialog")
+        return gui_command("kdialog")
             .args(["--title", title, "--warningyesno", question])
             .status()
             .is_ok_and(|status| status.success());
