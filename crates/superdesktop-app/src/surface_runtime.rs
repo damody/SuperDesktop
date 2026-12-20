@@ -61,7 +61,7 @@ use taskbar_ui::{
     HoverPreviewController, JumpListModel, JumpListView, LauncherInvocation, NotificationAreaModel,
     NotificationCenterAction, NotificationOverflowView, PreviewCard, ProgressState, ProviderState,
     ShowDesktopObservation, ShowDesktopPlan, ShowDesktopSession, ShowDesktopTarget, StartActions,
-    StartPowerAction, StartResizeLimits, StartSnapshot, StartTaskbarPinActions, StartView, StatusRegion,
+    StartPowerAction, StartRenderProbe, StartResizeLimits, StartSnapshot, StartTaskbarPinActions, StartView, StatusRegion,
     SystemControlContextCommand, SystemControlContextKind, SystemControlContextView,
     SystemFlyoutKind, SystemFlyoutPresentation, SystemFlyoutTheme, SystemFlyoutView,
     SystemPerformanceView, SystemStatusAction, TaskAction, TaskFlyoutView, TaskViewEffect, TaskViewModel, TaskViewSurface,
@@ -4632,6 +4632,18 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     let keep_windows_desktop = !shell
         && verification_surface.is_none()
         && persisted_settings.taskbar.keep_windows_desktop_in_preview;
+    let start_render_probe = if !shell && duration.is_some() {
+        match std::env::var("SUPERDESKTOP_VERIFICATION_START_RENDER").as_deref() {
+            Ok("without-icons") => StartRenderProbe::WithoutIcons,
+            Ok("background-only") => StartRenderProbe::BackgroundOnly,
+            _ => StartRenderProbe::Full,
+        }
+    } else {
+        StartRenderProbe::Full
+    };
+    if start_render_probe != StartRenderProbe::Full {
+        trace_action(&format!("start:render-probe:{start_render_probe:?}"));
+    }
     if keep_windows_desktop {
         trace_action("desktop:using-windows-desktop-in-preview");
     }
@@ -5792,6 +5804,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                             },
                                             cx,
                                         ).with_categories(start_categories)
+                                        .with_render_probe(start_render_probe)
                                         .with_taskbar_pinning(StartTaskbarPinActions {
                                             contains: Rc::new(move |executable| {
                                                 taskbar_pins_for_read.borrow().taskbar.pins.iter().any(|pin| {

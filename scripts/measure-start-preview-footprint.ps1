@@ -1,14 +1,17 @@
 #Requires -Version 7.0
+[CmdletBinding(DefaultParameterSetName = 'CompareWinRust')]
 param(
     [Parameter(Mandatory)][string]$SuperDesktopExecutable,
-    [Parameter(Mandatory)][string]$WinRustTopbarExecutable,
+    [Parameter(Mandatory, ParameterSetName = 'CompareWinRust')][string]$WinRustTopbarExecutable,
+    [Parameter(Mandatory, ParameterSetName = 'IsolateRendering')][switch]$IsolateRendering,
+    [Parameter(ParameterSetName = 'IsolateRendering')][switch]$FullOnly,
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('start-preview-footprint-' + [Guid]::NewGuid().ToString('N')))
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $desktopExe = (Get-Item -LiteralPath $SuperDesktopExecutable).FullName
-$topbarExe = (Get-Item -LiteralPath $WinRustTopbarExecutable).FullName
+$topbarExe = if (!$IsolateRendering) { (Get-Item -LiteralPath $WinRustTopbarExecutable).FullName }
 $root = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
 if (-not ('SuperDesktopPrivatePreview' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot 'PrivateDesktopFixture.cs')
@@ -25,8 +28,9 @@ function Wait-ForStartWindow($Preview, [string]$Product) {
 }
 
 function Measure-Phase($Preview, [string]$RunDirectory, [string]$Phase, [IntPtr]$StartWindow) {
+    $samples = if ($IsolateRendering) { 6 } else { 12 }
     $data = & (Join-Path $PSScriptRoot 'measure-desktop-process-tree.ps1') `
-        -RootProcessId $Preview.Id -Scenario $Phase -Samples 12 -IntervalMs 500
+        -RootProcessId $Preview.Id -Scenario $Phase -Samples $samples -IntervalMs 500
     $data | Set-Content -LiteralPath (Join-Path $RunDirectory "$Phase.json")
     if ($Preview.ApplicationWindowHandle($Preview.Id) -ne $StartWindow) {
         throw "The Start window changed while measuring $Phase."
@@ -42,11 +46,18 @@ function Measure-Phase($Preview, [string]$RunDirectory, [string]$Phase, [IntPtr]
     }
 }
 
-$order = @('superdesktop', 'winrust', 'winrust', 'superdesktop')
+$order = if ($FullOnly) {
+    @('superdesktop', 'superdesktop')
+} elseif ($IsolateRendering) {
+    @('superdesktop', 'without-icons', 'background-only', 'background-only', 'without-icons', 'superdesktop')
+} else {
+    @('superdesktop', 'winrust', 'winrust', 'superdesktop')
+}
 $runs = @(
     for ($index = 0; $index -lt $order.Count; $index++) {
-        $product = $order[$index]
-        $directory = (New-Item -ItemType Directory -Path (Join-Path $root "$($index + 1)-$product")).FullName
+        $mode = $order[$index]
+        $product = if ($mode -eq 'winrust') { 'winrust' } else { 'superdesktop' }
+        $directory = (New-Item -ItemType Directory -Path (Join-Path $root "$($index + 1)-$mode")).FullName
         $environment = [Collections.Generic.Dictionary[string,string]]::new()
         $environment.Add('LOCALAPPDATA', $directory)
         $environment.Add('APPDATA', $directory)
@@ -55,7 +66,8 @@ $runs = @(
         $environment.Add('SUPERDESKTOP_VERIFICATION_SURFACE', $null)
         $environment.Add('SUPERDESKTOP_VERIFICATION_STATE_MATRIX', $null)
         $environment.Add('SUPERDESKTOP_VERIFICATION_NOTIFYICON_COMPAT', $null)
-        $environment.Add('SUPERDESKTOP_ACTION_TRACE', $null)
+        $environment.Add('SUPERDESKTOP_VERIFICATION_START_RENDER', $(if ($IsolateRendering) { $mode }))
+        $environment.Add('SUPERDESKTOP_ACTION_TRACE', $(if ($IsolateRendering) { Join-Path $directory 'start.log' }))
         if ($product -eq 'superdesktop') {
             $settings = New-Item -ItemType Directory -Path (Join-Path $directory 'SuperDesktop')
             @{
@@ -71,6 +83,7 @@ $runs = @(
         $startupFailures = [Collections.Generic.List[string]]::new()
         try {
             $closed = $null
+            $afterClose = $null
             if ($product -eq 'superdesktop') {
                 if ($preview.WaitForExit(5000)) { throw 'SuperDesktop exited during warmup.' }
                 $closed = Measure-Phase $preview $directory 'taskbar-start-closed' ([IntPtr]::Zero)
@@ -95,10 +108,36 @@ $runs = @(
             }
             $phase = if ($product -eq 'superdesktop') { 'taskbar-start-open' } else { 'standalone-start-open' }
             $open = Measure-Phase $preview $directory $phase $startWindow
+            if ($IsolateRendering) {
+                [void]$preview.ClickStart()
+                if ($preview.WaitForExit(5000)) { throw 'SuperDesktop exited before the after-close sample.' }
+                $afterClose = Measure-Phase $preview $directory 'taskbar-after-start-close' ([IntPtr]::Zero)
+                $trace = Get-Content -LiteralPath (Join-Path $directory 'start.log')
+                if (!($trace -match ' start:owned-opened$') -or !($trace -match ' start:closed$')) {
+                    throw "The Start toggle did not complete in $mode."
+                }
+                if ($mode -ne 'superdesktop' -and ($trace -match ' start:icon-batch:')) {
+                    throw "Start loaded icons in $mode."
+                }
+                $probe = switch ($mode) {
+                    'without-icons' { 'WithoutIcons' }
+                    'background-only' { 'BackgroundOnly' }
+                }
+                if ($probe -and !($trace -match " start:render-probe:$probe$")) {
+                    throw "SuperDesktop did not enable the $mode probe."
+                }
+            }
             if ($product -eq 'superdesktop' -and (!$preview.WaitForExit(35000) -or $preview.ExitCode -ne 0)) {
                 throw 'SuperDesktop did not exit normally.'
             }
-            [ordered]@{ product = $product; startClosed = $closed; startOpen = $open; startupFailures = $startupFailures.ToArray() }
+            [ordered]@{
+                product = $product
+                mode = $mode
+                startClosed = $closed
+                startOpen = $open
+                afterStartClose = $afterClose
+                startupFailures = $startupFailures.ToArray()
+            }
         } finally {
             if ($preview) { $preview.Dispose() }
         }
@@ -106,8 +145,12 @@ $runs = @(
 )
 
 [ordered]@{
-    scope = 'Private Windows desktops. SuperDesktop taskbar with and without Start. WinRust standalone Start preview only.'
+    scope = if ($IsolateRendering) {
+        'Private Windows desktops. SuperDesktop before Start, during Start in three rendering modes, and after Start closes.'
+    } else {
+        'Private Windows desktops. SuperDesktop taskbar with and without Start. WinRust standalone Start preview only.'
+    }
     superDesktopSha256 = (Get-FileHash -LiteralPath $desktopExe -Algorithm SHA256).Hash
-    winRustTopbarSha256 = (Get-FileHash -LiteralPath $topbarExe -Algorithm SHA256).Hash
+    winRustTopbarSha256 = if ($topbarExe) { (Get-FileHash -LiteralPath $topbarExe -Algorithm SHA256).Hash }
     runs = $runs
 } | ConvertTo-Json -Depth 8 | Tee-Object -FilePath (Join-Path $root 'comparison.json')

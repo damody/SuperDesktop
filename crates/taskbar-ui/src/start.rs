@@ -1019,6 +1019,14 @@ impl StartResizePersistence {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartRenderProbe {
+    #[default]
+    Full,
+    WithoutIcons,
+    BackgroundOnly,
+}
+
 pub struct StartView {
     pub model: StartModel,
     search: StartSearch,
@@ -1041,6 +1049,7 @@ pub struct StartView {
     icon_cache: BTreeMap<String, Option<Arc<RenderImage>>>,
     icon_load_active: bool,
     icon_batch_observer: Option<Rc<dyn Fn(usize)>>,
+    render_probe: StartRenderProbe,
     show_categories: bool,
     pending_catalog: Option<StartSnapshot>,
     classic_catalog_ready: bool,
@@ -1116,6 +1125,7 @@ impl StartView {
             icon_cache: BTreeMap::new(),
             icon_load_active: false,
             icon_batch_observer: None,
+            render_probe: StartRenderProbe::Full,
             show_categories: true,
             pending_catalog: None,
             classic_catalog_ready: false,
@@ -1649,11 +1659,19 @@ impl StartView {
         (self.persist)(&snapshot);
     }
 
+    pub fn with_render_probe(mut self, probe: StartRenderProbe) -> Self {
+        self.render_probe = probe;
+        self
+    }
+
     fn render_icons_for(
         &mut self,
         results: impl IntoIterator<Item = SearchResult>,
         cx: &mut Context<Self>,
     ) -> BTreeMap<String, Option<Arc<RenderImage>>> {
+        if self.render_probe == StartRenderProbe::WithoutIcons {
+            return BTreeMap::new();
+        }
         let results = results.into_iter().collect::<Vec<_>>();
         if self.icon_cache.len() >= 256 {
             let live = results.iter().map(|result| result.id.as_str()).collect::<BTreeSet<_>>();
@@ -2835,7 +2853,11 @@ impl EntityInputHandler for StartView {
 
 impl Render for StartView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.render_windows11(window, cx)
+        if self.render_probe == StartRenderProbe::BackgroundOnly {
+            div().id("start-render-probe").size_full().bg(rgb(0x202020))
+        } else {
+            self.render_windows11(window, cx)
+        }
     }
 }
 fn map_reason(reason: &str) -> StartFailure {

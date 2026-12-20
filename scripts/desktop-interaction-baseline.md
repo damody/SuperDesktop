@@ -193,6 +193,13 @@ taskbar and equivalent providers, desktop ownership, and indexing state in an
 isolated Windows session. The preview does not issue a file search or measure
 click-to-display latency.
 
+Use `-IsolateRendering` in place of `-WinRustTopbarExecutable` to measure
+SuperDesktop before opening Start, while it is open, and after closing it.
+Two runs each use the regular Start view, the same view with icon loading
+disabled, and a flat background in the same-size window. The comparison keeps
+the background catalog load and native window configuration in all three
+modes. `-FullOnly` repeats the normal Start lifecycle for release comparisons.
+
 ### Matched release preview on 2026-12-20
 
 Windows 11 build 26300, 32 logical processors. The earlier Start benchmark
