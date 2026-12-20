@@ -902,6 +902,13 @@ impl TaskWindowInventory {
         self.reconcile_at = now;
     }
 
+    fn fullscreen_recheck_due(&self, now: Instant) -> bool {
+        // Revalidate a hidden taskbar even if a foreground or desktop switch
+        // notification was missed. Healthy hooks still drive normal idle checks.
+        now >= self.fullscreen_check_at
+            && (!self.fullscreen_location_hook || self.fullscreen_monitor.is_some())
+    }
+
     pub fn subscribe() -> Self {
         let mut inventory = Self {
             hooks: Vec::new(),
@@ -987,7 +994,7 @@ impl TaskWindowInventory {
         if rescan
             || events.foreground
             || events.fullscreen_geometry
-            || (!self.fullscreen_location_hook && now >= self.fullscreen_check_at)
+            || self.fullscreen_recheck_due(now)
             || (!events.dirty.is_empty()
                 && events
                     .dirty
@@ -1156,9 +1163,23 @@ fn read_foreground_fullscreen_monitor() -> Option<FullscreenMonitor> {
             GetWindowRect(hwnd, &mut frame).ok()?;
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        covers_fullscreen_monitor(frame, info.rcMonitor, style)
+        (covers_fullscreen_monitor(frame, info.rcMonitor, style) && !window_is_cloaked(hwnd))
             .then_some(FullscreenMonitor(monitor.0 as isize))
     }
+}
+
+fn window_is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0_u32;
+    // SAFETY: DWM writes one u32 attribute for this observation-only HWND.
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    result == 0 && cloaked != 0
 }
 
 fn taskbar_is_suppressed(hwnd_identity: isize) -> bool {
@@ -1246,15 +1267,6 @@ fn snapshot_one(hwnd: HWND) -> Option<OwnedTaskWindow> {
     let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
     let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
     let owner = unsafe { GetWindow(hwnd, GW_OWNER) }.ok();
-    let mut cloaked = 0_u32;
-    let cloak_result = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&mut cloaked as *mut u32).cast(),
-            size_of::<u32>() as u32,
-        )
-    };
     let hwnd_identity = hwnd.0 as isize;
     Some(OwnedTaskWindow {
         hwnd_identity,
@@ -1264,7 +1276,7 @@ fn snapshot_one(hwnd: HWND) -> Option<OwnedTaskWindow> {
         title,
         visible,
         tool_window: ex_style & WS_EX_TOOLWINDOW.0 != 0,
-        cloaked: cloak_result == 0 && cloaked != 0,
+        cloaked: window_is_cloaked(hwnd),
         owned_transient: owner.is_some_and(|owner| !owner.is_invalid()),
         minimized: unsafe { IsIconic(hwnd).as_bool() },
         foreground: unsafe { GetForegroundWindow() } == hwnd,
@@ -1645,6 +1657,23 @@ mod tests {
             monitor,
             0
         ));
+    }
+
+    #[test]
+    fn fullscreen_rechecks_only_while_suppressed_or_without_a_location_hook() {
+        let mut inventory = TaskWindowInventory::subscribe();
+        let now = Instant::now();
+        inventory.fullscreen_check_at = now + TASK_WINDOW_FALLBACK_INTERVAL;
+        let due = inventory.fullscreen_check_at;
+        inventory.fullscreen_location_hook = true;
+        assert!(!inventory.fullscreen_recheck_due(due));
+        inventory.fullscreen_monitor = Some(FullscreenMonitor(1));
+        assert!(!inventory.fullscreen_recheck_due(now));
+        assert!(inventory.fullscreen_recheck_due(due));
+        inventory.fullscreen_monitor = None;
+        assert!(!inventory.fullscreen_recheck_due(due));
+        inventory.fullscreen_location_hook = false;
+        assert!(inventory.fullscreen_recheck_due(due));
     }
 
     #[test]
