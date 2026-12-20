@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -11,7 +12,7 @@ use futures::{
     future::{Either, select},
     lock::Mutex,
 };
-use gpui::BackgroundExecutor;
+use gpui::{BackgroundExecutor, RenderImage};
 use platform_win::common::start_search::{
     default_application_roots, discover_applications, indexed_launcher_result, known_launcher_folder,
     packaged_applications, resolve_launcher_path, search_provider, settings_catalog,
@@ -29,14 +30,47 @@ const KNOWN_FOLDER_TIMEOUT: Duration = Duration::from_millis(150);
 const INDEX_QUERY_TIMEOUT: Duration = Duration::from_millis(1400);
 const APPLICATION_CATALOG_LIMIT: usize = 240;
 const APPLICATION_CATALOG_LIFETIME: Duration = Duration::from_secs(30);
+const APPLICATION_ICON_LIMIT: usize = 64;
+const MISSING_APPLICATION_ICON_LIFETIME: Duration = Duration::from_secs(5);
 
 type IndexedPaths = dyn Fn(&str, Instant, &AtomicBool) -> Vec<std::path::PathBuf> + Send + Sync;
 type ApplicationCatalog = Option<(Instant, Vec<SearchResult>)>;
+type ApplicationIcon = Option<Arc<RenderImage>>;
+
+#[derive(Default)]
+struct ApplicationIcons(BTreeMap<String, (Instant, ApplicationIcon)>);
+
+impl ApplicationIcons {
+    fn get(&mut self, id: &str, now: Instant) -> Option<ApplicationIcon> {
+        let (loaded, icon) = self.0.get(id)?;
+        let lifetime = if icon.is_some() {
+            APPLICATION_CATALOG_LIFETIME
+        } else {
+            MISSING_APPLICATION_ICON_LIFETIME
+        };
+        if now.saturating_duration_since(*loaded) >= lifetime {
+            self.0.remove(id);
+            return None;
+        }
+        Some(icon.clone())
+    }
+
+    fn insert(&mut self, id: String, icon: ApplicationIcon, now: Instant) {
+        self.0.insert(id, (now, icon));
+        if self.0.len() > APPLICATION_ICON_LIMIT
+            && let Some((oldest, _)) = self.0.iter().min_by_key(|(_, (loaded, _))| *loaded)
+        {
+            let oldest = oldest.clone();
+            self.0.remove(&oldest);
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct StartSearch {
     applications: Arc<Mutex<ApplicationCatalog>>,
     packaged: Arc<Mutex<ApplicationCatalog>>,
+    application_icons: Arc<Mutex<ApplicationIcons>>,
     files: Arc<Mutex<()>>,
     known_folders: Arc<Mutex<()>>,
     settings_locale: Option<Catalog>,
@@ -64,6 +98,22 @@ impl StartSearch {
 
     pub fn settings_catalog(&self) -> Vec<SearchResult> {
         localized_settings("", self.settings_locale.unwrap_or(Catalog::new(AppLocale::En)))
+    }
+
+    pub(crate) fn cached_application_icon(&self, id: &str) -> Option<ApplicationIcon> {
+        self.application_icons.try_lock()?.get(id, Instant::now())
+    }
+
+    pub(crate) fn cache_application_icons(
+        &self,
+        icons: impl IntoIterator<Item = (String, ApplicationIcon)>,
+    ) {
+        if let Some(mut cache) = self.application_icons.try_lock() {
+            let now = Instant::now();
+            for (id, icon) in icons {
+                cache.insert(id, icon, now);
+            }
+        }
     }
 
     pub(crate) fn cached_home_catalog(&self) -> Option<Vec<SearchResult>> {
@@ -467,6 +517,27 @@ mod tests {
     use super::*;
     use futures::{executor::block_on, pin_mut};
     use gpui::Platform;
+
+    #[test]
+    fn shared_application_icons_bound_storage_and_expire_failed_lookups_first() {
+        let mut cache = ApplicationIcons::default();
+        let now = Instant::now();
+        for index in 0..=APPLICATION_ICON_LIMIT {
+            cache.insert(index.to_string(), None, now + Duration::from_millis(index as u64));
+        }
+        assert_eq!(cache.0.len(), APPLICATION_ICON_LIMIT);
+        assert!(cache.get("0", now).is_none());
+
+        let image = Arc::new(RenderImage::new(Vec::new()));
+        let mut cache = ApplicationIcons::default();
+        cache.insert("ready".into(), Some(Arc::clone(&image)), now);
+        cache.insert("missing".into(), None, now);
+        assert_eq!(cache.get("missing", now), Some(None));
+        let aged = now + MISSING_APPLICATION_ICON_LIFETIME;
+        assert!(cache.get("missing", aged).is_none());
+        assert!(Arc::ptr_eq(&cache.get("ready", aged).flatten().unwrap(), &image));
+        assert!(cache.get("ready", now + APPLICATION_CATALOG_LIFETIME).is_none());
+    }
 
     #[test]
     fn home_catalog_reuses_both_fresh_sources_without_waiting_for_a_lock() {

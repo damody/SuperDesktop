@@ -5,7 +5,9 @@ param(
     [ValidateSet('bottom', 'top')]
     [string]$TaskbarEdge = 'bottom',
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ("superdesktop-start-button-" + [Guid]::NewGuid().ToString('N'))),
-    [switch]$RequireWarmCatalog
+    [switch]$RequireWarmCatalog,
+    [switch]$IconFixture,
+    [switch]$RequireWarmIcons
 )
 
 Set-StrictMode -Version Latest
@@ -14,10 +16,28 @@ $exe = (Get-Item -LiteralPath $Executable).FullName
 $runDirectory = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
 $trace = Join-Path $runDirectory 'start.log'
 $settingsDirectory = New-Item -ItemType Directory -Path (Join-Path $runDirectory 'SuperDesktop')
-@{
+$settings = @{
     schema_version = 1
     taskbar = @{ edge = $TaskbarEdge; alignment = 'left'; all_monitors = $false; keep_windows_desktop_in_preview = $true }
-} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $settingsDirectory.FullName 'settings.json')
+}
+if ($IconFixture -or $RequireWarmIcons) {
+    $programs = (New-Item -ItemType Directory -Path (Join-Path $runDirectory 'Microsoft/Windows/Start Menu/Programs')).FullName
+    $shortcut = Join-Path $programs 'Fixture icon.lnk'
+    $shell = New-Object -ComObject WScript.Shell
+    $link = $shell.CreateShortcut($shortcut)
+    $link.TargetPath = (Join-Path $env:WINDIR 'System32/notepad.exe')
+    $link.Save()
+    $absoluteShortcut = if ($shortcut.StartsWith('\\?\')) {
+        $shortcut
+    } elseif ($shortcut.StartsWith('\\')) {
+        '\\?\UNC\' + $shortcut.Substring(2)
+    } else {
+        '\\?\' + $shortcut
+    }
+    $settings.start = @{ initialized = $true; pinned_ids = @('path:' + $absoluteShortcut.ToLowerInvariant()) }
+    $settings.taskbar.start_categories = $false
+}
+$settings | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $settingsDirectory.FullName 'settings.json')
 if (-not ('SuperDesktopPrivatePreview' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot 'PrivateDesktopFixture.cs')
 }
@@ -26,6 +46,10 @@ $environment.Add('LOCALAPPDATA', $runDirectory)
 $environment.Add('SUPERDESKTOP_VERIFICATION_SURFACE', $null)
 $environment.Add('SUPERDESKTOP_VERIFICATION_STATE_MATRIX', $null)
 $environment.Add('SUPERDESKTOP_ACTION_TRACE', $trace)
+if ($IconFixture -or $RequireWarmIcons) {
+    $environment.Add('APPDATA', $runDirectory)
+    $environment.Add('ProgramData', $runDirectory)
+}
 
 function Wait-TraceEvents([string]$Pattern, [int]$Count, [int]$TimeoutMs = 3000) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -55,6 +79,9 @@ try {
             releaseToCatalogMs = [long]$ready.Matches[0].Groups[1].Value - $clickedAt
             catalogReadyBeforeFirstDraw = $ready.LineNumber -lt $draws[$index - 1].LineNumber
         })
+        if ($index -eq 1 -and ($IconFixture -or $RequireWarmIcons)) {
+            Start-Sleep -Milliseconds 1000
+        }
         [void]$preview.ClickStart()
         [void](Wait-TraceEvents ' start:closed$' $index)
         Start-Sleep -Milliseconds 175
@@ -75,6 +102,14 @@ $catalogBeforeDraw = @($samples[1..9] | Where-Object { $_.catalogReadyBeforeFirs
 if ($RequireWarmCatalog -and $catalogBeforeDraw -eq 0) {
     throw "The warm launcher catalog was not available for first draw. See $trace."
 }
+$iconCounts = @($all | Select-String -Pattern ' start:first-draw-icons:(\d+)$' |
+    ForEach-Object { [int]$_.Matches[0].Groups[1].Value })
+$warmPaintsWithIcons = if ($iconCounts.Count -eq 10) {
+    @($iconCounts[1..9] | Where-Object { $_ -gt 0 }).Count
+}
+if ($RequireWarmIcons -and (!$warmPaintsWithIcons -or $iconCounts[0] -ne 0)) {
+    throw "The icon fixture did not show a cold-to-warm first draw transition. See $trace."
+}
 $result = [ordered]@{
     scenario = 'Posted mouse release on the real Start button to first GPUI draw on a private Windows desktop'
     taskbarEdge = $TaskbarEdge
@@ -82,6 +117,8 @@ $result = [ordered]@{
     warmMedianMs = $warm[4]
     warmMaximumMs = $warm[-1]
     warmCatalogBeforeDraw = $catalogBeforeDraw
+    firstDrawIcons = $iconCounts
+    warmFirstDrawsWithIcons = $warmPaintsWithIcons
     samples = $samples.ToArray()
     trace = $trace
 } | ConvertTo-Json -Depth 4

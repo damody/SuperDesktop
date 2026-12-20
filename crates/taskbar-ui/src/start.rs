@@ -1048,6 +1048,10 @@ impl StartView {
         self.model.results()
     }
 
+    pub fn ready_icon_count(&self) -> usize {
+        self.icon_cache.values().filter(|icon| icon.is_some()).count()
+    }
+
     pub fn new(
         catalogs: Vec<SearchResult>,
         snapshot: StartSnapshot,
@@ -1585,20 +1589,31 @@ impl StartView {
         cx: &mut Context<Self>,
     ) -> BTreeMap<String, Option<Arc<RenderImage>>> {
         let results = results.into_iter().collect::<Vec<_>>();
-        let live = results
-            .iter()
-            .map(|result| result.id.clone())
-            .collect::<BTreeSet<_>>();
         if self.icon_cache.len() >= 256 {
-            self.icon_cache.retain(|id, _| live.contains(id));
+            let live = results.iter().map(|result| result.id.as_str()).collect::<BTreeSet<_>>();
+            self.icon_cache.retain(|id, _| live.contains(id.as_str()));
+        }
+        for result in &results {
+            if result.category == SearchCategory::Application
+                && !self.icon_cache.contains_key(&result.id)
+                && let Some(icon) = self.search.cached_application_icon(&result.activation.id.0)
+            {
+                self.icon_cache.insert(result.id.clone(), icon);
+            }
         }
         if !self.icon_load_active {
+            let mut seen = BTreeSet::new();
             let pending = results
                 .iter()
-                .filter(|result| !self.icon_cache.contains_key(&result.id))
-                .filter_map(|result| Some((result.id.clone(), StartIconSource::from_result(result)?)))
+                .filter(|result| !self.icon_cache.contains_key(&result.id) && seen.insert(&result.id))
+                .filter_map(|result| {
+                    let source = StartIconSource::from_result(result)?;
+                    let application = (result.category == SearchCategory::Application)
+                        .then(|| result.activation.id.0.clone());
+                    Some((result.id.clone(), application, source))
+                })
                 .take(12)
-                .collect::<BTreeMap<_, _>>();
+                .collect::<Vec<_>>();
             if !pending.is_empty() {
                 self.icon_load_active = true;
                 let executor = cx.background_executor().clone();
@@ -1607,17 +1622,19 @@ impl StartView {
                         .spawn(async move {
                             pending
                                 .into_iter()
-                                .map(|(id, source)| (id, source.load()))
+                                .map(|(id, application, source)| (id, application, source.load()))
                                 .collect::<Vec<_>>()
                         })
                         .await;
                     this.update(cx, |this, cx| {
                         this.icon_load_active = false;
-                        this.icon_cache.extend(
-                            icons
-                                .into_iter()
-                                .map(|(id, icon)| (id, icon.as_ref().and_then(icon_render_image))),
-                        );
+                        let icons = icons.into_iter().map(|(id, application, icon)| {
+                            (id, application, icon.as_ref().and_then(icon_render_image))
+                        }).collect::<Vec<_>>();
+                        this.search.cache_application_icons(icons.iter().filter_map(|(_, application, icon)| {
+                            Some((application.as_ref()?.clone(), icon.clone()))
+                        }));
+                        this.icon_cache.extend(icons.into_iter().map(|(id, _, icon)| (id, icon)));
                         cx.notify();
                     })
                     .ok();

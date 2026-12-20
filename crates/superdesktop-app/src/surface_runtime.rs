@@ -5681,6 +5681,12 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 "start:first-draw-us:{}",
                                                 started.elapsed().as_micros()
                                             ));
+                                            if let Ok(view) = handle.read(app) {
+                                                trace_action(&format!(
+                                                    "start:first-draw-icons:{}",
+                                                    view.ready_icon_count()
+                                                ));
+                                            }
                                         }
                                         *start_window_for_taskbar.borrow_mut() = Some(handle);
                                         trace_action("start:owned-opened");
