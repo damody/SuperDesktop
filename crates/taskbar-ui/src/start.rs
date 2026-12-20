@@ -1,6 +1,7 @@
 use platform_win::common::{
     appearance::DesktopAppearance,
     monitor_dpi_start::{StartHostProbe, invoke_start_host_controlled},
+    start_search::explicit_launcher_path,
 };
 use shell_provider_protocol::{
     CommandDescriptor, SearchBatch, SearchProvider, SearchProviderState, SearchQuery, SearchResult,
@@ -507,6 +508,8 @@ impl StartModel {
         self.calculation = calculation_result(input);
         let providers = if input.is_empty() || input.starts_with('=') {
             Vec::new()
+        } else if explicit_launcher_path(input).is_some() {
+            vec![SearchProvider::Files]
         } else {
             vec![
                 SearchProvider::Applications,
@@ -3379,6 +3382,18 @@ mod tests {
         start.commit_text("network", now);
         assert!(start.results().is_empty());
         assert!(start.take_debounced_query(now + SEARCH_DEBOUNCE).is_some());
+    }
+
+    #[test]
+    fn absolute_paths_only_schedule_the_file_provider() {
+        let mut start = StartModel::default();
+        for path in [r"C:\下載", "\"D:\\指定 目錄\\檔案.txt\""] {
+            assert_eq!(start.commit_query(path).providers, [SearchProvider::Files]);
+        }
+        assert_eq!(
+            start.commit_query("下載").providers,
+            [SearchProvider::Applications, SearchProvider::Files, SearchProvider::Settings]
+        );
     }
 
     #[test]

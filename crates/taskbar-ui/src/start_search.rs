@@ -14,8 +14,9 @@ use futures::{
 };
 use gpui::{BackgroundExecutor, RenderImage};
 use platform_win::common::start_search::{
-    default_application_roots, discover_applications, indexed_launcher_result, known_launcher_folder,
-    packaged_applications, resolve_launcher_path, search_provider, settings_catalog,
+    default_application_roots, discover_applications, explicit_launcher_path, indexed_launcher_result,
+    known_launcher_folder, packaged_applications, resolve_launcher_path, search_provider,
+    settings_catalog,
 };
 use shell_provider_protocol::{
     SearchBatch, SearchProvider, SearchProviderState, SearchQuery, SearchResult, Validate,
@@ -72,6 +73,7 @@ pub struct StartSearch {
     packaged: Arc<Mutex<ApplicationCatalog>>,
     application_icons: Arc<Mutex<ApplicationIcons>>,
     files: Arc<Mutex<()>>,
+    explicit_paths: Arc<Mutex<()>>,
     known_folders: Arc<Mutex<()>>,
     settings_locale: Option<Catalog>,
     indexed_paths: Option<Arc<IndexedPaths>>,
@@ -327,6 +329,7 @@ impl StartSearch {
         let applications = Arc::clone(&self.applications);
         let packaged = Arc::clone(&self.packaged);
         let files = Arc::clone(&self.files);
+        let explicit_paths = Arc::clone(&self.explicit_paths);
         let generation = query.generation;
         let settings_locale = self.settings_locale.unwrap_or(Catalog::new(AppLocale::En));
         let state = move || {
@@ -363,11 +366,28 @@ impl StartSearch {
                     }
                 }
                 SearchProvider::Files => {
-                    let _scan = files.lock().await;
-                    if state() == SearchProviderState::Complete {
-                        resolve_launcher_path(&query.text).map_or_else(scan, |path| vec![path])
+                    let explicit = if explicit_launcher_path(&query.text).is_some() {
+                        // Resolve a typed path independently of an older directory scan.
+                        let _lookup = explicit_paths.lock().await;
+                        if state() == SearchProviderState::Complete {
+                            resolve_launcher_path(&query.text)
+                        } else {
+                            None
+                        }
                     } else {
-                        Vec::new()
+                        None
+                    };
+                    match explicit {
+                        Some(path) => vec![path],
+                        None if state() == SearchProviderState::Complete => {
+                            let _scan = files.lock().await;
+                            if state() == SearchProviderState::Complete {
+                                scan()
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                        None => Vec::new(),
                     }
                 }
                 SearchProvider::Settings => {
@@ -604,6 +624,38 @@ mod tests {
         assert_eq!(known_folder_title("文件", zh), Some(("Documents", "文件".into())));
         assert_eq!(known_folder_title("桌面", zh), Some(("Desktop", "桌面".into())));
         assert!(known_folder_title("下載報告", zh).is_none());
+    }
+
+    #[test]
+    fn explicit_path_arrives_while_a_directory_scan_holds_the_files_gate() {
+        let platform = gpui_windows::WindowsPlatform::new(true).unwrap();
+        let background = platform.background_executor();
+        let search = StartSearch::default();
+        let _blocked_scan = search.files.try_lock().unwrap();
+        let directory = std::env::current_dir().unwrap();
+        let text = format!("\"{}\\\"", directory.display());
+        let result = resolve_launcher_path(&text).unwrap();
+        assert!(result.activation.id.0.starts_with("folder:"));
+        let query = Arc::new(SearchQuery {
+            generation: 9,
+            text,
+            max_results: 10,
+            providers: vec![SearchProvider::Files],
+        });
+        let published = std::cell::Cell::new(false);
+        let batch = block_on(search.run_files(
+            query,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + SEARCH_TIMEOUT,
+            &background,
+            |batch| {
+                assert_eq!(batch.generation, 9);
+                assert_eq!(batch.results, [result.clone()]);
+                published.set(true);
+            },
+        ));
+        assert_eq!(batch.state, SearchProviderState::Complete);
+        assert!(published.get());
     }
 
     #[test]

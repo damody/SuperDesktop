@@ -1,7 +1,8 @@
 #Requires -Version 7.0
 param(
     [Parameter(Mandatory)][string]$Executable,
-    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-clear-search-' + [Guid]::NewGuid().ToString('N')))
+    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-clear-search-' + [Guid]::NewGuid().ToString('N'))),
+    [switch]$VerifyPathReplacement
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -9,7 +10,7 @@ $exe = (Get-Item -LiteralPath $Executable).FullName
 $root = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
 $documents = (New-Item -ItemType Directory -Path (Join-Path $root 'Documents')).FullName
 Set-Content -LiteralPath (Join-Path $documents 'oldfixture.txt') -Value 'Local old query result'
-$indexedFolder = (New-Item -ItemType Directory -Path (Join-Path $root 'Indexed only')).FullName
+$indexedFolder = (New-Item -ItemType Directory -Path (Join-Path $root '索引 Fixture')).FullName
 $newFile = Join-Path $indexedFolder 'newfixture.txt'
 Set-Content -LiteralPath $newFile -Value 'Indexed replacement'
 $settings = (New-Item -ItemType Directory -Path (Join-Path $root 'SuperDesktop')).FullName
@@ -110,8 +111,35 @@ try {
     $preview.TypeStartText('newfixture')
     $null = Wait-For { Find-StartControl 'newfixture.txt' ([Windows.Automation.ControlType]::ListItem) } 'The replacement indexed result did not appear.'
     if (Find-StartControl 'oldfixture.txt' ([Windows.Automation.ControlType]::ListItem)) { throw 'The old result reappeared.' }
+    $pathReplacement = $null
+    if ($VerifyPathReplacement) {
+        $clear = Wait-For { Find-StartControl '清除搜尋' ([Windows.Automation.ControlType]::Button) } 'The replacement query could not be cleared.'
+        $preview.ClickStartMenuAt([int]($clear.Left + $clear.Width / 2), [int]($clear.Top + $clear.Height / 2), $false)
+        $null = Wait-For { !(Find-StartControl '清除搜尋' ([Windows.Automation.ControlType]::Button)) } 'Search did not reset.'
+        $preview.TypeStartText('oldfixture')
+        $nextHelperPid = Wait-For {
+            $candidate = [int](Get-Content -LiteralPath $started -Raw)
+            if ($candidate -gt 0 -and $candidate -ne $helperPid) { $candidate }
+        } 'The second delayed query did not start.'
+        $nextHelper = Get-Process -Id $nextHelperPid
+        $null = $nextHelper.Handle
+        $pathQuery = '"' + $newFile + '"'
+        try {
+            if ($nextHelper.Path -ine $helper) { throw 'The second query used an unexpected executable.' }
+            $clock.Restart()
+            foreach ($letter in 'oldfixture'.ToCharArray()) { $preview.PressStartBackspace() }
+            $preview.TypeStartText($pathQuery)
+            if (!$nextHelper.WaitForExit(550)) { throw 'Editing the query did not cancel the previous index helper.' }
+            $pathCancellationMs = $clock.ElapsedMilliseconds
+        } finally {
+            $nextHelper.Dispose()
+        }
+        $null = Wait-For { Find-StartControl $pathQuery ([Windows.Automation.ControlType]::ListItem) } 'The file path result did not appear.'
+        $pathReplacement = [ordered]@{ cancelledMs = $pathCancellationMs; resultMs = $clock.ElapsedMilliseconds; path = $newFile }
+        if (Find-StartControl 'oldfixture.txt' ([Windows.Automation.ControlType]::ListItem)) { throw 'The old result reappeared after the path lookup.' }
+    }
     if (!$preview.WaitForExit(15000) -or $preview.ExitCode -ne 0) { throw 'The private preview did not exit normally.' }
-    [ordered]@{ previousQueryCancelledMs = $cancellationMs; replacementResult = 'newfixture.txt'; trace = $trace } |
+    [ordered]@{ previousQueryCancelledMs = $cancellationMs; replacementResult = 'newfixture.txt'; pathReplacement = $pathReplacement; trace = $trace } |
         ConvertTo-Json | Tee-Object -FilePath (Join-Path $root 'results.json')
 } finally {
     $preview.Dispose()

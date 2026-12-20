@@ -84,8 +84,8 @@ pub fn search_files(
     })
 }
 
-/// Resolves a path explicitly entered in the desktop launcher.
-pub fn resolve_launcher_path(input: &str) -> Option<SearchResult> {
+/// Recognizes a launcher path without touching the filesystem.
+pub fn explicit_launcher_path(input: &str) -> Option<&Path> {
     let text = input.trim();
     let text = text
         .strip_prefix('"')
@@ -98,7 +98,12 @@ pub fn resolve_launcher_path(input: &str) -> Option<SearchResult> {
     if !path.is_absolute() || !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
         return None;
     }
+    Some(path)
+}
 
+/// Resolves a path explicitly entered in the desktop launcher.
+pub fn resolve_launcher_path(input: &str) -> Option<SearchResult> {
+    let path = explicit_launcher_path(input)?;
     let metadata = fs::symlink_metadata(path).ok()?;
     use std::os::windows::fs::MetadataExt;
     if metadata.file_attributes() & 0x400 != 0 {
