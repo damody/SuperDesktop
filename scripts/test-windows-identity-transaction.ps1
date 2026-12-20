@@ -27,7 +27,14 @@ function Remove-AddedIdentityTrust($CertificateStorePath) {
     $script:fixture.Trusted = $false
 }
 '@
-    'Get-RegisteredIdentity' = 'function Get-RegisteredIdentity { $script:fixture.Registration }'
+    'Get-RegisteredIdentity' = @'
+function Get-RegisteredIdentity {
+    if ($script:fixture.ContainsKey('FailLookup') -and $script:fixture.FailLookup) {
+        throw 'Injected package lookup failure.'
+    }
+    $script:fixture.Registration
+}
+'@
 }
 $definitions = $ast.FindAll({
     param($node)
@@ -56,9 +63,13 @@ function Add-AppxPackage {
 }
 
 function Remove-AppxPackage {
-    param($Package)
+    [CmdletBinding()] param($Package)
     if ($script:fixture.Registration.FullName -ne $Package) { throw 'Fixture removed a different package.' }
     $script:fixture.Removals++
+    if ($script:fixture.ContainsKey('RemoveBehavior')) {
+        if ($script:fixture.RemoveBehavior -eq 'fail') { throw 'Injected removal failure.' }
+        if ($script:fixture.RemoveBehavior -eq 'unchanged') { return }
+    }
     $script:fixture.Registration = $null
 }
 
@@ -166,3 +177,34 @@ $report = @(foreach ($case in $cases) {
 })
 $report | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $work 'report.json')
 "SuperDesktop identity transaction passed for $($report.Count) cases. See $work."
+
+$unregisterCases = @(
+    @{ id='no-registration'; registered=$false; foreign=$false; lookupFails=$false; removal='success'; attempts=0; ok=$true; remains=$false }
+    @{ id='owned-registration'; registered=$true; foreign=$false; lookupFails=$false; removal='success'; attempts=1; ok=$true; remains=$false }
+    @{ id='foreign-registration'; registered=$true; foreign=$true; lookupFails=$false; removal='success'; attempts=0; ok=$false; remains=$true }
+    @{ id='lookup-failure'; registered=$true; foreign=$false; lookupFails=$true; removal='success'; attempts=0; ok=$false; remains=$true }
+    @{ id='removal-failure'; registered=$true; foreign=$false; lookupFails=$false; removal='fail'; attempts=1; ok=$false; remains=$true }
+    @{ id='still-registered'; registered=$true; foreign=$false; lookupFails=$false; removal='unchanged'; attempts=1; ok=$false; remains=$true }
+)
+$unregisterReport = @(foreach ($case in $unregisterCases) {
+    $target = (New-Item -ItemType Directory -Path (Join-Path $work "unregister-$($case.id) folder")).FullName
+    $marker = Join-Path $target 'superdesktop-app.exe'
+    [IO.File]::WriteAllText($marker, 'existing payload')
+    $registeredPath = if ($case.foreign) { Join-Path $work 'other installation' } else { $target }
+    $registration = if ($case.registered) { New-Registration '0.2.0.0' $registeredPath } else { $null }
+    $script:fixture = @{
+        Registration = $registration
+        Removals = 0
+        FailLookup = $case.lookupFails
+        RemoveBehavior = $case.removal
+    }
+    $failure = $null
+    try { & $transaction -Unregister -InstallDirectory $target } catch { $failure = $_.Exception.Message }
+    if ((!$failure) -ne $case.ok -or $fixture.Removals -ne $case.attempts -or
+        [bool]$fixture.Registration -ne $case.remains -or [IO.File]::ReadAllText($marker) -cne 'existing payload') {
+        throw "Unexpected unregister result for $($case.id). $failure"
+    }
+    [ordered]@{ case = $case.id; passed = $true; removals = $fixture.Removals; remainsRegistered = [bool]$fixture.Registration }
+})
+$unregisterReport | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $work 'unregister-report.json')
+"SuperDesktop identity removal passed for $($unregisterReport.Count) cases. See $work."

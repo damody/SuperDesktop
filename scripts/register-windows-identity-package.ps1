@@ -1,11 +1,15 @@
+[CmdletBinding(DefaultParameterSetName = 'Register')]
 param(
-    [Parameter(Mandatory = $true)]
+    [Parameter(Mandatory = $true, ParameterSetName = 'Register')]
     [string]$PackagePath,
     [Parameter(Mandatory = $true)]
     [string]$InstallDirectory,
-    [Parameter(Mandatory = $true)]
+    [Parameter(Mandatory = $true, ParameterSetName = 'Register')]
     [string]$CertificatePath,
-    [string]$PayloadDirectory
+    [Parameter(ParameterSetName = 'Register')]
+    [string]$PayloadDirectory,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Unregister')]
+    [switch]$Unregister
 )
 
 $ErrorActionPreference = 'Stop'
@@ -89,14 +93,24 @@ function Remove-AddedIdentityTrust([string]$CertificateStorePath) {
     Remove-Item -LiteralPath $CertificateStorePath -ErrorAction Stop
 }
 
-$package = (Resolve-Path -LiteralPath $PackagePath).Path
 $install = (Resolve-Path -LiteralPath $InstallDirectory).Path.TrimEnd('\')
-$certificate = (Resolve-Path -LiteralPath $CertificatePath).Path
-$version = Get-IdentityVersion $package
 $previous = Get-RegisteredIdentity
 if ($previous -and $previous.Directory -ne $install) {
     throw "The notification identity belongs to another installation at $($previous.Directory)."
 }
+if ($Unregister) {
+    if ($previous) {
+        Remove-AppxPackage -Package $previous.FullName -ErrorAction Stop
+        if (Get-RegisteredIdentity) {
+            throw 'The SuperDesktop notification identity remains registered after removal.'
+        }
+    }
+    return
+}
+
+$package = (Resolve-Path -LiteralPath $PackagePath).Path
+$certificate = (Resolve-Path -LiteralPath $CertificatePath).Path
+$version = Get-IdentityVersion $package
 $reuseIdentity = $previous -and $previous.Version -eq $version -and $previous.Status -eq 'Ok'
 if ($previous -and $previous.Version -eq $version -and !$reuseIdentity) {
     throw 'The existing SuperDesktop identity is unhealthy. Complete Windows package repair before reinstalling this version.'
