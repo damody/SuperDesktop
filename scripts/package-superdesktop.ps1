@@ -47,8 +47,12 @@ finally {
     Pop-Location
 }
 
-$staging = Join-Path ([IO.Path]::GetTempPath()) ("superdesktop-package-{0}" -f [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $staging | Out-Null
+$parent = Split-Path -Parent $output
+if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
+    New-Item -ItemType Directory -Path $parent -Force | Out-Null
+}
+$parent = (Resolve-Path -LiteralPath $parent).Path
+$staging = (New-Item -ItemType Directory -Path (Join-Path $parent (".superdesktop-package-{0}" -f [guid]::NewGuid().ToString('N')))).FullName
 try {
     $inputs = [ordered]@{
         'superdesktop-app.exe' = Join-Path $releaseDirectory 'superdesktop-app.exe'
@@ -99,16 +103,17 @@ try {
         (($manifest | ConvertTo-Json -Depth 8) + "`n"),
         [Text.UTF8Encoding]::new($false)
     )
-    $parent = Split-Path -Parent $output
-    if (-not (Test-Path -LiteralPath $parent)) {
-        New-Item -ItemType Directory -Path $parent -Force | Out-Null
-    }
-    Move-Item -LiteralPath $staging -Destination $output
+    # Rename within the same directory and fail if another packaging run published first.
+    [IO.Directory]::Move($staging, $output)
     $staging = $null
     Write-Output $output
 }
 finally {
     if ($staging -and (Test-Path -LiteralPath $staging)) {
-        Remove-Item -LiteralPath $staging -Recurse -Force
+        $resolvedStage = (Resolve-Path -LiteralPath $staging).Path
+        if ((Split-Path -Parent $resolvedStage) -eq $parent -and
+            (Split-Path -Leaf $resolvedStage) -like '.superdesktop-package-*') {
+            Remove-Item -LiteralPath $resolvedStage -Recurse -Force
+        }
     }
 }

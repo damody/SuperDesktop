@@ -401,6 +401,7 @@ fn validate_companion_binaries(app_path: &Path) -> Result<(), InstallerError> {
     for (file_name, field) in [
         ("shell-provider-host.exe", "shell-provider-host"),
         ("notification-area-host.exe", "notification-area-host"),
+        ("system-status-host.exe", "system-status-host"),
         ("taskbar-state-host.exe", "taskbar-state-host"),
         ("SuperExplorer.exe", "SuperExplorer"),
     ] {
@@ -1078,6 +1079,44 @@ mod tests {
         fs::remove_file(app).unwrap();
         fs::remove_file(guardian).unwrap();
         fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn companion_preflight_requires_the_system_status_host() {
+        let directory = std::env::temp_dir().join(format!(
+            "superdesktop-companion-preflight-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let directory = directory.canonicalize().unwrap();
+        let app = directory.join("superdesktop-app.exe");
+        let fixture = [
+            "shell-provider-host.exe",
+            "notification-area-host.exe",
+            "taskbar-state-host.exe",
+            "SuperExplorer.exe",
+        ];
+        for name in fixture {
+            fs::write(directory.join(name), b"companion fixture").unwrap();
+        }
+        let missing = validate_companion_binaries(&app);
+        let status_host = directory.join("system-status-host.exe");
+        fs::write(&status_host, b"status fixture").unwrap();
+        let complete = validate_companion_binaries(&app);
+        fs::remove_file(status_host).unwrap();
+        for name in fixture {
+            fs::remove_file(directory.join(name)).unwrap();
+        }
+        fs::remove_dir(directory).unwrap();
+        assert!(matches!(
+            missing,
+            Err(InstallerError::InvalidBinary("system-status-host"))
+        ));
+        assert!(complete.is_ok());
     }
 
     #[test]
