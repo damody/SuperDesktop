@@ -393,6 +393,17 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
 
     public long ClickStart() { return ClickTaskbar(22); }
 
+    public long PostAutomaticResume()
+    {
+        const uint PowerBroadcast = 0x0218;
+        const int AutomaticResume = 18;
+        var taskbar = TaskbarHandle();
+        long postedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (!PostMessage(taskbar, PowerBroadcast, new IntPtr(AutomaticResume), IntPtr.Zero))
+            throw new Win32Exception();
+        return postedAt;
+    }
+
     // The launcher fixture uses a left-aligned taskbar with the Search icon shown.
     public long ClickSearch() { return ClickTaskbar(66); }
 

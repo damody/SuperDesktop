@@ -219,6 +219,7 @@ fn run_start_search_verification(
 struct SystemStatusCommands {
     pending: Arc<Mutex<VecDeque<SystemStatusCommand>>>,
     wake: SyncSender<()>,
+    refresh_requested: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -226,8 +227,14 @@ impl SystemStatusCommands {
     fn channel() -> (Self, mpsc::Receiver<()>) {
         let (wake, receiver) = mpsc::sync_channel(1);
         let pending = Arc::new(Mutex::new(VecDeque::new()));
+        let refresh_requested = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
-        (Self { pending, wake, stopped }, receiver)
+        (Self { pending, wake, refresh_requested, stopped }, receiver)
+    }
+
+    fn request_refresh(&self) {
+        self.refresh_requested.store(true, Ordering::Release);
+        let _ = self.wake.try_send(());
     }
 
     fn stop(&self) {
@@ -4848,6 +4855,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             let provider_taskbar_wake = taskbar_wake.clone();
             let provider_batch_for_worker = Arc::clone(&provider_refresh_batch);
             let provider_stop_for_worker = Arc::clone(&status_commands.stopped);
+            let status_refresh_requested = Arc::clone(&status_commands.refresh_requested);
             let commands_for_worker = Arc::clone(&status_commands.pending);
             let provider_refresh_worker = Rc::new(RefCell::new(
                 std::thread::Builder::new()
@@ -4895,6 +4903,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     .and_then(|mut queue| queue.pop_front())
                             };
                             let continue_immediately = disconnected || command.is_some();
+                            let refresh_requested = !continue_immediately
+                                && status_refresh_requested.swap(false, Ordering::AcqRel);
                             let status_result = if disconnected {
                                 worker_status.provider_unavailable();
                                 next_status = Instant::now() + interval;
@@ -4907,7 +4917,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         .map(SystemStatusHostResponse::Snapshot)
                                         .ok_or_else(|| "status-command-provider-unavailable".into()),
                                 )
-                            } else if Instant::now() >= next_status {
+                            } else if refresh_requested || Instant::now() >= next_status {
                                 let result = status_client.request(
                                     &SystemStatusHostRequest::Snapshot,
                                     Duration::from_millis(250),
@@ -4915,6 +4925,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 next_status = Instant::now() + interval;
                                 match &result {
                                     Ok(response) => {
+                                        if refresh_requested {
+                                            trace_action("status:resume-snapshot-received");
+                                        }
                                         worker_status.apply(response.clone());
                                     }
                                     Err(_) => {
@@ -7498,6 +7511,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             let appearance_changed = platform_win::common::appearance::take_system_appearance_change();
                             if display_events.resumed {
                                 trace_action("taskbar:resumed");
+                                refresh_status_commands.request_refresh();
+                                next_notification_refresh = now;
                             }
                             if display_events.geometry_changed || display_events.resumed {
                                 // Windows may move a taskbar HWND while changing the topology,
@@ -7536,6 +7551,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         layout_changed = task_monitors != monitors;
                                         if layout_changed {
                                             task_monitors.clone_from(&monitors);
+                                        }
+                                        if trace_presentations && display_events.resumed {
+                                            trace_action("taskbar:resume-monitors-enumerated");
                                         }
                                         if let Err(error) = refresh_app.try_update(|app| {
                                             open_discovered_taskbars(
@@ -7742,6 +7760,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 display_events.resumed || display_events.clock_changed,
                                 local_date_time_with_next_second,
                             );
+                            if trace_presentations && (display_events.resumed || display_events.clock_changed) {
+                                trace_action("clock:resampled");
+                            }
                             let flyout_due = now >= next_flyout_refresh
                                 && refresh_taskbars.borrow().iter()
                                     .any(|surface| surface.system_flyout.borrow().is_some());

@@ -134,13 +134,18 @@ unsafe extern "system" fn taskbar_resize_subclass_proc(
     let resumed = message == WM_POWERBROADCAST && wparam.0 == PBT_APMRESUMEAUTOMATIC as usize;
     let clock_changed = message == WM_TIMECHANGE;
     if geometry_changed || resumed || clock_changed {
-        let _ = TASKBAR_DISPLAY_EVENTS.try_with(|pending| {
-            let mut events = pending.get();
+        let recorded = TASKBAR_DISPLAY_EVENTS.try_with(|pending| {
+            let previous = pending.get();
+            let mut events = previous;
             events.geometry_changed |= geometry_changed;
             events.resumed |= resumed;
             events.clock_changed |= clock_changed;
             pending.set(events);
+            events != previous
         });
+        if matches!(recorded, Ok(true)) {
+            let _ = catch_unwind(AssertUnwindSafe(wake_taskbar_refresh));
+        }
     }
     let docked_top = ref_data & TASKBAR_DOCKED_TOP != 0;
     if TASKBAR_AUTO_HIDE_REVEAL_MESSAGE
@@ -814,8 +819,16 @@ impl TaskWindowEvents {
 
 thread_local! {
     static TASK_WINDOW_EVENTS: RefCell<Option<TaskWindowEvents>> = const { RefCell::new(None) };
-    static TASK_WINDOW_WAKE: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    static TASKBAR_REFRESH_WAKE: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
     static TRACK_TASK_WINDOW_MONITORS: Cell<bool> = const { Cell::new(false) };
+}
+
+fn wake_taskbar_refresh() {
+    let _ = TASKBAR_REFRESH_WAKE.try_with(|wake| {
+        if let Some(wake) = wake.borrow().as_ref() {
+            wake();
+        }
+    });
 }
 
 unsafe extern "system" fn task_window_event(
@@ -885,11 +898,7 @@ unsafe extern "system" fn task_window_event(
             true
         });
         if matches!(recorded, Ok(true)) {
-            let _ = TASK_WINDOW_WAKE.try_with(|wake| {
-                if let Some(wake) = wake.borrow().as_ref() {
-                    wake();
-                }
-            });
+            wake_taskbar_refresh();
         }
     }));
 }
@@ -897,6 +906,7 @@ unsafe extern "system" fn task_window_event(
 /// Tracks top-level changes on the owning Windows message-loop thread.
 pub struct TaskWindowInventory {
     hooks: Vec<HWINEVENTHOOK>,
+    owns_events: bool,
     windows: BTreeMap<isize, OwnedTaskWindow>,
     monitor_names: BTreeMap<isize, String>,
     track_monitors: bool,
@@ -938,7 +948,7 @@ impl TaskWindowInventory {
         Self::subscribe_inner(None)
     }
 
-    /// Wakes the owner when the native hook queues a relevant change.
+    /// Wakes the owner when a window or taskbar display notification queues a change.
     pub fn subscribe_with_wake(wake: impl Fn() + 'static) -> Self {
         Self::subscribe_inner(Some(Box::new(wake)))
     }
@@ -946,6 +956,7 @@ impl TaskWindowInventory {
     fn subscribe_inner(wake: Option<Box<dyn Fn()>>) -> Self {
         let mut inventory = Self {
             hooks: Vec::new(),
+            owns_events: false,
             windows: BTreeMap::new(),
             monitor_names: BTreeMap::new(),
             track_monitors: false,
@@ -964,7 +975,8 @@ impl TaskWindowInventory {
             true
         });
         if owns_events {
-            TASK_WINDOW_WAKE.with(|slot| *slot.borrow_mut() = wake);
+            inventory.owns_events = true;
+            TASKBAR_REFRESH_WAKE.with(|slot| *slot.borrow_mut() = wake);
             for (first, last) in [
                 (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
                 (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
@@ -988,7 +1000,7 @@ impl TaskWindowInventory {
                     )
                 };
                 if hook.is_invalid() {
-                    inventory.release_hooks();
+                    inventory.remove_window_hooks();
                     break;
                 }
                 inventory.hooks.push(hook);
@@ -1125,21 +1137,21 @@ impl TaskWindowInventory {
         self.fullscreen_monitor
     }
 
-    fn release_hooks(&mut self) {
+    fn remove_window_hooks(&mut self) {
         for hook in self.hooks.drain(..) {
             // SAFETY: the registration and removal run on the same thread.
             let _ = unsafe { UnhookWinEvent(hook) };
         }
-        let _ = TASK_WINDOW_EVENTS.try_with(|events| *events.borrow_mut() = None);
-        let _ = TASK_WINDOW_WAKE.try_with(|wake| *wake.borrow_mut() = None);
-        let _ = TRACK_TASK_WINDOW_MONITORS.try_with(|tracking| tracking.set(false));
     }
 }
 
 impl Drop for TaskWindowInventory {
     fn drop(&mut self) {
-        if !self.hooks.is_empty() {
-            self.release_hooks();
+        if self.owns_events {
+            self.remove_window_hooks();
+            let _ = TASK_WINDOW_EVENTS.try_with(|events| *events.borrow_mut() = None);
+            let _ = TASKBAR_REFRESH_WAKE.try_with(|wake| *wake.borrow_mut() = None);
+            let _ = TRACK_TASK_WINDOW_MONITORS.try_with(|tracking| tracking.set(false));
         }
     }
 }
@@ -1850,6 +1862,12 @@ mod tests {
             )
         }
         .expect("create a private taskbar HWND");
+        let wakes = Rc::new(Cell::new(0));
+        let display_wakes = Rc::clone(&wakes);
+        let mut inventory = TaskWindowInventory::subscribe_with_wake(move || {
+            display_wakes.set(display_wakes.get() + 1);
+        });
+        assert!(!inventory.hooks.is_empty());
         set_owned_taskbar_resizable(hwnd.0 as isize, false).expect("install production subclass");
         let _ = take_owned_taskbar_display_events();
         let _ = super::super::appearance::take_system_appearance_change();
@@ -1861,11 +1879,13 @@ mod tests {
         send(WM_SYSCOLORCHANGE, 0);
         assert!(super::super::appearance::take_system_appearance_change());
         assert!(!super::super::appearance::take_system_appearance_change());
+        assert_eq!(wakes.get(), 0);
         assert_eq!(
             take_owned_taskbar_display_events(),
             TaskbarDisplayEvents::default()
         );
         send(WM_SETTINGCHANGE, SPI_SETWORKAREA.0 as usize);
+        assert_eq!(wakes.get(), 1);
         assert!(!super::super::appearance::take_system_appearance_change());
         assert_eq!(
             take_owned_taskbar_display_events(),
@@ -1877,8 +1897,10 @@ mod tests {
         );
         send(WM_DISPLAYCHANGE, 32);
         send(WM_DISPLAYCHANGE, 32);
+        assert_eq!(wakes.get(), 2);
         send(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC as usize);
         send(WM_TIMECHANGE, 0);
+        assert_eq!(wakes.get(), 4);
         assert_eq!(
             take_owned_taskbar_display_events(),
             TaskbarDisplayEvents {
@@ -1891,6 +1913,13 @@ mod tests {
             take_owned_taskbar_display_events(),
             TaskbarDisplayEvents::default()
         );
+        inventory.remove_window_hooks();
+        send(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC as usize);
+        assert_eq!(wakes.get(), 5);
+        drop(inventory);
+        send(WM_TIMECHANGE, 0);
+        assert_eq!(wakes.get(), 5);
+        let _ = take_owned_taskbar_display_events();
         unsafe { DestroyWindow(hwnd).expect("destroy private fixture") };
     }
     #[test]

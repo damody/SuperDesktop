@@ -4,7 +4,9 @@ param(
     [string]$Executable,
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ("superdesktop-taskbar-presentation-" + [Guid]::NewGuid().ToString('N'))),
     [switch]$VerifyPreviewRetirement,
-    [switch]$MeasureChildControlUpdates
+    [switch]$MeasureChildControlUpdates,
+    [switch]$MeasureResume,
+    [switch]$VerifyResume
 )
 
 Set-StrictMode -Version Latest
@@ -31,6 +33,7 @@ $environment = [Collections.Generic.Dictionary[string,string]]::new()
 $environment.Add('LOCALAPPDATA', $runDirectory)
 $environment.Add('SUPERDESKTOP_VERIFICATION_SURFACE', $null)
 $environment.Add('SUPERDESKTOP_VERIFICATION_STATE_MATRIX', $null)
+$environment.Add('SUPERDESKTOP_SYSTEM_STATUS_HOST', $null)
 $environment.Add('SUPERDESKTOP_VERIFICATION_TRACE_PRESENTATION', '1')
 $environment.Add('SUPERDESKTOP_ACTION_TRACE', $trace)
 $preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), 9000, $environment)
@@ -52,6 +55,33 @@ function Wait-ForPresentedTasks([string]$Phase, [int]$Count, [long]$Since) {
         Start-Sleep -Milliseconds 25
     } while ($deadline.ElapsedMilliseconds -lt 1500)
     throw "The '$Phase' phase did not present $Count tasks within 1500 ms. See $trace."
+}
+function Measure-Resume {
+    $events = [ordered]@{ notification = 'taskbar:resumed' }
+    if ($VerifyResume) {
+        $events.monitors = 'taskbar:resume-monitors-enumerated'
+        $events.clock = 'clock:resampled'
+        $events.status = 'status:resume-snapshot-received'
+    }
+    $posted = $preview.PostAutomaticResume()
+    $measurements = [ordered]@{}
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        foreach ($line in (Get-Content -LiteralPath $trace)) {
+            if ($line -match '^(\d+) (.+)$' -and [long]$Matches[1] -ge $posted) {
+                $elapsed = [long]$Matches[1] - $posted
+                $event = $Matches[2]
+                foreach ($key in $events.Keys) {
+                    if (!$measurements.Contains($key) -and $event -eq $events[$key]) {
+                        $measurements[$key] = $elapsed
+                    }
+                }
+            }
+        }
+        if ($measurements.Count -eq $events.Count) { return $measurements }
+        Start-Sleep -Milliseconds 15
+    } while ($deadline.ElapsedMilliseconds -lt 1500)
+    throw "The private taskbar did not complete the resume checks. See $trace."
 }
 try {
     $startupDeadline = [Diagnostics.Stopwatch]::StartNew()
@@ -88,6 +118,13 @@ try {
         $fixture.Dispose()
     }
     Wait-ForPresentedTasks 'destroyed' $baselineCount $start
+    if ($MeasureResume -or $VerifyResume) {
+        $resumeMeasurements = foreach ($pause in 51, 89, 163, 280, 379, 207) {
+            Start-Sleep -Milliseconds $pause
+            Measure-Resume
+        }
+        $resumeMeasurements | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runDirectory 'resume-latency.json')
+    }
     if ($VerifyPreviewRetirement) {
         $first = $preview.CreateTaskWindow()
         try {
