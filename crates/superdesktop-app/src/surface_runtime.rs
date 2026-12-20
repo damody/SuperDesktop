@@ -9265,7 +9265,7 @@ mod live_parity_tests {
             .nth(1)
             .and_then(|tail| tail.split("pub fn with_categories").next())
             .expect("Start search text rendering");
-        assert!(search_text.contains("self.model.composition"));
+        assert!(search_text.contains("self.model.displayed_query()"));
         assert!(search_text.contains("self.search_cursor_utf16()"));
         let status_callback = source
             .split("system_status: Rc::new")

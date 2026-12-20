@@ -335,6 +335,7 @@ pub struct StartModel {
     pub open: bool,
     pub query: String,
     pub composition: String,
+    composition_replacement: Option<Range<usize>>,
     query_selected_all: bool,
     pub page: StartPage,
     pub power_open: bool,
@@ -362,6 +363,7 @@ impl StartModel {
         self.open = false;
         self.query_selected_all = false;
         self.composition.clear();
+        self.composition_replacement = None;
         self.power_open = false;
         self.focused_result = None;
         self.pending_query = None;
@@ -416,7 +418,54 @@ impl StartModel {
     }
 
     pub fn composition_changed(&mut self, value: impl Into<String>) {
-        self.composition = value.into();
+        self.mark_query_text(None, &value.into());
+    }
+
+    fn mark_query_text(&mut self, range: Option<Range<usize>>, text: &str) {
+        if text.is_empty() {
+            self.finish_query_composition(Some(""));
+            return;
+        }
+        if self.composition_replacement.is_none() {
+            let end = self.query.encode_utf16().count();
+            let range = self.take_query_edit_range(range).unwrap_or(end..end);
+            let start_byte = utf16_to_byte(&self.query, range.start);
+            let end_byte = utf16_to_byte(&self.query, range.end).max(start_byte);
+            self.composition_replacement = Some(
+                self.query[..start_byte].encode_utf16().count()
+                    ..self.query[..end_byte].encode_utf16().count(),
+            );
+        }
+        self.composition.clear();
+        self.composition.push_str(text);
+    }
+
+    fn displayed_query(&self) -> String {
+        let mut displayed = self.query.clone();
+        if let Some(range) = self.composition_replacement.clone() {
+            replace_utf16(&mut displayed, range, &self.composition);
+        }
+        displayed
+    }
+
+    fn marked_query_range(&self) -> Option<Range<usize>> {
+        let start = self.composition_replacement.as_ref()?.start;
+        Some(start..start + self.composition.encode_utf16().count())
+    }
+
+    fn finish_query_composition(&mut self, replacement: Option<&str>) -> bool {
+        let Some(range) = self.composition_replacement.take() else {
+            return false;
+        };
+        let marked = std::mem::take(&mut self.composition);
+        let text = replacement.unwrap_or(&marked);
+        if text.is_empty() {
+            self.query_selected_all = !self.query.is_empty()
+                && range == (0..self.query.encode_utf16().count());
+            return false;
+        }
+        replace_utf16(&mut self.query, range, text);
+        true
     }
 
     pub fn commit_text(&mut self, value: impl Into<String>, now: Instant) {
@@ -440,6 +489,7 @@ impl StartModel {
         self.generation = self.generation.saturating_add(1);
         self.query = value.into();
         self.composition.clear();
+        self.composition_replacement = None;
         self.batches.clear();
         let input = self.query.trim();
         self.calculation = calculation_result(input);
@@ -1312,9 +1362,11 @@ impl StartView {
     }
 
     fn search_cursor_utf16(&self) -> usize {
-        let committed = self.model.query.encode_utf16().count();
-        let marked = self.model.composition.encode_utf16().count();
-        committed + self.composition_cursor.unwrap_or(marked).min(marked)
+        if let Some(marked) = self.model.marked_query_range() {
+            marked.start + self.composition_cursor.unwrap_or(marked.len()).min(marked.len())
+        } else {
+            self.model.query.encode_utf16().count()
+        }
     }
 
     fn render_search_text(
@@ -1323,8 +1375,7 @@ impl StartView {
         tokens: StartVisualTokens,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let text =
-            format!("{}{}", self.model.query, self.model.composition).replace(['\r', '\n'], " ");
+        let text = self.model.displayed_query().replace(['\r', '\n'], " ");
         let empty = text.is_empty();
         let caret_index = utf16_to_byte(&text, self.search_cursor_utf16());
         let display = if empty { placeholder } else { text };
@@ -1894,6 +1945,9 @@ impl StartView {
                             _ => {}
                         }
                         cx.stop_propagation();
+                        return;
+                    }
+                    if this.focus.is_focused(window) && this.model.composition_replacement.is_some() {
                         return;
                     }
                     match event.keystroke.key.as_str() {
@@ -2745,7 +2799,7 @@ impl EntityInputHandler for StartView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let text = format!("{}{}", self.model.query, self.model.composition);
+        let text = self.model.displayed_query();
         let maximum = text.encode_utf16().count();
         let range = range.start.min(maximum)..range.end.min(maximum);
         *adjusted_range = Some(range.clone());
@@ -2770,20 +2824,12 @@ impl EntityInputHandler for StartView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        if self.model.composition.is_empty() {
-            None
-        } else {
-            let start = self.model.query.encode_utf16().count();
-            Some(start..start + self.model.composition.encode_utf16().count())
-        }
+        self.model.marked_query_range()
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.composition_cursor = None;
-        if !self.model.composition.is_empty() {
-            self.model
-                .query
-                .push_str(&std::mem::take(&mut self.model.composition));
+        if self.model.finish_query_composition(None) {
             self.schedule_search(cx);
             cx.notify();
         }
@@ -2797,7 +2843,16 @@ impl EntityInputHandler for StartView {
         cx: &mut Context<Self>,
     ) {
         self.composition_cursor = None;
-        self.model.composition.clear();
+        if self.model.composition_replacement.is_some() {
+            if self.model.finish_query_composition(Some(text)) {
+                self.schedule_search(cx);
+            }
+            cx.notify();
+            return;
+        }
+        if range.is_none() && text.is_empty() {
+            return;
+        }
         let maximum = self.model.query.encode_utf16().count();
         let range = self
             .model
@@ -2816,18 +2871,8 @@ impl EntityInputHandler for StartView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(range) = self.model.take_query_edit_range(range) {
-            let query_max = self.model.query.encode_utf16().count();
-            if range.start < query_max {
-                replace_utf16(
-                    &mut self.model.query,
-                    range.start..range.end.min(query_max),
-                    "",
-                );
-            }
-        }
         self.composition_cursor = new_selected_range.map(|range| range.end);
-        self.model.composition_changed(new_text);
+        self.model.mark_query_text(range, new_text);
         cx.notify();
     }
 
@@ -2847,7 +2892,7 @@ impl EntityInputHandler for StartView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.model.query.encode_utf16().count())
+        Some(self.search_cursor_utf16())
     }
 }
 
@@ -3014,10 +3059,46 @@ mod tests {
     }
 
     #[test]
+    fn ime_cancellation_keeps_the_selected_query_until_commit() {
+        let mut start = StartModel::default();
+        start.open();
+        let query = start.commit_query("原本 😀");
+        start.query_selected_all = true;
+        start.mark_query_text(None, "注");
+        start.mark_query_text(None, "注音");
+        assert_eq!(start.displayed_query(), "注音");
+        assert_eq!(start.marked_query_range(), Some(0..2));
+        assert_eq!(start.query, "原本 😀");
+        assert_eq!(start.generation, query.generation);
+
+        assert!(!start.finish_query_composition(Some("")));
+        assert_eq!(start.displayed_query(), "原本 😀");
+        assert_eq!(start.selected_query_range(), Some(0..5));
+        assert_eq!(start.marked_query_range(), None);
+
+        start.composition_changed("設");
+        assert!(start.finish_query_composition(Some("設定")));
+        assert_eq!(start.query, "設定");
+        assert_eq!(start.marked_query_range(), None);
+        assert_eq!(start.selected_query_range(), None);
+    }
+
+    #[test]
+    fn ime_composition_preserves_text_on_both_sides_of_a_utf16_range() {
+        let mut start = StartModel::default();
+        start.commit_query("前😀後");
+        start.mark_query_text(Some(1..3), "輸入");
+        assert_eq!(start.displayed_query(), "前輸入後");
+        assert_eq!(start.marked_query_range(), Some(1..3));
+        assert!(start.finish_query_composition(None));
+        assert_eq!(start.query, "前輸入後");
+    }
+
+    #[test]
     fn owned_start_ime_generation_merge_navigation_and_accessibility() {
         let mut start = StartModel::default();
         start.open();
-        start.composition_changed("設");
+        start.mark_query_text(None, "設");
         assert_eq!(start.generation, 0);
         let now = Instant::now();
         start.commit_text("pending", now);
