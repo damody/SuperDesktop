@@ -1,7 +1,8 @@
 #Requires -Version 7.0
 param(
     [Parameter(Mandatory)][string]$Executable,
-    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-taskbar-settings-entry-' + [Guid]::NewGuid().ToString('N')))
+    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-taskbar-settings-entry-' + [Guid]::NewGuid().ToString('N'))),
+    [switch]$VerifyAppearance
 )
 
 Set-StrictMode -Version Latest
@@ -79,12 +80,27 @@ function Click-Control([string]$Label, [IntPtr]$Window = [IntPtr]::Zero) {
     $preview.ClickOwnedWindowAt($control.Window, [int]($b.Left + $b.Width / 2), [int]($b.Top + $b.Height / 2))
 }
 
+function Show-SettingsControl([string]$Label) {
+    $scrollbar = Wait-For { Find-VisibleControl '工作列設定捲軸' } 'The settings scrollbar was unavailable.'
+    $x = [int]($scrollbar.Bounds.Left - 24)
+    $y = [int]($scrollbar.Bounds.Top + $scrollbar.Bounds.Height / 2)
+    $preview.ScrollOwnedWindowAt($scrollbar.Window, $x, $y, 18000)
+    Start-Sleep -Milliseconds 80
+    for ($step = 0; $step -lt 14; $step++) {
+        if (Find-VisibleControl $Label $scrollbar.Window) { return }
+        $preview.ScrollOwnedWindowAt($scrollbar.Window, $x, $y, -120)
+        Start-Sleep -Milliseconds 80
+    }
+    throw "Scrolling did not expose '$Label'. See $trace."
+}
+
 $initialTrace = Join-Path $root 'settings.log'
 $reopenTrace = Join-Path $root 'reopen.log'
 foreach ($reopen in @($false, $true)) {
     $trace = if ($reopen) { $reopenTrace } else { $initialTrace }
     $environment['SUPERDESKTOP_ACTION_TRACE'] = $trace
-    $preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), 14000, $environment)
+    $captureMs = if ($VerifyAppearance) { 18000 } else { 14000 }
+    $preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), $captureMs, $environment)
     try {
         $null = Wait-For { Test-Trace ' taskbar:owned-surfaces:1$' } 'The taskbar did not start.'
         if (!$reopen) {
@@ -109,6 +125,29 @@ foreach ($reopen in @($false, $true)) {
         }
         $null = Wait-For { Find-VisibleControl '搜尋, 僅搜尋圖示' } 'The settings window did not show the saved Search mode.'
         $null = Wait-For { Find-VisibleControl '開始選單應用程式分類, 關閉' } 'The settings window did not show the saved Start categories mode.'
+        if ($VerifyAppearance) {
+            $expectedThemeCount = 1
+            if (!$reopen) {
+                $expectedThemeCount += @(Select-String -LiteralPath $trace -Pattern ' theme:high-contrast$').Count
+                Show-SettingsControl '高對比, 關閉'
+                Click-Control '高對比, 關閉'
+                $null = Wait-For { Test-Trace ' taskbar:settings-saved$' 3 } 'High contrast was not saved.'
+                Show-SettingsControl '減少動態效果, 關閉'
+                Click-Control '減少動態效果, 關閉'
+                $null = Wait-For { Test-Trace ' taskbar:settings-saved$' 4 } 'Reduced motion was not saved.'
+            }
+            Show-SettingsControl '高對比, 開啟'
+            Show-SettingsControl '減少動態效果, 開啟'
+            $null = Wait-For { Test-Trace ' theme:high-contrast$' $expectedThemeCount } 'The high contrast palette was not applied.'
+            $themeLine = (Select-String -LiteralPath $trace -Pattern ' theme:high-contrast$' | Select-Object -Last 1).LineNumber
+            $null = Wait-For {
+                @(Select-String -LiteralPath $trace -Pattern ' frame-visible$' | Where-Object LineNumber -gt $themeLine).Count -gt 0
+            } 'The taskbar did not render after applying high contrast.'
+            $persisted = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
+            if (!$persisted.accessibility.high_contrast -or !$persisted.accessibility.reduce_motion) {
+                throw "The appearance settings did not persist. See $settingsFile."
+            }
+        }
         Click-Control '關閉工作列設定'
         [void]$preview.ClickSearch()
         $opens = if ($reopen) { 1 } else { 2 }
@@ -117,7 +156,7 @@ foreach ($reopen in @($false, $true)) {
         if (Find-VisibleControl '開發工具' ($preview.StartMenuHandle())) {
             throw "The disabled Start category was still visible. See $trace."
         }
-        if (!$preview.WaitForExit(16000) -or $preview.ExitCode -ne 0) {
+        if (!$preview.WaitForExit($captureMs + 2000) -or $preview.ExitCode -ne 0) {
             throw "The private preview did not exit normally. See $trace."
         }
     } finally {
@@ -132,6 +171,8 @@ foreach ($reopen in @($false, $true)) {
     persistedAfterRestart = $true
     searchOpenedLauncherInBothRuns = $true
     startCategoryHiddenInBothRuns = $true
+    highContrastVerifiedAfterRestart = [bool]$VerifyAppearance
+    reducedMotionVerifiedAfterRestart = [bool]$VerifyAppearance
     trace = $initialTrace
     restartTrace = $reopenTrace
 } | ConvertTo-Json | Tee-Object -FilePath (Join-Path $root 'results.json')

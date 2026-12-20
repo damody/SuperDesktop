@@ -7520,6 +7520,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             if let Err(error) = refresh_app.try_update(|app| {
                                 let taskbars = refresh_taskbars.borrow();
                                 if appearance_changed {
+                                    let appearance = taskbar_ui::desktop_appearance(app.window_appearance());
+                                    trace_action(&format!("theme:{}", appearance.as_str()));
                                     app.refresh_windows();
                                 }
                                 if let Some(action) = shell_hotkey_action {

@@ -452,10 +452,17 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
 
     public void ScrollStartMenuAt(int screenX, int screenY, int wheelDelta)
     {
+        ScrollOwnedWindowAt(StartMenuHandle(), screenX, screenY, wheelDelta);
+    }
+
+    public void ScrollOwnedWindowAt(IntPtr window, int screenX, int screenY, int wheelDelta)
+    {
         const uint MouseWheel = 0x020a;
+        if (GetWindowThreadProcessId(window, out int owner) == 0 || owner != Id)
+            throw new InvalidOperationException("The private preview no longer owns the selected window.");
         var position = new IntPtr((screenY << 16) | (screenX & 0xffff));
         var amount = new IntPtr((wheelDelta & 0xffff) << 16);
-        if (!PostMessage(StartMenuHandle(), MouseWheel, amount, position))
+        if (!PostMessage(window, MouseWheel, amount, position))
             throw new Win32Exception();
     }
 
