@@ -78,6 +78,8 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
     private static extern bool GetClientRect(IntPtr window, out Rect rectangle);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool ScreenToClient(IntPtr window, ref ScreenPoint point);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool ClientToScreen(IntPtr window, ref ScreenPoint point);
     [DllImport("user32.dll")]
     private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")]
@@ -199,7 +201,7 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct Rect
+    public struct Rect
     {
         public int Left, Top, Right, Bottom;
     }
@@ -377,6 +379,26 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
         IntPtr start = StartMenuHandle();
         ScreenPoint position = ClientPoint(start, screenX, screenY);
         PostMouseClick(start, position.X, position.Y, right);
+    }
+
+    public Rect StartMenuClientBounds()
+    {
+        IntPtr window = StartMenuHandle();
+        IntPtr previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try
+        {
+            var origin = new ScreenPoint();
+            if (!GetClientRect(window, out Rect bounds) || !ClientToScreen(window, ref origin))
+                throw new Win32Exception();
+            return new Rect {
+                Left = origin.X, Top = origin.Y,
+                Right = origin.X + bounds.Right, Bottom = origin.Y + bounds.Bottom
+            };
+        }
+        finally
+        {
+            if (previous != IntPtr.Zero) SetThreadDpiAwarenessContext(previous);
+        }
     }
 
     public void ScrollStartMenuAt(int screenX, int screenY, int wheelDelta)
