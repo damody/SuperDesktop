@@ -203,6 +203,73 @@ impl StartSearch {
         }
     }
 
+    pub(crate) async fn run_applications(
+        &self,
+        query: Arc<SearchQuery>,
+        cancelled: Arc<AtomicBool>,
+        deadline: Instant,
+        background: &BackgroundExecutor,
+        publish: impl Fn(SearchBatch),
+    ) -> SearchBatch {
+        let provider = SearchProvider::Applications;
+        if query.validate().is_err() {
+            return self.run(query, provider, cancelled, deadline, background).await;
+        }
+        let classic = async {
+            let mut batch = self
+                .run(Arc::clone(&query), provider, Arc::clone(&cancelled), deadline, background)
+                .await;
+            let state = batch.state;
+            if !batch.results.is_empty() {
+                batch.state = SearchProviderState::Streaming;
+                publish(batch);
+            }
+            state
+        };
+        let packaged = async {
+            if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                return None;
+            }
+            let search = self.clone();
+            let work = background.spawn(async move { search.packaged_catalog().await });
+            let Either::Left((catalog, _)) = select(
+                work,
+                background.timer(deadline.saturating_duration_since(Instant::now())),
+            )
+            .await
+            else {
+                return None;
+            };
+            if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                return None;
+            }
+            let mut results = matching_packaged_apps(&query.text, &catalog).collect::<Vec<_>>();
+            if results.is_empty() {
+                return Some(false);
+            }
+            rank_search_results(&query.text, &mut results, &Default::default());
+            results.truncate(query.max_results);
+            publish(SearchBatch {
+                generation: query.generation,
+                provider,
+                state: SearchProviderState::Streaming,
+                results,
+            });
+            Some(true)
+        };
+        let (classic_state, packaged_found) = futures::join!(classic, packaged);
+        let state = if cancelled.load(Ordering::Relaxed) {
+            SearchProviderState::Cancelled
+        } else {
+            match packaged_found {
+                Some(true) => SearchProviderState::Complete,
+                Some(false) => classic_state,
+                None => SearchProviderState::TimedOut,
+            }
+        };
+        SearchBatch { generation: query.generation, provider, state, results: Vec::new() }
+    }
+
     async fn run_known_folder(
         &self,
         query: &SearchQuery,
@@ -327,7 +394,6 @@ impl StartSearch {
             };
         }
         let applications = Arc::clone(&self.applications);
-        let packaged = Arc::clone(&self.packaged);
         let files = Arc::clone(&self.files);
         let explicit_paths = Arc::clone(&self.explicit_paths);
         let generation = query.generation;
@@ -350,17 +416,9 @@ impl StartSearch {
                     // The menu and application searches share a single directory scan.
                     let catalog = applications.lock().await;
                     if state() == SearchProviderState::Complete {
-                        let mut results = fresh_application_catalog(&catalog)
+                        fresh_application_catalog(&catalog)
                             .and_then(|apps| cached_application_results(&query, apps))
-                            .unwrap_or_else(scan);
-                        if let Some(packaged) = packaged.try_lock()
-                            && let Some(apps) = fresh_application_catalog(&packaged)
-                        {
-                            results.extend(matching_packaged_apps(&query.text, apps));
-                            rank_search_results(&query.text, &mut results, &Default::default());
-                            results.truncate(query.max_results);
-                        }
-                        results
+                            .unwrap_or_else(scan)
                     } else {
                         Vec::new()
                     }
@@ -624,6 +682,61 @@ mod tests {
         assert_eq!(known_folder_title("文件", zh), Some(("Documents", "文件".into())));
         assert_eq!(known_folder_title("桌面", zh), Some(("Desktop", "桌面".into())));
         assert!(known_folder_title("下載報告", zh).is_none());
+    }
+
+    #[test]
+    fn application_catalogs_publish_matches_independently() {
+        let platform = gpui_windows::WindowsPlatform::new(true).unwrap();
+        let background = platform.background_executor();
+        let mut classic = settings_catalog().remove(0);
+        classic.id = r"path:c:\fixture\calculator.lnk".into();
+        classic.title = "Calculator desktop".into();
+        classic.category = shell_provider_protocol::SearchCategory::Application;
+        classic.activation.id.0 = r"open:C:ixtureCalculator.lnk".into();
+        let mut packaged = classic.clone();
+        packaged.id = "packaged:microsoft.windowscalculator_8wekyb3d8bbwe!app".into();
+        packaged.title = "小算盤".into();
+        packaged.activation.id.0 = "packaged:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into();
+
+        for block_classic in [true, false] {
+            let search = StartSearch::default();
+            *search.applications.try_lock().unwrap() = Some((Instant::now(), vec![classic.clone()]));
+            *search.packaged.try_lock().unwrap() = Some((Instant::now(), vec![packaged.clone()]));
+            let blocked_gate = if block_classic { &search.applications } else { &search.packaged };
+            let _blocked = blocked_gate.try_lock().unwrap();
+            let expected = if block_classic { &packaged.id } else { &classic.id };
+            let query = Arc::new(SearchQuery {
+                generation: 10,
+                text: "Calculator".into(),
+                max_results: 10,
+                providers: vec![SearchProvider::Applications],
+            });
+            let (send, receive) = futures::channel::oneshot::channel();
+            let send = std::cell::Cell::new(Some(send));
+            block_on(async {
+                let all = search.run_applications(
+                    query,
+                    Arc::new(AtomicBool::new(false)),
+                    Instant::now() + Duration::from_secs(1),
+                    &background,
+                    |batch| send.take().unwrap().send(batch).unwrap(),
+                );
+                pin_mut!(all);
+                let Either::Right((Ok(first), all)) = select(all, receive).await else {
+                    panic!("the available application source did not publish before the other timed out");
+                };
+                assert_eq!(first.state, SearchProviderState::Streaming);
+                assert_eq!(first.generation, 10);
+                assert_eq!(first.results.len(), 1);
+                assert_eq!(&first.results[0].id, expected);
+                let terminal = all.await;
+                assert!(terminal.results.is_empty());
+                assert_eq!(
+                    terminal.state,
+                    if block_classic { SearchProviderState::Complete } else { SearchProviderState::TimedOut }
+                );
+            });
+        }
     }
 
     #[test]

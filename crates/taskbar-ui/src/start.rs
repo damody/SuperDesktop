@@ -1368,7 +1368,7 @@ impl StartView {
                 if !packaged.is_empty() {
                     let focused_id = this.model.focused_result().map(|result| result.id);
                     let provider = SearchProvider::Applications;
-                    if let Some(&state) = this.model.states.get(&provider) {
+                    if this.model.states.get(&provider) == Some(&SearchProviderState::TimedOut) {
                         let matches = matching_packaged_apps(&this.model.query, &packaged)
                             .filter(|app| {
                                 !this.model.batches.get(&provider).is_some_and(|existing| {
@@ -1381,7 +1381,7 @@ impl StartView {
                             this.model.accept_batch(SearchBatch {
                                 generation: this.model.generation,
                                 provider,
-                                state,
+                                state: SearchProviderState::TimedOut,
                                 results: matches,
                             });
                         }
@@ -1758,12 +1758,16 @@ impl StartView {
                         })
                         .ok();
                     };
-                    let batch = if provider == SearchProvider::Files {
-                        search
+                    let batch = match provider {
+                        SearchProvider::Files => search
                             .run_files(query, cancelled, deadline, background, &publish)
-                            .await
-                    } else {
-                        search.run(query, provider, cancelled, deadline, background).await
+                            .await,
+                        SearchProvider::Applications => search
+                            .run_applications(query, cancelled, deadline, background, &publish)
+                            .await,
+                        SearchProvider::Settings => search
+                            .run(query, provider, cancelled, deadline, background)
+                            .await,
                     };
                     publish(batch);
                 }
