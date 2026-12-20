@@ -217,16 +217,26 @@ fn run_start_search_verification(
 struct SystemStatusCommands {
     pending: Arc<Mutex<VecDeque<SystemStatusCommand>>>,
     wake: SyncSender<()>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl SystemStatusCommands {
     fn channel() -> (Self, mpsc::Receiver<()>) {
         let (wake, receiver) = mpsc::sync_channel(1);
         let pending = Arc::new(Mutex::new(VecDeque::new()));
-        (Self { pending, wake }, receiver)
+        let stopped = Arc::new(AtomicBool::new(false));
+        (Self { pending, wake, stopped }, receiver)
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let _ = self.wake.try_send(());
     }
 
     fn submit(&self, command: SystemStatusCommand) -> Result<(), &'static str> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err("status-command-worker-unavailable");
+        }
         let mut pending = self.pending.lock().map_err(|_| "status-command-queue-poisoned")?;
         if let (SystemStatusCommand::SetVolume { .. }, Some(last @ SystemStatusCommand::SetVolume { .. })) =
             (&command, pending.back_mut())
@@ -4633,8 +4643,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     if let Ok(response) = status_client.request(
         &SystemStatusHostRequest::Snapshot,
         Duration::from_millis(750),
-    ) {
-        status_reconciler.borrow_mut().apply(response);
+    ) && status_reconciler.borrow_mut().apply(response) {
+        trace_action("status:provider-snapshot-ready");
     }
     let mut worker_status = status_reconciler.borrow().clone();
     let settings_store = Rc::new(RefCell::new(settings_store));
@@ -4661,9 +4671,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 .or_else(|| snapshot.monitors.first())
                 .cloned();
             let provider_refresh_batch = Arc::new(Mutex::new(ProviderRefreshBatch::default()));
-            let provider_refresh_stop = Arc::new(AtomicBool::new(false));
             let provider_batch_for_worker = Arc::clone(&provider_refresh_batch);
-            let provider_stop_for_worker = Arc::clone(&provider_refresh_stop);
+            let provider_stop_for_worker = Arc::clone(&status_commands.stopped);
             let commands_for_worker = Arc::clone(&status_commands.pending);
             let provider_refresh_worker = Rc::new(RefCell::new(
                 std::thread::Builder::new()
@@ -4732,10 +4741,15 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             {
                                 batch.status = Some(result);
                             }
-                            if !handled_command
-                                && matches!(status_wake.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Disconnected))
-                            {
-                                break;
+                            if !handled_command {
+                                let until_snapshot =
+                                    next_status.saturating_duration_since(Instant::now());
+                                if matches!(
+                                    status_wake.recv_timeout(until_snapshot),
+                                    Err(mpsc::RecvTimeoutError::Disconnected)
+                                ) {
+                                    break;
+                                }
                             }
                         }
                         provider_stop_for_worker.store(true, Ordering::Release);
@@ -5059,7 +5073,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             let factory_taskbar_settings_window = Rc::clone(&taskbar_settings_window);
             let system_performance_window = Rc::new(RefCell::new(None));
             let performance_window_for_factory = Rc::clone(&system_performance_window);
-            let factory_provider_refresh_stop = Arc::clone(&provider_refresh_stop);
             let factory_provider_refresh_worker = Rc::clone(&provider_refresh_worker);
             let factory_start_search = start_search.clone();
             let factory_status_commands = status_commands.clone();
@@ -5077,7 +5090,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let status_reconciler = &factory_status_reconciler;
                 let taskbar_context_window = &factory_taskbar_context_window;
                 let taskbar_settings_window = &factory_taskbar_settings_window;
-                let provider_refresh_stop = &factory_provider_refresh_stop;
                 let provider_refresh_worker = &factory_provider_refresh_worker;
                 let start_search = &factory_start_search;
                 let status_commands = &factory_status_commands;
@@ -5204,7 +5216,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let close_settings = Rc::clone(&persisted_settings);
                 let close_worker_stop = Arc::clone(&auto_hide_worker_stop);
                 let close_worker_handle = Rc::clone(&auto_hide_worker_handle);
-                let close_provider_stop = Arc::clone(&provider_refresh_stop);
+                let close_status_commands = status_commands.clone();
                 let close_provider_worker = Rc::clone(&provider_refresh_worker);
                 let close_shared_provider = initial && monitor.primary;
                 let worker_monitor = Arc::clone(&auto_hide_monitor);
@@ -5270,7 +5282,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             let _ = worker.join();
                         }
                         if close_shared_provider {
-                            close_provider_stop.store(true, Ordering::Release);
+                            close_status_commands.stop();
                             if let Some(worker) = close_provider_worker.borrow_mut().take() {
                                 let _ = worker.join();
                             }
@@ -7369,12 +7381,18 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             let status_changed = if let Some(result) = status_result {
                                 match result {
                                     Ok(response @ SystemStatusHostResponse::Snapshot(_)) => {
-                                        refresh_status_reconciler.borrow_mut().apply(response);
+                                        let mut reconciler = refresh_status_reconciler.borrow_mut();
+                                        let was_empty = reconciler.snapshot().is_none();
+                                        if reconciler.apply(response) && was_empty {
+                                            trace_action("status:provider-snapshot-ready");
+                                        }
                                     }
                                     Ok(_) => {}
                                     Err(_) => {
                                         let mut reconciler = refresh_status_reconciler.borrow_mut();
-                                        reconciler.provider_unavailable();
+                                        if reconciler.provider_unavailable() {
+                                            trace_action("status:provider-snapshot-lost");
+                                        }
                                         if !reconciler.restart_allowed() {
                                             trace_action("status:restart-capacity-exhausted");
                                         }
@@ -7904,7 +7922,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let settings_for_timer = Rc::clone(&taskbar_settings_window);
                 let taskbars_for_timer = Rc::clone(&live_taskbars);
                 let auto_hide_config_for_timer = Rc::clone(&persisted_settings);
-                let provider_stop_for_timer = Arc::clone(&provider_refresh_stop);
+                let status_commands_for_timer = status_commands.clone();
                 let provider_worker_for_timer = Rc::clone(&provider_refresh_worker);
                 foreground
                     .spawn(async move {
@@ -7912,7 +7930,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let mut retry_count = 0_u8;
                         loop {
                             match async_app.try_update(|app| {
-                            provider_stop_for_timer.store(true, Ordering::Release);
+                            status_commands_for_timer.stop();
                             if let Some(worker) = provider_worker_for_timer.borrow_mut().take() {
                                 let _ = worker.join();
                             }
@@ -9002,6 +9020,28 @@ mod live_parity_tests {
             commands.submit(SystemStatusCommand::RefreshWifi).unwrap();
         }
         assert_eq!(commands.submit(SystemStatusCommand::SetVolume { volume_percent: 100 }), Err("status-command-queue-full"));
+    }
+
+    #[test]
+    fn stopping_status_worker_interrupts_its_wait() {
+        use std::{sync::{atomic::Ordering, mpsc}, time::Duration};
+
+        let (commands, wake) = super::SystemStatusCommands::channel();
+        let (waiting, ready) = mpsc::channel();
+        let (exited, done) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            waiting.send(()).unwrap();
+            exited.send(wake.recv_timeout(Duration::from_secs(10)).is_ok()).unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        commands.stop();
+        assert!(done.recv_timeout(Duration::from_secs(2)).unwrap());
+        worker.join().unwrap();
+        assert!(commands.stopped.load(Ordering::Acquire));
+        assert_eq!(
+            commands.submit(SystemStatusCommand::RefreshWifi),
+            Err("status-command-worker-unavailable")
+        );
     }
 
     #[test]
