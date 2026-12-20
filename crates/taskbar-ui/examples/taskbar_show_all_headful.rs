@@ -214,6 +214,7 @@ pub(super) fn main() -> ExitCode {
                 task: Rc::new(move |id, active, minimized, _| {
                     trace(&task_log, format_args!("task {id} {active} {minimized}"));
                 }),
+                launch_task: Rc::new(|_, _| {}),
                 task_hover: Rc::new(|_, _, _| {}),
                 task_context: Rc::new(move |id, _| {
                     trace(&context_log, format_args!("task context {id}"))
@@ -295,6 +296,7 @@ pub(super) fn main() -> ExitCode {
                         tasks: if status_fixture {
                             vec![AccessibleTask {
                                 pinned_application: None,
+                                launch_target: None,
                                 stable_id: "fixture-task".into(),
                                 name: "Fixture Task".into(),
                                 icon: None,

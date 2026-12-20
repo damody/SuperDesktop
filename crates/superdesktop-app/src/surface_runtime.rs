@@ -2703,6 +2703,7 @@ fn group_task_windows(
                     .unwrap_or(&application)
                     .to_owned()
             };
+            let launch_target = Path::new(&application).is_absolute().then(|| application.clone());
             let icon = icon_cache.icon(TaskIconSource {
                 window: windows.first().map(|window| (window.hwnd_identity, window.process_id)),
                 application,
@@ -2711,6 +2712,7 @@ fn group_task_windows(
             AccessibleTask {
                 stable_id,
                 pinned_application,
+                launch_target,
                 name,
                 icon,
                 role: "button",
@@ -2745,6 +2747,7 @@ fn verification_state_tasks() -> Vec<AccessibleTask> {
         |(state, active, minimized, attention, group_size, available)| AccessibleTask {
             stable_id: format!("verification-state:{state}"),
             pinned_application: None,
+            launch_target: None,
             name: format!("State {state}"),
             icon: None,
             role: "button",
@@ -6157,6 +6160,26 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     PreviewOpenSource::Click,
                                 );
                             }),
+                            launch_task: Rc::new(move |executable, app| {
+                                use platform_win::common::desktop::{
+                                    AssociationAdmission, launch_desktop_application,
+                                };
+
+                                let executable = PathBuf::from(executable);
+                                app.background_executor()
+                                    .spawn(async move {
+                                        let launched = matches!(
+                                            launch_desktop_application(&executable),
+                                            Ok(AssociationAdmission::Launched)
+                                        );
+                                        trace_action(if launched {
+                                            "task:new-instance-launched"
+                                        } else {
+                                            "task:new-instance-rejected"
+                                        });
+                                    })
+                                    .detach();
+                            }),
                             task_hover: Rc::new(move |stable_id, hovered, app| {
                                 if !previews_enabled_for_hover || pinned_application(stable_id).is_some() {
                                     return;
@@ -8652,8 +8675,13 @@ mod live_parity_tests {
         assert_eq!(primary.len(), 2);
         assert_eq!(primary[0].stable_id, closed_id);
         assert_eq!(primary[0].group_size, 0);
+        assert_eq!(primary[0].launch_target.as_deref(), Some(closed));
         assert!(!primary[0].minimized);
         assert_eq!(primary[1].stable_id, "win:2:1");
+        assert_eq!(
+            primary[1].launch_target.as_deref(),
+            Some(running.to_ascii_lowercase().as_str())
+        );
         let second = tasks.for_monitor("second");
         assert_eq!(second.len(), 2);
         assert_eq!(second[0].stable_id, closed_id);

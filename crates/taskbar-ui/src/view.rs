@@ -365,6 +365,7 @@ pub struct TaskbarCallbacks {
     pub show_desktop: Rc<dyn Fn(&mut App)>,
     pub task_view: Rc<dyn Fn(&mut App)>,
     pub task: TaskPrimaryCallback,
+    pub launch_task: TaskCallback,
     pub task_hover: TaskHoverCallback,
     pub task_context: TaskCallback,
     pub reorder_pin: Option<TaskbarPinReorderCallback>,
@@ -413,6 +414,10 @@ impl Render for TaskbarView {
             .as_ref()
             .map(|value| Rc::clone(&value.task_view));
         let task_callback = self.callbacks.as_ref().map(|value| Rc::clone(&value.task));
+        let launch_task = self
+            .callbacks
+            .as_ref()
+            .map(|value| Rc::clone(&value.launch_task));
         let task_hover_callback = self
             .callbacks
             .as_ref()
@@ -840,6 +845,8 @@ impl Render for TaskbarView {
                         let key_context_callback = task_context_callback.clone();
                         let hover_callback = task_hover_callback.clone();
                         let stable_id = task.stable_id.clone();
+                        let launch_task = launch_task.clone();
+                        let launch_target = task.launch_target.clone();
                         let context_stable_id = stable_id.clone();
                         let key_context_stable_id = stable_id.clone();
                         let hover_stable_id = stable_id.clone();
@@ -947,8 +954,12 @@ impl Render for TaskbarView {
                             .when(!available, |element| element.opacity(0.55))
                             .when(available, move |element| {
                                 element
-                                    .on_click(move |_, _, cx| {
-                                        if let Some(callback) = &callback {
+                                    .on_click(move |event, _, cx| {
+                                        if event.modifiers().shift {
+                                            if let (Some(path), Some(launch)) = (&launch_target, &launch_task) {
+                                                launch(path, cx);
+                                            }
+                                        } else if let Some(callback) = &callback {
                                             callback(
                                                 &stable_id,
                                                 observed_active,
