@@ -27,13 +27,41 @@ use shell_provider_protocol::{
 };
 
 thread_local! {
-    static ICON_RENDER_CACHE: RefCell<VecDeque<(u64, IconData, Arc<RenderImage>)>> = const { RefCell::new(VecDeque::new()) };
+    static ICON_RENDER_CACHE: RefCell<IconRenderCache> = const { RefCell::new(IconRenderCache::new()) };
 }
 
 const ICON_RENDER_CACHE_LIMIT: usize = 2_048;
+const ICON_RENDER_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const SHOW_DESKTOP_CORNER_WIDTH: f32 = 8.0;
 const CLOCK_CONTROL_WIDTH: f32 = 112.0;
 const LEGACY_CLOCK_CONTROL_WIDTH: f32 = 82.0;
+
+struct IconRenderCache {
+    entries: VecDeque<(u64, IconData, Arc<RenderImage>)>,
+    raster_bytes: usize,
+}
+
+impl IconRenderCache {
+    const fn new() -> Self {
+        Self { entries: VecDeque::new(), raster_bytes: 0 }
+    }
+
+    fn insert(&mut self, key: u64, icon: &IconData, image: &Arc<RenderImage>) {
+        // Account for the source pixels and an uncompressed rendered copy.
+        let bytes = icon.rgba.len() * 2;
+        if bytes > ICON_RENDER_CACHE_BYTES {
+            return;
+        }
+        while self.entries.len() >= ICON_RENDER_CACHE_LIMIT
+            || self.raster_bytes > ICON_RENDER_CACHE_BYTES - bytes
+        {
+            let Some((_, evicted, _)) = self.entries.pop_front() else { break };
+            self.raster_bytes -= evicted.rgba.len() * 2;
+        }
+        self.raster_bytes += bytes;
+        self.entries.push_back((key, icon.clone(), Arc::clone(image)));
+    }
+}
 
 fn icon_hash(icon: &IconData) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -85,16 +113,14 @@ pub(crate) fn icon_render_image(icon: &IconData) -> Option<Arc<RenderImage>> {
     ICON_RENDER_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some((_, _, image)) = cache
+            .entries
             .iter()
             .find(|(candidate_key, candidate, _)| *candidate_key == key && candidate == icon)
         {
             return Some(Arc::clone(image));
         }
         let image = uncached_icon_render_image(icon)?;
-        if cache.len() == ICON_RENDER_CACHE_LIMIT {
-            cache.pop_front();
-        }
-        cache.push_back((key, icon.clone(), Arc::clone(&image)));
+        cache.insert(key, icon, &image);
         Some(image)
     })
 }
@@ -1815,6 +1841,31 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    #[test]
+    fn render_cache_evicts_large_icon_history_by_raster_bytes() {
+        use super::{ICON_RENDER_CACHE, ICON_RENDER_CACHE_BYTES, IconRenderCache};
+
+        ICON_RENDER_CACHE.with(|cache| *cache.borrow_mut() = IconRenderCache::new());
+        let make_icon = |pixel| IconData {
+            width: 256,
+            height: 256,
+            rgba: vec![pixel; 256 * 256 * 4],
+        };
+        let first = icon_render_image(&make_icon(0)).unwrap();
+        let first_weak = std::sync::Arc::downgrade(&first);
+        drop(first);
+        let capacity = ICON_RENDER_CACHE_BYTES / (256 * 256 * 4 * 2);
+        for pixel in 1..=capacity {
+            icon_render_image(&make_icon(pixel as u8)).unwrap();
+        }
+        assert!(first_weak.upgrade().is_none());
+        ICON_RENDER_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            assert_eq!(cache.entries.len(), capacity);
+            assert_eq!(cache.raster_bytes, ICON_RENDER_CACHE_BYTES);
+        });
     }
 
     #[test]
