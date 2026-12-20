@@ -56,6 +56,10 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
         IntPtr instance, IntPtr parameter);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool DestroyWindow(IntPtr window);
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr window, uint attribute, ref int value, uint size);
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr window, uint attribute, out int value, uint size);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool EnumDesktopWindows(IntPtr desktop, EnumWindowCallback callback, IntPtr parameter);
     [DllImport("user32.dll", SetLastError = true)]
@@ -177,29 +181,6 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
         }
     }
 
-    public void ShowFixtureWindow(int milliseconds)
-    {
-        Exception failure = null;
-        var worker = new Thread(() =>
-        {
-            try
-            {
-                const uint NoActivate = 0x08000000;
-                const uint VisibleOverlappedWindow = 0x10CF0000;
-                if (!SetThreadDesktop(desktop)) throw new Win32Exception();
-                var window = CreateWindowEx(NoActivate, "STATIC", "SuperDesktop taskbar refresh fixture",
-                    VisibleOverlappedWindow, 80, 80, 320, 180, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
-                if (window == IntPtr.Zero) throw new Win32Exception();
-                Thread.Sleep(milliseconds);
-                if (!DestroyWindow(window)) throw new Win32Exception();
-            }
-            catch (Exception error) { failure = error; }
-        });
-        worker.Start();
-        worker.Join();
-        if (failure != null) throw failure;
-    }
-
     [StructLayout(LayoutKind.Sequential)]
     public struct Rect
     {
@@ -238,11 +219,13 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
     public sealed class TaskWindow : IDisposable
     {
         private readonly ManualResetEventSlim stop = new ManualResetEventSlim();
+        private readonly IntPtr desktop;
         private readonly Thread owner;
         private IntPtr window;
 
         internal TaskWindow(IntPtr desktop)
         {
+            this.desktop = desktop;
             using (var ready = new ManualResetEventSlim())
             {
                 Exception failure = null;
@@ -301,6 +284,28 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
 
         public void Minimize() { ChangeDisplayState(6); }
         public void Maximize() { ChangeDisplayState(3); }
+
+        public void SetCloaked(bool cloaked)
+        {
+            Exception failure = null;
+            var worker = new Thread(() =>
+            {
+                try
+                {
+                    if (!SetThreadDesktop(desktop)) throw new Win32Exception();
+                    const uint DwmwaCloak = 13;
+                    const uint DwmwaCloaked = 14;
+                    int value = cloaked ? 1 : 0;
+                    Marshal.ThrowExceptionForHR(DwmSetWindowAttribute(window, DwmwaCloak, ref value, sizeof(int)));
+                    Marshal.ThrowExceptionForHR(DwmGetWindowAttribute(window, DwmwaCloaked, out int observed, sizeof(int)));
+                    if ((observed != 0) != cloaked) throw new InvalidOperationException("DWM did not update the fixture cloak state.");
+                }
+                catch (Exception error) { failure = error; }
+            });
+            worker.Start();
+            worker.Join();
+            if (failure != null) throw failure;
+        }
 
         private void ChangeDisplayState(int command)
         {

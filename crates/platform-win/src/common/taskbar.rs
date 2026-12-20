@@ -1869,7 +1869,7 @@ mod tests {
         use windows::Win32::UI::Accessibility::NotifyWinEvent;
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, MSG, PM_REMOVE, PeekMessageW, SetWindowTextW,
-            WINDOW_EX_STYLE, WS_POPUP,
+            WS_POPUP,
         };
 
         let mut inventory = TaskWindowInventory::subscribe();
@@ -1877,11 +1877,11 @@ mod tests {
         inventory.set_monitor_tracking(true, Instant::now());
         inventory.refresh(Instant::now()).unwrap();
         let reconcile_at = inventory.reconcile_at;
-        // SAFETY: the standard STATIC class creates a hidden test-owned HWND,
-        // with its lifetime confined to the calling test thread.
+        // SAFETY: the standard STATIC class creates a test-owned HWND that
+        // never takes focus, with its lifetime confined to the test thread.
         let hwnd = unsafe {
             CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
+                WS_EX_NOACTIVATE,
                 w!("STATIC"),
                 w!("inventory before"),
                 WS_POPUP,
@@ -1904,7 +1904,7 @@ mod tests {
             }
         }
         let window = TestWindow(hwnd);
-        let wait_for = |inventory: &mut TaskWindowInventory, expected: Option<&str>| {
+        let wait_for = |inventory: &mut TaskWindowInventory, expected: Option<(&str, bool)>| {
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
                 // SAFETY: an initialized MSG receives messages only from this thread's queue.
@@ -1914,7 +1914,7 @@ mod tests {
                 let current = inventory
                     .windows
                     .get(&(hwnd.0 as isize))
-                    .map(|window| window.title.as_str());
+                    .map(|window| (window.title.as_str(), window.cloaked));
                 if current == expected {
                     assert_eq!(inventory.reconcile_at, reconcile_at);
                     let monitor = inventory.monitor_name(hwnd.0 as isize);
@@ -1933,14 +1933,32 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        wait_for(&mut inventory, Some("inventory before"));
+        wait_for(&mut inventory, Some(("inventory before", false)));
         // SAFETY: updates only the hidden, test-owned window.
         unsafe {
             SetWindowTextW(hwnd, w!("inventory after")).unwrap();
             // The hidden STATIC fixture does not announce its own title change.
             NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, hwnd, OBJID_WINDOW.0, 0);
         }
-        wait_for(&mut inventory, Some("inventory after"));
+        wait_for(&mut inventory, Some(("inventory after", false)));
+
+        // Exercise the real DWM visibility transitions also used by virtual
+        // desktop switches, without moving or switching any user desktop.
+        const DWMWA_CLOAK: u32 = 13;
+        for cloaked in [true, false] {
+            let value = BOOL::from(cloaked);
+            // SAFETY: changes only the test-owned HWND. DWM reads the BOOL synchronously.
+            let result = unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAK,
+                    (&value as *const BOOL).cast(),
+                    size_of::<BOOL>() as u32,
+                )
+            };
+            assert_eq!(result, 0, "set DWM cloak state to {cloaked}");
+            wait_for(&mut inventory, Some(("inventory after", cloaked)));
+        }
         if inventory.fullscreen_location_hook {
             inventory.monitor_names.remove(&(hwnd.0 as isize));
             unsafe { NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, hwnd, OBJID_WINDOW.0, 0) };

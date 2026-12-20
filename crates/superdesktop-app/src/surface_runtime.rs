@@ -7883,6 +7883,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 view.overlays
                                                     .retain(|stable_id, _| live.contains(stable_id.as_str()));
                                                 trace_action("shell-event");
+                                                if trace_presentations {
+                                                    trace_action(&format!("taskbar:presented-tasks:{}", surface_tasks.len()));
+                                                }
                                                 cx.notify();
                                             } else if task_visual_changed || settings_changed {
                                                 cx.notify();

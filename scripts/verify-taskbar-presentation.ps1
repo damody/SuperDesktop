@@ -15,7 +15,7 @@ if (-not ('SuperDesktopPrivatePreview' -as [type])) {
 }
 
 $settingsDirectory = New-Item -ItemType Directory -Path (Join-Path $runDirectory 'SuperDesktop')
-@{ schema_version = 1; taskbar = @{ keep_windows_desktop_in_preview = $true } } |
+@{ schema_version = 1; taskbar = @{ keep_windows_desktop_in_preview = $true; all_monitors = $false; pins = @() } } |
     ConvertTo-Json | Set-Content -LiteralPath (Join-Path $settingsDirectory.FullName 'settings.json')
 $environment = [Collections.Generic.Dictionary[string,string]]::new()
 $environment.Add('LOCALAPPDATA', $runDirectory)
@@ -23,7 +23,26 @@ $environment.Add('SUPERDESKTOP_VERIFICATION_SURFACE', $null)
 $environment.Add('SUPERDESKTOP_VERIFICATION_STATE_MATRIX', $null)
 $environment.Add('SUPERDESKTOP_VERIFICATION_TRACE_PRESENTATION', '1')
 $environment.Add('SUPERDESKTOP_ACTION_TRACE', $trace)
-$preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), 7000, $environment)
+$preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), 9000, $environment)
+$observations = [Collections.Generic.List[object]]::new()
+$script:traceCursor = 0
+function Wait-ForPresentedTasks([string]$Phase, [int]$Count, [long]$Since) {
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $lines = @(Get-Content -LiteralPath $trace)
+        while ($script:traceCursor -lt $lines.Count) {
+            $line = $lines[$script:traceCursor]
+            $script:traceCursor++
+            if ($line -match '^(\d+) taskbar:presented-tasks:(\d+)$' -and
+                [long]$Matches[1] -ge $Since -and [int]$Matches[2] -eq $Count) {
+                $observations.Add([ordered]@{ phase = $Phase; taskCount = $Count; latencyMs = [long]$Matches[1] - $Since })
+                return
+            }
+        }
+        Start-Sleep -Milliseconds 25
+    } while ($deadline.ElapsedMilliseconds -lt 1500)
+    throw "The '$Phase' phase did not present $Count tasks within 1500 ms. See $trace."
+}
 try {
     $startupDeadline = [Diagnostics.Stopwatch]::StartNew()
     while (!(Test-Path -LiteralPath $trace) -or
@@ -33,8 +52,27 @@ try {
         }
     }
     Start-Sleep -Milliseconds 600
+    $existingTasks = @(Select-String -LiteralPath $trace -Pattern ' taskbar:presented-tasks:(\d+)$')
+    $baselineCount = if ($existingTasks.Count -eq 0) { 0 } else {
+        [int]$existingTasks[-1].Matches[0].Groups[1].Value
+    }
     $start = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    $preview.ShowFixtureWindow(1500)
+    $fixture = $preview.CreateTaskWindow()
+    try {
+        Wait-ForPresentedTasks 'created' ($baselineCount + 1) $start
+        # Let the asynchronous fixture icon settle before observing visibility changes.
+        Start-Sleep -Milliseconds 250
+        $start = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        $fixture.SetCloaked($true)
+        Wait-ForPresentedTasks 'cloaked' $baselineCount $start
+        $start = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        $fixture.SetCloaked($false)
+        Wait-ForPresentedTasks 'uncloaked' ($baselineCount + 1) $start
+        $start = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    } finally {
+        $fixture.Dispose()
+    }
+    Wait-ForPresentedTasks 'destroyed' $baselineCount $start
     if (!$preview.WaitForExit(10000) -or $preview.ExitCode -ne 0) {
         throw "Private taskbar did not exit normally. See $trace."
     }
@@ -43,18 +81,14 @@ try {
 }
 
 $events = Get-Content -LiteralPath $trace
-$changes = @(
-    foreach ($line in $events) {
-        if ($line -match '^(\d+) shell-event$' -and [long]$Matches[1] -ge $start) { [long]$Matches[1] }
-    }
-)
 $clockUpdates = @($events | Where-Object { $_ -match ' clock:updated$' })
 $presentationCount = @($events -match ' taskbar:presentation$').Count
 $settingsCopyCount = @($events -match ' taskbar:settings-snapshot-copied$').Count
-if ($changes.Count -lt 2 -or $changes[0] -ge $start + 1500 -or $clockUpdates.Count -lt 3) {
-    throw "Expected the task to appear, disappear and leave the clock running. See $trace."
+if ($clockUpdates.Count -lt 3) {
+    throw "Expected the clock to continue updating. See $trace."
 }
 if ($presentationCount -lt 3 -or $settingsCopyCount -ne 1) {
     throw "Expected unchanged settings to reuse one snapshot across the $presentationCount presentations. Saw $settingsCopyCount copies. See $trace."
 }
+$observations.ToArray() | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runDirectory 'task-visibility.json')
 Write-Output "Taskbar window changes and clock verified with $settingsCopyCount copy across $presentationCount presentations. See $trace."
