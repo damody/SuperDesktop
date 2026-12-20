@@ -288,22 +288,24 @@ pub fn shutdown_trusted_explorer_shell() -> Result<ShellShutdownOutcome, &'stati
 /// Reports whether the current interactive session still has a live shell window owned by the
 /// verified system Explorer binary. This is read-only and does not start or show Explorer.
 pub fn trusted_explorer_shell_present() -> Result<bool, &'static str> {
+    let windows = ["Shell_TrayWnd", "Progman"].map(|class| {
+        let class = OsStr::new(class)
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
+        // SAFETY: class is terminated; null title matches any window.
+        unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) }
+    });
+    if windows == [0, 0] {
+        return Ok(false);
+    }
     let trusted = TrustedExplorer::resolve()?;
     let mut current_session = 0;
     // SAFETY: current process id is read-only and session output is writable.
     if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut current_session) } == 0 {
         return Err("explorer-presence-current-session");
     }
-    for class in ["Shell_TrayWnd", "Progman"] {
-        let class = OsStr::new(class)
-            .encode_wide()
-            .chain(Some(0))
-            .collect::<Vec<_>>();
-        // SAFETY: class is terminated; null title matches any window.
-        let window = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
-        if window == 0 {
-            continue;
-        }
+    for window in windows.into_iter().filter(|&window| window != 0) {
         let mut pid = 0;
         // SAFETY: window is query-only and pid is writable.
         if unsafe { GetWindowThreadProcessId(window, &mut pid) } == 0 {

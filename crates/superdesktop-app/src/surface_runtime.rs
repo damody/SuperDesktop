@@ -3586,8 +3586,17 @@ fn apply_taskbar_monitor_update(
     Ok(())
 }
 
-const fn taskbar_uses_monitor_bounds(shell: bool, explorer_shell_present: bool) -> bool {
-    shell || !explorer_shell_present
+fn taskbar_uses_monitor_bounds(
+    shell: bool,
+    explorer_shell_present: impl FnOnce() -> Result<bool, &'static str>,
+) -> bool {
+    shell || match explorer_shell_present() {
+        Ok(present) => !present,
+        Err(error) => {
+            report_error("taskbar:explorer-presence", error);
+            false
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -5585,16 +5594,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let worker_handle_slot = Rc::clone(&auto_hide_worker_handle);
                 let flyout_window_for_context_seed = Rc::clone(&flyout_window);
                 let taskbar_monitor_name = taskbar_monitor.device_name.clone();
-                let explorer_shell_present_at_open = match trusted_explorer_shell_present() {
-                    Ok(present) => present,
-                    Err(error) => {
-                        report_error("taskbar:explorer-presence", error);
-                        true
-                    }
-                };
                 let owns_shell = shell;
                 let taskbar_bounds_mode =
-                    taskbar_uses_monitor_bounds(owns_shell, explorer_shell_present_at_open);
+                    taskbar_uses_monitor_bounds(owns_shell, trusted_explorer_shell_present);
                 // Once Explorer is absent, every owned surface and worker must use the
                 // same physical monitor anchor as the taskbar itself. Mixing the raw
                 // preview flag with the effective taskbar mode creates a full native-
@@ -7736,17 +7738,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             let mut layout_changed = false;
                             let refreshed_geometries = if now >= next_monitor_refresh {
                                 next_monitor_refresh = now + TASKBAR_MONITOR_RECONCILE_INTERVAL;
-                                let explorer_shell_present =
-                                    match trusted_explorer_shell_present() {
-                                        Ok(present) => present,
-                                        Err(error) => {
-                                            report_error("taskbar:explorer-presence", error);
-                                            true
-                                        }
-                                    };
                                 let taskbar_bounds_mode = taskbar_uses_monitor_bounds(
                                     shell,
-                                    explorer_shell_present,
+                                    trusted_explorer_shell_present,
                                 );
                                 match snapshot_real_monitors() {
                                     Ok(snapshot) => {
@@ -10014,9 +10008,11 @@ mod live_parity_tests {
         assert_eq!(before.bottom, 1040);
         assert_eq!(after.bottom, 1080);
         assert_eq!(after.top, 1040);
-        assert!(!super::taskbar_uses_monitor_bounds(false, true));
-        assert!(super::taskbar_uses_monitor_bounds(false, false));
-        assert!(super::taskbar_uses_monitor_bounds(true, true));
+        assert!(!super::taskbar_uses_monitor_bounds(false, || Ok(true)));
+        assert!(super::taskbar_uses_monitor_bounds(false, || Ok(false)));
+        assert!(super::taskbar_uses_monitor_bounds(true, || {
+            panic!("the owned shell uses monitor bounds without checking for Explorer")
+        }));
     }
 
     #[test]
