@@ -181,6 +181,10 @@ impl NotificationClient {
         None
     }
 
+    pub fn snapshot_pending(&self) -> bool {
+        self.pending_snapshot.is_some()
+    }
+
     fn finish_snapshot(
         &mut self,
         pending: PendingSnapshot,

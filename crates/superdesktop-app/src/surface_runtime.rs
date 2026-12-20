@@ -2,6 +2,7 @@ use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
+    future::{Future, poll_fn},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -4793,6 +4794,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 .or_else(|| snapshot.monitors.first())
                 .cloned();
             let provider_refresh_batch = Arc::new(Mutex::new(ProviderRefreshBatch::default()));
+            let (taskbar_wake, taskbar_wakes) = async_channel::bounded(1);
+            let provider_taskbar_wake = taskbar_wake.clone();
             let provider_batch_for_worker = Arc::clone(&provider_refresh_batch);
             let provider_stop_for_worker = Arc::clone(&status_commands.stopped);
             let commands_for_worker = Arc::clone(&status_commands.pending);
@@ -4805,6 +4808,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let taskbar_worker = if shell {
                             let batch = Arc::clone(&provider_batch_for_worker);
                             let stop = Arc::clone(&provider_stop_for_worker);
+                            let taskbar_wake = provider_taskbar_wake.clone();
                             TaskbarStateClient::adjacent().ok().and_then(|mut client| {
                                 let wake = client.wake_handle();
                                 std::thread::Builder::new()
@@ -4814,6 +4818,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                             if let Some(result) = client.take_update() {
                                                 if let Ok(mut batch) = batch.lock() {
                                                     batch.taskbar = Some(result.map_err(ToOwned::to_owned));
+                                                    drop(batch);
+                                                    let _ = taskbar_wake.try_send(());
                                                 }
                                             } else {
                                                 client.wait_for_activity();
@@ -4864,6 +4870,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 && let Ok(mut batch) = provider_batch_for_worker.lock()
                             {
                                 batch.status = Some(result);
+                                drop(batch);
+                                let _ = provider_taskbar_wake.try_send(());
                             }
                             if !handled_command {
                                 let until_snapshot =
@@ -7280,14 +7288,17 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let refresh_alt_tab_monitor = alt_tab_monitor.clone();
                 refresh_foreground
                     .spawn(async move {
-                        let mut notification_tick = 0u8;
+                        let notification_interval = Duration::from_millis(500);
+                        let mut next_notification_refresh = Instant::now() + notification_interval;
                         let mut notification_presentation = NotificationPresentation::new(
                             refresh_notification_client.borrow().connection_generation(),
                             refresh_notification_snapshot.borrow().as_ref(),
                         );
                         let mut pending_notification = None;
                         let mut pending_superexplorer_focus = None::<PendingSuperExplorerFocus>;
-                        let mut task_windows = TaskWindowInventory::subscribe();
+                        let mut task_windows = TaskWindowInventory::subscribe_with_wake(move || {
+                            let _ = taskbar_wake.try_send(());
+                        });
                         let mut task_inputs = None;
                         let mut tasks = TaskbarTasks::default();
                         let mut routing = None;
@@ -7313,7 +7324,50 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let mut presentation_pending = true;
                         let mut active_animations = false;
                         loop {
-                            refresh_background.timer(Duration::from_millis(50)).await;
+                            // Preview mode has no global keyboard hook. Allow the
+                            // idle preview to wait longer, while window and provider
+                            // changes can wake either mode before its fallback check.
+                            let fast_refresh = shell
+                                || active_animations
+                                || refresh_settings.borrow().taskbar.auto_hide
+                                || refresh_task_icons.borrow().in_flight.is_some()
+                                || refresh_notification_client.borrow().snapshot_pending();
+                            let fallback = Duration::from_millis(if fast_refresh { 50 } else { 125 });
+                            let wait_started = Instant::now();
+                            let earliest_refresh = wait_started + Duration::from_millis(25);
+                            let deadline = (wait_started + fallback)
+                                .min(next_notification_refresh)
+                                .min(clock.next_sample)
+                                .max(earliest_refresh);
+                            let signalled = {
+                                let mut timer = std::pin::pin!(refresh_background.timer(
+                                    deadline.saturating_duration_since(Instant::now()),
+                                ));
+                                let mut wake = std::pin::pin!(taskbar_wakes.recv());
+                                poll_fn(|cx| {
+                                    if !taskbar_wakes.is_closed()
+                                        && matches!(wake.as_mut().poll(cx), std::task::Poll::Ready(Ok(())))
+                                    {
+                                        std::task::Poll::Ready(true)
+                                    } else if timer.as_mut().poll(cx).is_ready() {
+                                        std::task::Poll::Ready(false)
+                                    } else {
+                                        std::task::Poll::Pending
+                                    }
+                                }).await
+                            };
+                            // Native move/resize events can arrive faster than the
+                            // taskbar needs to reconcile its inventory.
+                            if let Some(remaining) = earliest_refresh.checked_duration_since(Instant::now()) {
+                                refresh_background.timer(remaining).await;
+                            }
+                            if trace_presentations {
+                                trace_action(if signalled {
+                                    "taskbar:refresh-event"
+                                } else {
+                                    "taskbar:refresh-timer"
+                                });
+                            }
                             reconcile_auto_hide();
                             if let Some(hotkeys) = refresh_shell_hotkeys.as_ref() {
                                 hotkeys.set_launcher_shortcut_enabled(
@@ -7353,7 +7407,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     }
                                 }
                             }
-                            notification_tick = notification_tick.wrapping_add(1);
                             let now = Instant::now();
                             let show_all_monitors = refresh_settings.borrow().taskbar.all_monitors;
                             if show_all_monitors != all_monitors {
@@ -7446,11 +7499,15 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 Vec::new()
                             };
                             let (notification_result, notification_host) = {
+                                let notification_due = now >= next_notification_refresh;
+                                if notification_due {
+                                    next_notification_refresh = now + notification_interval;
+                                }
                                 let mut client = refresh_notification_client.borrow_mut();
                                 let known_generation = notification_presentation
                                     .known_generation(client.connection_generation());
                                 let result = client.poll_snapshot(
-                                    notification_tick.is_multiple_of(10),
+                                    notification_due,
                                     known_generation,
                                 );
                                 (result, client.connection_generation())

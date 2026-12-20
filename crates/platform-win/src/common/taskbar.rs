@@ -814,6 +814,7 @@ impl TaskWindowEvents {
 
 thread_local! {
     static TASK_WINDOW_EVENTS: RefCell<Option<TaskWindowEvents>> = const { RefCell::new(None) };
+    static TASK_WINDOW_WAKE: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
     static TRACK_TASK_WINDOW_MONITORS: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -827,12 +828,12 @@ unsafe extern "system" fn task_window_event(
     _: u32,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let _ = TASK_WINDOW_EVENTS.try_with(|events| {
+        let recorded = TASK_WINDOW_EVENTS.try_with(|events| {
             let Ok(mut events) = events.try_borrow_mut() else {
-                return;
+                return false;
             };
             let Some(events) = events.as_mut() else {
-                return;
+                return false;
             };
             match event {
                 EVENT_SYSTEM_DESKTOPSWITCH => events.rescan = true,
@@ -840,13 +841,16 @@ unsafe extern "system" fn task_window_event(
                 EVENT_OBJECT_LOCATIONCHANGE
                     if object == OBJID_WINDOW.0 && child == 0 && !hwnd.is_invalid() =>
                 {
-                    if hwnd == unsafe { GetForegroundWindow() } {
+                    let foreground = hwnd == unsafe { GetForegroundWindow() };
+                    if foreground {
                         events.fullscreen_geometry = true;
                     }
                     if TRACK_TASK_WINDOW_MONITORS.get()
                         && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd
                     {
                         events.mark_monitor_window(hwnd.0 as isize);
+                    } else if !foreground {
+                        return false;
                     }
                 }
                 EVENT_OBJECT_CREATE
@@ -863,9 +867,17 @@ unsafe extern "system" fn task_window_event(
                 {
                     events.mark_window(hwnd.0 as isize);
                 }
-                _ => {}
+                _ => return false,
             }
+            true
         });
+        if matches!(recorded, Ok(true)) {
+            let _ = TASK_WINDOW_WAKE.try_with(|wake| {
+                if let Some(wake) = wake.borrow().as_ref() {
+                    wake();
+                }
+            });
+        }
     }));
 }
 
@@ -910,6 +922,15 @@ impl TaskWindowInventory {
     }
 
     pub fn subscribe() -> Self {
+        Self::subscribe_inner(None)
+    }
+
+    /// Wakes the owner when the native hook queues a relevant change.
+    pub fn subscribe_with_wake(wake: impl Fn() + 'static) -> Self {
+        Self::subscribe_inner(Some(Box::new(wake)))
+    }
+
+    fn subscribe_inner(wake: Option<Box<dyn Fn()>>) -> Self {
         let mut inventory = Self {
             hooks: Vec::new(),
             windows: BTreeMap::new(),
@@ -930,6 +951,7 @@ impl TaskWindowInventory {
             true
         });
         if owns_events {
+            TASK_WINDOW_WAKE.with(|slot| *slot.borrow_mut() = wake);
             for (first, last) in [
                 (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
                 (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
@@ -1095,6 +1117,7 @@ impl TaskWindowInventory {
             let _ = unsafe { UnhookWinEvent(hook) };
         }
         let _ = TASK_WINDOW_EVENTS.try_with(|events| *events.borrow_mut() = None);
+        let _ = TASK_WINDOW_WAKE.try_with(|wake| *wake.borrow_mut() = None);
         let _ = TRACK_TASK_WINDOW_MONITORS.try_with(|tracking| tracking.set(false));
     }
 }
@@ -1872,7 +1895,11 @@ mod tests {
             WS_POPUP,
         };
 
-        let mut inventory = TaskWindowInventory::subscribe();
+        let wake_count = Rc::new(Cell::new(0));
+        let hook_wakes = Rc::clone(&wake_count);
+        let mut inventory = TaskWindowInventory::subscribe_with_wake(move || {
+            hook_wakes.set(hook_wakes.get() + 1);
+        });
         assert!(!inventory.hooks.is_empty(), "WinEvent subscription failed");
         inventory.set_monitor_tracking(true, Instant::now());
         inventory.refresh(Instant::now()).unwrap();
@@ -1934,6 +1961,7 @@ mod tests {
             }
         };
         wait_for(&mut inventory, Some(("inventory before", false)));
+        let before_title_change = wake_count.get();
         // SAFETY: updates only the hidden, test-owned window.
         unsafe {
             SetWindowTextW(hwnd, w!("inventory after")).unwrap();
@@ -1941,6 +1969,7 @@ mod tests {
             NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, hwnd, OBJID_WINDOW.0, 0);
         }
         wait_for(&mut inventory, Some(("inventory after", false)));
+        assert!(wake_count.get() > before_title_change);
 
         // Exercise the real DWM visibility transitions also used by virtual
         // desktop switches, without moving or switching any user desktop.
