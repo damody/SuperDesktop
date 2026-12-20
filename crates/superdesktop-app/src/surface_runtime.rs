@@ -279,9 +279,14 @@ struct ProviderRefreshBatch {
 }
 
 impl AttentionRuntime {
-    fn apply(&mut self, event: OwnedShellHookEvent, now: Instant) {
+    fn apply(&mut self, event: OwnedShellHookEvent, now: Instant) -> bool {
         match event.code {
             HSHELL_FLASH if event.hwnd_identity != 0 && event.process_id != 0 => {
+                if self.windows.get(&event.hwnd_identity).is_some_and(|state| {
+                    state.process_id == event.process_id
+                }) {
+                    return false;
+                }
                 let cadence = Duration::from_millis(u64::from(system_attention_cadence_ms()));
                 self.windows.insert(
                     event.hwnd_identity,
@@ -293,26 +298,43 @@ impl AttentionRuntime {
                         next_edge: now + cadence,
                     },
                 );
+                true
             }
             HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED | HSHELL_WINDOWDESTROYED => {
-                self.windows.remove(&event.hwnd_identity);
+                self.windows.remove(&event.hwnd_identity).is_some()
             }
-            _ => {}
+            _ => false,
         }
     }
 
-    fn tick(&mut self, now: Instant) {
+    fn next_edge(&self) -> Option<Instant> {
+        self.windows
+            .values()
+            .filter(|state| !state.steady)
+            .map(|state| state.next_edge)
+            .min()
+    }
+
+    fn tick(&mut self, now: Instant) -> bool {
+        let mut changed = false;
         for state in self.windows.values_mut() {
+            if state.steady || now < state.next_edge {
+                continue;
+            }
+            let was_on = state.phase_on;
+            let cadence = Duration::from_millis(u64::from(system_attention_cadence_ms()));
             while !state.steady && now >= state.next_edge {
                 state.phase_on = !state.phase_on;
                 state.remaining_edges = state.remaining_edges.saturating_sub(1);
-                state.next_edge += Duration::from_millis(u64::from(system_attention_cadence_ms()));
+                state.next_edge += cadence;
                 if state.remaining_edges == 0 {
                     state.phase_on = true;
                     state.steady = true;
                 }
             }
+            changed |= state.phase_on != was_on || state.steady;
         }
+        changed
     }
 
     fn active_windows(&self) -> BTreeSet<(isize, u32)> {
@@ -7335,9 +7357,18 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             let fallback = Duration::from_millis(if fast_refresh { 50 } else { 125 });
                             let wait_started = Instant::now();
                             let earliest_refresh = wait_started + Duration::from_millis(25);
-                            let deadline = (wait_started + fallback)
+                            let fallback_deadline = wait_started + fallback;
+                            let attention_deadline = if refresh_settings.borrow().accessibility.reduce_motion
+                                || force_reduce_motion
+                            {
+                                None
+                            } else {
+                                refresh_attention.borrow().next_edge()
+                            };
+                            let deadline = fallback_deadline
                                 .min(next_notification_refresh)
                                 .min(clock.next_sample)
+                                .min(attention_deadline.unwrap_or(fallback_deadline))
                                 .max(earliest_refresh);
                             let signalled = {
                                 let mut timer = std::pin::pin!(refresh_background.timer(
@@ -7513,13 +7544,14 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 (result, client.connection_generation())
                             };
                             let now = Instant::now();
-                            {
+                            let attention_changed = {
                                 let mut attention = refresh_attention.borrow_mut();
+                                let mut changed = false;
                                 for event in ControlledShellCapability::drain_shell_hook_events() {
-                                    attention.apply(event, now);
+                                    changed |= attention.apply(event, now);
                                 }
-                                attention.tick(now);
-                            }
+                                attention.tick(now) || changed
+                            };
                             let attention_windows = refresh_attention.borrow().active_windows();
                             let settings = refresh_settings.borrow();
                             let taskbar_settings = &settings.taskbar;
@@ -7671,6 +7703,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     .any(|surface| surface.system_flyout.borrow().is_some());
                             if !presentation_pending
                                 && !active_animations
+                                && (!attention_changed || reduce_motion)
                                 && !appearance_changed
                                 && shell_hotkey_action.is_none()
                                 && pending_notification.is_none()
@@ -8050,9 +8083,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 overlay.attention_steady = steady;
                                                 overlay.progress =
                                                     progress_for_task(&task.stable_id, &taskbar_states);
-                                                if !reduce_motion
-                                                    && (overlay.attention || overlay.progress == ProgressState::Indeterminate)
-                                                {
+                                                if !reduce_motion && overlay.progress == ProgressState::Indeterminate {
                                                     active_animations = true;
                                                     overlay.animation_phase =
                                                         (overlay.animation_phase + 80) % 1_001;
@@ -8067,6 +8098,18 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                         overlay.progress,
                                                         overlay.animation_phase,
                                                     );
+                                                if trace_presentations {
+                                                    if before.1 != phase_on {
+                                                        trace_action(if phase_on {
+                                                            "taskbar:attention-on"
+                                                        } else {
+                                                            "taskbar:attention-off"
+                                                        });
+                                                    }
+                                                    if !before.2 && steady {
+                                                        trace_action("taskbar:attention-steady");
+                                                    }
+                                                }
                                             }
                                             if view.tasks.as_slice() != surface_tasks {
                                                 view.tasks = surface_tasks.to_vec();
@@ -8547,29 +8590,35 @@ mod live_parity_tests {
             platform_win::common::appbar_shell_hook::system_attention_cadence_ms(),
         ));
         let mut runtime = AttentionRuntime::default();
-        runtime.apply(
-            OwnedShellHookEvent {
-                code: HSHELL_FLASH,
-                hwnd_identity: 0x2a,
-                process_id: 1,
-                session_id: 1,
-            },
-            start,
-        );
+        let flash = OwnedShellHookEvent {
+            code: HSHELL_FLASH,
+            hwnd_identity: 0x2a,
+            process_id: 1,
+            session_id: 1,
+        };
+        assert!(runtime.apply(flash, start));
         assert_eq!(runtime.visual_for("win:1:2A"), (true, false));
-        runtime.tick(start + cadence);
+        assert_eq!(runtime.next_edge(), Some(start + cadence));
+        assert!(!runtime.tick(start));
+        assert!(runtime.tick(start + cadence));
         assert_eq!(runtime.visual_for("win:1:2A"), (false, false));
-        runtime.tick(start + cadence * u32::from(DEFAULT_FLASH_EDGES));
+        assert!(!runtime.apply(flash, start + cadence));
+        assert_eq!(runtime.next_edge(), Some(start + cadence * 2));
+        let steady = start + cadence * u32::from(DEFAULT_FLASH_EDGES);
+        assert!(runtime.tick(steady));
         assert_eq!(runtime.visual_for("win:1:2A"), (true, true));
-        runtime.apply(
+        assert_eq!(runtime.next_edge(), None);
+        assert!(!runtime.apply(flash, steady));
+        assert!(!runtime.tick(steady + cadence));
+        assert!(runtime.apply(
             OwnedShellHookEvent {
                 code: HSHELL_WINDOWACTIVATED,
                 hwnd_identity: 0x2a,
                 process_id: 1,
                 session_id: 1,
             },
-            start,
-        );
+            steady,
+        ));
         assert_eq!(runtime.visual_for("win:1:2A"), (false, false));
     }
 
