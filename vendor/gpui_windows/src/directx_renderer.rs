@@ -95,17 +95,33 @@ struct DirectXResources {
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
 
-    // Path intermediate textures (with MSAA)
-    path_intermediate_texture: ID3D11Texture2D,
-    path_intermediate_srv: Option<ID3D11ShaderResourceView>,
-    path_intermediate_msaa_texture: ID3D11Texture2D,
-    path_intermediate_msaa_view: Option<ID3D11RenderTargetView>,
-
-    // Offscreen targets for blur filters (each is render-target + shader-resource).
-    blur: BlurResources,
+    paths: Option<PathResources>,
+    blur: Option<BlurResources>,
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
+}
+
+struct PathResources {
+    resolved_texture: ID3D11Texture2D,
+    resolved_srv: Option<ID3D11ShaderResourceView>,
+    msaa_texture: ID3D11Texture2D,
+    msaa_view: Option<ID3D11RenderTargetView>,
+}
+
+impl PathResources {
+    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+        let (resolved_texture, resolved_srv) =
+            create_path_intermediate_texture(device, width, height)?;
+        let (msaa_texture, msaa_view) =
+            create_path_intermediate_msaa_texture_and_view(device, width, height)?;
+        Ok(Self {
+            resolved_texture,
+            resolved_srv,
+            msaa_texture,
+            msaa_view,
+        })
+    }
 }
 
 /// Offscreen render targets used by the blur filters. The scene is rendered into `scene_color`
@@ -421,16 +437,34 @@ impl DirectXRenderer {
         // otherwise render straight to the swapchain exactly as before.
         let use_offscreen =
             !scene.backdrop_filters.is_empty() || !scene.filter_boundaries.is_empty();
+        if use_offscreen {
+            let resources = self.resources.as_mut().context("resources missing")?;
+            if resources.blur.is_none() {
+                let devices = self.devices.as_ref().context("devices missing")?;
+                resources.blur = Some(BlurResources::new(&devices.device, self.width, self.height)?);
+            }
+        }
 
         // Clone the views we need (AddRef) so the loop can rebind render targets without holding a
         // borrow of `self` across the `&mut self` draw_* calls.
         let (scene_rtv, scene_srv, group_rtvs, group_srvs, swapchain_rtv) = {
             let r = self.resources.as_ref().context("resources missing")?;
+            let (scene_rtv, scene_srv, group_rtvs, group_srvs) = if use_offscreen {
+                let blur = r.blur.as_ref().context("blur resources missing")?;
+                (
+                    blur.scene_color_rtv.clone(),
+                    blur.scene_color_srv.clone(),
+                    blur.group_rtvs.clone(),
+                    blur.group_srvs.clone(),
+                )
+            } else {
+                (None, None, Vec::new(), Vec::new())
+            };
             (
-                r.blur.scene_color_rtv.clone(),
-                r.blur.scene_color_srv.clone(),
-                r.blur.group_rtvs.clone(),
-                r.blur.group_srvs.clone(),
+                scene_rtv,
+                scene_srv,
+                group_rtvs,
+                group_srvs,
                 r.render_target_view.clone(),
             )
         };
@@ -729,16 +763,20 @@ impl DirectXRenderer {
         }
 
         let devices = self.devices.as_ref().context("devices missing")?;
-        let resources = self.resources.as_ref().context("resources missing")?;
+        let resources = self.resources.as_mut().context("resources missing")?;
+        if resources.paths.is_none() {
+            resources.paths = Some(PathResources::new(&devices.device, self.width, self.height)?);
+        }
+        let path_targets = resources.paths.as_ref().context("path resources missing")?;
         // Clear intermediate MSAA texture
         unsafe {
             devices.device_context.ClearRenderTargetView(
-                resources.path_intermediate_msaa_view.as_ref().unwrap(),
+                path_targets.msaa_view.as_ref().unwrap(),
                 &[0.0; 4],
             );
             // Set intermediate MSAA texture as render target
             devices.device_context.OMSetRenderTargets(
-                Some(slice::from_ref(&resources.path_intermediate_msaa_view)),
+                Some(slice::from_ref(&path_targets.msaa_view)),
                 None,
             );
         }
@@ -773,9 +811,9 @@ impl DirectXRenderer {
         // Resolve MSAA to non-MSAA intermediate texture
         unsafe {
             devices.device_context.ResolveSubresource(
-                &resources.path_intermediate_texture,
+                &path_targets.resolved_texture,
                 0,
-                &resources.path_intermediate_msaa_texture,
+                &path_targets.msaa_texture,
                 0,
                 RENDER_TARGET_FORMAT,
             );
@@ -823,6 +861,7 @@ impl DirectXRenderer {
 
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_ref().context("resources missing")?;
+        let path_targets = resources.paths.as_ref().context("path resources missing")?;
         self.pipelines.path_sprite_pipeline.update_buffer(
             &devices.device,
             &devices.device_context,
@@ -832,7 +871,7 @@ impl DirectXRenderer {
         // Draw the sprites with the path texture
         self.pipelines.path_sprite_pipeline.draw_with_texture(
             &devices.device_context,
-            slice::from_ref(&resources.path_intermediate_srv),
+            slice::from_ref(&path_targets.resolved_srv),
             slice::from_ref(&resources.viewport),
             slice::from_ref(&self.globals.global_params_buffer),
             slice::from_ref(&self.globals.sampler),
@@ -1029,12 +1068,13 @@ impl DirectXRenderer {
         };
         let (full_vp, ping_rtv, ping_srv, pong_rtv, pong_srv) = {
             let r = self.resources.as_ref().context("resources missing")?;
+            let blur = r.blur.as_ref().context("blur resources missing")?;
             (
                 r.viewport,
-                r.blur.ping_rtv.clone(),
-                r.blur.ping_srv.clone(),
-                r.blur.pong_rtv.clone(),
-                r.blur.pong_srv.clone(),
+                blur.ping_rtv.clone(),
+                blur.ping_srv.clone(),
+                blur.pong_rtv.clone(),
+                blur.pong_srv.clone(),
             )
         };
 
@@ -1207,27 +1247,17 @@ impl DirectXResources {
             )?
         };
 
-        let (
-            render_target,
-            render_target_view,
-            path_intermediate_texture,
-            path_intermediate_srv,
-            path_intermediate_msaa_texture,
-            path_intermediate_msaa_view,
-            viewport,
-        ) = create_resources(devices, &swap_chain, width, height)?;
+        let (render_target, render_target_view) =
+            create_render_target_and_its_view(&swap_chain, &devices.device)?;
+        let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
         set_rasterizer_state(&devices.device, &devices.device_context)?;
-        let blur = BlurResources::new(&devices.device, width, height)?;
 
         Ok(Self {
             swap_chain,
             render_target: Some(render_target),
             render_target_view,
-            path_intermediate_texture,
-            path_intermediate_msaa_texture,
-            path_intermediate_msaa_view,
-            path_intermediate_srv,
-            blur,
+            paths: None,
+            blur: None,
             viewport,
         })
     }
@@ -1239,23 +1269,13 @@ impl DirectXResources {
         width: u32,
         height: u32,
     ) -> Result<()> {
-        let (
-            render_target,
-            render_target_view,
-            path_intermediate_texture,
-            path_intermediate_srv,
-            path_intermediate_msaa_texture,
-            path_intermediate_msaa_view,
-            viewport,
-        ) = create_resources(devices, &self.swap_chain, width, height)?;
+        let (render_target, render_target_view) =
+            create_render_target_and_its_view(&self.swap_chain, &devices.device)?;
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
-        self.path_intermediate_texture = path_intermediate_texture;
-        self.path_intermediate_msaa_texture = path_intermediate_msaa_texture;
-        self.path_intermediate_msaa_view = path_intermediate_msaa_view;
-        self.path_intermediate_srv = path_intermediate_srv;
-        self.blur = BlurResources::new(&devices.device, width, height)?;
-        self.viewport = viewport;
+        self.paths = None;
+        self.blur = None;
+        self.viewport = set_viewport(&devices.device_context, width as f32, height as f32);
         Ok(())
     }
 }
@@ -1748,39 +1768,6 @@ fn create_swap_chain(
         unsafe { dxgi_factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None) }?;
     unsafe { dxgi_factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) }?;
     Ok(swap_chain)
-}
-
-#[inline]
-fn create_resources(
-    devices: &DirectXRendererDevices,
-    swap_chain: &IDXGISwapChain1,
-    width: u32,
-    height: u32,
-) -> Result<(
-    ID3D11Texture2D,
-    Option<ID3D11RenderTargetView>,
-    ID3D11Texture2D,
-    Option<ID3D11ShaderResourceView>,
-    ID3D11Texture2D,
-    Option<ID3D11RenderTargetView>,
-    D3D11_VIEWPORT,
-)> {
-    let (render_target, render_target_view) =
-        create_render_target_and_its_view(swap_chain, &devices.device)?;
-    let (path_intermediate_texture, path_intermediate_srv) =
-        create_path_intermediate_texture(&devices.device, width, height)?;
-    let (path_intermediate_msaa_texture, path_intermediate_msaa_view) =
-        create_path_intermediate_msaa_texture_and_view(&devices.device, width, height)?;
-    let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
-    Ok((
-        render_target,
-        render_target_view,
-        path_intermediate_texture,
-        path_intermediate_srv,
-        path_intermediate_msaa_texture,
-        path_intermediate_msaa_view,
-        viewport,
-    ))
 }
 
 #[inline]

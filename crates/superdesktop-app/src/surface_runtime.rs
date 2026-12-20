@@ -4632,14 +4632,13 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     let keep_windows_desktop = !shell
         && verification_surface.is_none()
         && persisted_settings.taskbar.keep_windows_desktop_in_preview;
-    let start_render_probe = if !shell && duration.is_some() {
-        match std::env::var("SUPERDESKTOP_VERIFICATION_START_RENDER").as_deref() {
+    let start_render_probe = match (shell, duration) {
+        (false, Some(_)) => match std::env::var("SUPERDESKTOP_VERIFICATION_START_RENDER").as_deref() {
             Ok("without-icons") => StartRenderProbe::WithoutIcons,
             Ok("background-only") => StartRenderProbe::BackgroundOnly,
             _ => StartRenderProbe::Full,
-        }
-    } else {
-        StartRenderProbe::Full
+        },
+        _ => StartRenderProbe::Full,
     };
     if start_render_probe != StartRenderProbe::Full {
         trace_action(&format!("start:render-probe:{start_render_probe:?}"));

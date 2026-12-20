@@ -12,7 +12,7 @@
                   "src/direct_write.rs":  "c7de83cbf29b590e002e5f1be6e96f7f66d521f87d8b98f22958644d033fa8f5",
                   "src/directx_atlas.rs":  "ced91dda8344cbd757fe99a315012c119924c68de33188933a8439c77a73642d",
                   "src/directx_devices.rs":  "5c1caedc4345e373e9f587ea488229217b53cf60a64e1a76a79dd77a4c66bcc0",
-                  "src/directx_renderer.rs":  "b17f027ce057d3e19e19b098c5a47beef87013c107d8d531a02147fcb7ea903b",
+                  "src/directx_renderer.rs":  "138b55242311872c349dd3e049a726c8f74aaa8e1dc8215661ae46bdd114764d",
                   "src/dispatcher.rs":  "bb2204fd8e04201b54e9c646b79105975824aafeea1d623ed0372eab03f1abc8",
                   "src/display.rs":  "d196dd60edfb2b55a7d7f1d2589d76d37827854ca109106a1031a7a44ca4e88d",
                   "src/events.rs":  "8072b8e42427a3238649cee9229fc4db58e74f578aa19853cbd8829eac9e6a67",
