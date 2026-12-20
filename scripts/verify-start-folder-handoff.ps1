@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$Executable,
     [Parameter(Mandatory)][string]$SuperExplorerExecutable,
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-folder-handoff-' + [Guid]::NewGuid().ToString('N'))),
-    [switch]$VerifyReveal
+    [switch]$VerifyReveal,
+    [switch]$VerifyReuse
 )
 
 Set-StrictMode -Version Latest
@@ -20,13 +21,17 @@ $cases = @(
     @{ label = '下載'; directory = 'Downloads'; proof = '下載確認 å'; selectFile = $false },
     @{ label = '專案 å & [文件]'; directory = 'Documents/專案 å & [文件]'; proof = '專案確認 😀'; selectFile = $false }
 )
+if ($VerifyReuse) {
+    $cases += $cases[0]
+}
 if ($VerifyReveal) {
     $target = '選取報告 å & [完成] 😀.txt'
-    $cases += @{ label = $target; directory = 'Desktop/定位 & [資料夾]'; proof = $target; selectFile = $true }
+    $directory = if ($VerifyReuse) { 'Downloads' } else { 'Desktop/定位 & [資料夾]' }
+    $cases += @{ label = $target; directory = $directory; proof = $target; selectFile = $true }
 }
 $controlFile = '同資料夾的另一個檔案'
 foreach ($case in $cases) {
-    $folder = (New-Item -ItemType Directory -Path (Join-Path $profile $case.directory)).FullName
+    $folder = (New-Item -ItemType Directory -Force -Path (Join-Path $profile $case.directory)).FullName
     Set-Content -LiteralPath (Join-Path $folder $case.proof) -Value 'Folder handoff fixture'
     if ($case.selectFile) {
         Set-Content -LiteralPath (Join-Path $folder $controlFile) -Value 'Selection control'
@@ -52,7 +57,15 @@ $environment.Add('SUPERDESKTOP_VERIFICATION_STATE_MATRIX', $null)
 $environment.Add('SUPERDESKTOP_ACTION_TRACE', $trace)
 $environment.Add('SUPEREXPLORER_PATH', $explorer)
 $environment.Add('EXPLORER_LOG_DIR', (Join-Path $root 'explorer-logs'))
-$environment.Add('EXPLORER_AUTO_CLOSE_MS', '9000')
+if ($VerifyReuse) {
+    $environment.Add('EXPLORER_AUTO_CLOSE_MS', '15000')
+    $extensionState = (New-Item -ItemType Directory -Path (Join-Path $profile 'extension-state')).FullName
+    $environment.Add('EXPLORER_UITEST_EXTENSION_STATE_ROOT', $extensionState)
+    $environment.Add('SUPEREXPLORER_UITEST_LAUNCH_SCOPE', [Guid]::NewGuid().ToString('N'))
+    $environment.Add('SUPEREXPLORER_DISABLE_REPEATED_LAUNCH_DETECTION', $null)
+} else {
+    $environment.Add('EXPLORER_AUTO_CLOSE_MS', '9000')
+}
 
 function Wait-For([scriptblock]$Condition, [string]$Failure) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -113,11 +126,20 @@ function Test-SelectedFile([IntPtr]$Window, [string]$FileName) {
     return $false
 }
 
+function Count-Tabs([IntPtr]$Window) {
+    $element = [Windows.Automation.AutomationElement]::FromHandle($Window)
+    $condition = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::TabItem
+    )
+    $element.FindAll([Windows.Automation.TreeScope]::Descendants, $condition).Count
+}
+
 $children = [Collections.Generic.List[Diagnostics.Process]]::new()
 $seen = [Collections.Generic.HashSet[int]]::new()
 $checks = [Collections.Generic.List[object]]::new()
 $captureMs = if ($VerifyReveal) { 28000 } else { 23000 }
 $preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), $captureMs, $environment)
+$originalWindow = [IntPtr]::Zero
 try {
     $null = Wait-For { Test-Trace ' taskbar:owned-surfaces:1$' } 'The private taskbar was not ready.'
     for ($index = 0; $index -lt $cases.Count; $index++) {
@@ -133,15 +155,19 @@ try {
         }
         $null = Wait-For { Test-Trace ' superexplorer:launched$' ($index + 1) } 'The bridge did not launch SuperExplorer.'
 
-        $entry = Wait-For {
-            Get-CimInstance Win32_Process -Filter "ParentProcessId=$($preview.Id) AND Name='SuperExplorer.exe'" |
-                Where-Object { $_.ExecutablePath -ieq $explorer -and !$seen.Contains([int]$_.ProcessId) } |
-                Select-Object -First 1
-        } 'The isolated SuperExplorer child was not found.'
-        $child = Get-Process -Id $entry.ProcessId
-        $null = $child.Handle
-        [void]$seen.Add($child.Id)
-        $children.Add($child)
+        if ($VerifyReuse -and $index -gt 0) {
+            $child = $children[0]
+        } else {
+            $entry = Wait-For {
+                Get-CimInstance Win32_Process -Filter "ParentProcessId=$($preview.Id) AND Name='SuperExplorer.exe'" |
+                    Where-Object { $_.ExecutablePath -ieq $explorer -and !$seen.Contains([int]$_.ProcessId) } |
+                    Select-Object -First 1
+            } 'The isolated SuperExplorer child was not found.'
+            $child = Get-Process -Id $entry.ProcessId
+            $null = $child.Handle
+            [void]$seen.Add($child.Id)
+            $children.Add($child)
+        }
         try {
             if ($case.selectFile) {
                 $null = Wait-For { Find-VisibleItem ($preview.ApplicationWindowHandle($child.Id)) $controlFile -FileRow } 'The unselected control file was not visible.'
@@ -158,15 +184,30 @@ try {
             }
             throw
         }
+        $tabCount = $null
+        if ($VerifyReuse) {
+            $window = $preview.ApplicationWindowHandle($child.Id)
+            if ($index -eq 0) { $originalWindow = $window }
+            if ($window -ne $originalWindow) { throw 'The original SuperExplorer window was replaced.' }
+            $tabCount = Count-Tabs $window
+            $expectedTabs = if ($index -eq 0) { 1 } else { 2 }
+            if ($tabCount -ne $expectedTabs) { throw "Expected $expectedTabs tabs after '$($case.label)', found $tabCount." }
+            $otherWindows = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($preview.Id) AND Name='SuperExplorer.exe'" |
+                Where-Object { $_.ExecutablePath -ieq $explorer -and $_.ProcessId -ne $child.Id -and
+                    $preview.ApplicationWindowHandle([int]$_.ProcessId) -ne [IntPtr]::Zero })
+            if ($otherWindows.Count -ne 0) { throw 'The handoff opened an additional SuperExplorer window.' }
+        }
         $checks.Add([pscustomobject]@{
             query = $case.label
             fileVisible = $case.proof
             fileSelected = [bool]$case.selectFile
             processId = $child.Id
+            tabCount = $tabCount
         })
     }
+    $childExitTimeout = if ($VerifyReuse) { 17000 } else { 12000 }
     foreach ($child in $children) {
-        if (!$child.WaitForExit(12000) -or $child.ExitCode -ne 0) {
+        if (!$child.WaitForExit($childExitTimeout) -or $child.ExitCode -ne 0) {
             throw "SuperExplorer fixture $($child.Id) did not exit normally."
         }
     }
@@ -178,9 +219,19 @@ try {
     foreach ($child in $children) { $child.Dispose() }
 }
 
+if ($VerifyReuse) {
+    $launchLog = Join-Path $root 'explorer-logs/explorer.log'
+    $folderForwards = @(Select-String -LiteralPath $launchLog -Pattern 'event="startup_forwarded_initial_folder"').Count
+    $selectionForwards = @(Select-String -LiteralPath $launchLog -Pattern 'event="startup_forwarded_intercepted_tab"').Count
+    if ($folderForwards -ne 2 -or $selectionForwards -ne [int][bool]$VerifyReveal) {
+        throw "The Explorer launch log did not confirm the expected folder and selection forwards. See $launchLog."
+    }
+}
+
 [ordered]@{
     superExplorer = $explorerSource
     sha256 = (Get-FileHash -LiteralPath $explorer -Algorithm SHA256).Hash
+    reusedWindow = [bool]$VerifyReuse
     checks = $checks
     trace = $trace
 } | ConvertTo-Json -Depth 4 | Tee-Object -FilePath (Join-Path $root 'results.json')
