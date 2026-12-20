@@ -129,28 +129,33 @@ function Click-StartItem([string]$Label, [bool]$Right, [string]$Section) {
     $rootElement = [Windows.Automation.AutomationElement]::FromHandle($preview.StartMenuHandle())
     $scope = [Windows.Automation.TreeScope]::Descendants
     $name = [Windows.Automation.AutomationElement]::NameProperty
-    if ($Section) {
-        $sectionCondition = [Windows.Automation.PropertyCondition]::new($name, $Section)
-        $rootElement = $rootElement.FindFirst($scope, $sectionCondition)
-        if ($null -eq $rootElement) { throw "Start section '$Section' is unavailable." }
+    $sectionCondition = if ($Section) {
+        [Windows.Automation.PropertyCondition]::new($name, $Section)
     }
-    $found = $null
     $condition = [Windows.Automation.PropertyCondition]::new($name, $Label)
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
-        $found = $rootElement.FindFirst($scope, $condition)
-        if ($null -ne $found) { break }
+        $container = if ($sectionCondition) {
+            $rootElement.FindFirst($scope, $sectionCondition)
+        } else {
+            $rootElement
+        }
+        if ($null -ne $container) {
+            $found = $container.FindFirst($scope, $condition)
+            if ($null -ne $found) {
+                $bounds = $found.Current.BoundingRectangle
+                if ($bounds.Width -gt 0 -and $bounds.Height -gt 0) {
+                    $preview.ClickStartMenuAt([int]($bounds.Left + $bounds.Width / 2), [int]($bounds.Top + $bounds.Height / 2), $Right)
+                    return
+                }
+            }
+        }
         Start-Sleep -Milliseconds 20
     } while ($clock.ElapsedMilliseconds -lt 2500)
-    if ($null -eq $found) {
-        $rootElement.FindAll($scope, [Windows.Automation.Condition]::TrueCondition) |
-            ForEach-Object { '{0} {1}' -f $_.Current.ControlType.ProgrammaticName, $_.Current.Name } |
-            Set-Content -LiteralPath (Join-Path $root 'uia-items.txt')
-        throw "Start item '$Label' is unavailable. See $trace."
-    }
-    $bounds = $found.Current.BoundingRectangle
-    if ($bounds.Width -le 0 -or $bounds.Height -le 0) { throw "Start item '$Label' has no bounds." }
-    $preview.ClickStartMenuAt([int]($bounds.Left + $bounds.Width / 2), [int]($bounds.Top + $bounds.Height / 2), $Right)
+    $rootElement.FindAll($scope, [Windows.Automation.Condition]::TrueCondition) |
+        ForEach-Object { '{0} {1}' -f $_.Current.ControlType.ProgrammaticName, $_.Current.Name } |
+        Set-Content -LiteralPath (Join-Path $root 'uia-items.txt')
+    throw "Start item '$Label' is unavailable in section '$Section'. See $trace."
 }
 
 function Confirm-Reveal([string]$Path) {
