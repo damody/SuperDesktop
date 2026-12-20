@@ -432,9 +432,20 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
 
     public void DragTaskbarPinAt(int sourceX, int sourceY, int targetX, int targetY)
     {
-        IntPtr taskbar = TaskbarHandle();
-        ScreenPoint source = ClientPoint(taskbar, sourceX, sourceY);
-        ScreenPoint target = ClientPoint(taskbar, targetX, targetY);
+        DragLeft(TaskbarHandle(), sourceX, sourceY, targetX, targetY);
+    }
+
+    public void DragStartScrollbarAt(int x, int sourceY, int targetY)
+    {
+        DragLeft(StartMenuHandle(), x, sourceY, x, targetY);
+    }
+
+    public uint StartMenuDpi() { return GetDpiForWindow(StartMenuHandle()); }
+
+    private static void DragLeft(IntPtr window, int sourceX, int sourceY, int targetX, int targetY)
+    {
+        ScreenPoint source = ClientPoint(window, sourceX, sourceY);
+        ScreenPoint target = ClientPoint(window, targetX, targetY);
         IntPtr Position(int step)
         {
             int x = source.X + (target.X - source.X) * step / 8;
@@ -442,17 +453,17 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
             return new IntPtr((y << 16) | (x & 0xffff));
         }
         const uint MouseMove = 0x0200, LeftDown = 0x0201, LeftUp = 0x0202;
-        if (!PostMessage(taskbar, MouseMove, IntPtr.Zero, Position(0))
-            || !PostMessage(taskbar, LeftDown, new IntPtr(1), Position(0)))
+        if (!PostMessage(window, MouseMove, IntPtr.Zero, Position(0))
+            || !PostMessage(window, LeftDown, new IntPtr(1), Position(0)))
             throw new Win32Exception();
         for (int step = 1; step <= 8; step++)
         {
             Thread.Sleep(20);
-            if (!PostMessage(taskbar, MouseMove, new IntPtr(1), Position(step)))
+            if (!PostMessage(window, MouseMove, new IntPtr(1), Position(step)))
                 throw new Win32Exception();
         }
         Thread.Sleep(30);
-        if (!PostMessage(taskbar, LeftUp, IntPtr.Zero, Position(8)))
+        if (!PostMessage(window, LeftUp, IntPtr.Zero, Position(8)))
             throw new Win32Exception();
     }
 

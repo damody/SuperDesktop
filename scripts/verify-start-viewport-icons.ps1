@@ -1,7 +1,8 @@
 #Requires -Version 7.0
 param(
     [Parameter(Mandatory)][string]$Executable,
-    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-start-viewport-' + [Guid]::NewGuid().ToString('N')))
+    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-start-viewport-' + [Guid]::NewGuid().ToString('N'))),
+    [switch]$UseScrollbar
 )
 
 Set-StrictMode -Version Latest
@@ -62,15 +63,32 @@ function Count-Icons {
     $total
 }
 
-function Get-StartCenter([string]$Label) {
+function Get-StartBounds([string]$Label, [switch]$Button) {
     $window = [Windows.Automation.AutomationElement]::FromHandle($preview.StartMenuHandle())
     $condition = [Windows.Automation.PropertyCondition]::new(
         [Windows.Automation.AutomationElement]::NameProperty, $Label
     )
-    $item = $window.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
-    if ($null -eq $item) { throw "Start item '$Label' is unavailable." }
-    $bounds = $item.Current.BoundingRectangle
-    if ($bounds.Width -le 0 -or $bounds.Height -le 0) { throw "Start item '$Label' is outside the viewport." }
+    foreach ($item in $window.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) {
+        if (!$Button -or $item.Current.ControlType -eq [Windows.Automation.ControlType]::Button) {
+            return $item.Current.BoundingRectangle
+        }
+    }
+}
+
+function Wait-ForStartBounds([string]$Label) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $bounds = Get-StartBounds $Label
+        if ($null -ne $bounds -and $bounds.Width -gt 0 -and $bounds.Height -gt 0) {
+            return $bounds
+        }
+        Start-Sleep -Milliseconds 20
+    } while ($clock.ElapsedMilliseconds -lt 2000)
+    throw "Start item '$Label' is outside the viewport. See $trace."
+}
+
+function Get-StartCenter([string]$Label) {
+    $bounds = Wait-ForStartBounds $Label
     @([int]($bounds.Left + $bounds.Width / 2), [int]($bounds.Top + $bounds.Height / 2))
 }
 
@@ -83,19 +101,51 @@ try {
     if (!(Wait-For { Select-String -LiteralPath $trace -Quiet -Pattern ' start:catalog-ready-us:\d+$' } 3000)) {
         throw "The Start catalog was not ready. See $trace."
     }
-    $center = Get-StartCenter '所有應用程式'
-    $preview.ClickStartMenuAt($center[0], $center[1], $false)
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        $entry = Get-StartBounds '所有應用程式' -Button
+        if ($null -ne $entry -and $entry.Width -gt 0 -and $entry.Height -gt 0) {
+            $preview.ClickStartMenuAt([int]($entry.Left + $entry.Width / 2), [int]($entry.Top + $entry.Height / 2), $false)
+        }
+        if (Wait-For { (Count-Icons) -gt 0 } 600) { break }
+    }
     if (!(Wait-For { (Count-Icons) -gt 0 } 2500)) { throw "The first icon batch was absent. See $trace." }
     Start-Sleep -Milliseconds 1200
     $atTop = Count-Icons
     if ($atTop -gt 36) { throw "The top of the list requested $atTop icons for $appCount shortcuts." }
 
-    $center = Get-StartCenter $firstName
-    $preview.ScrollStartMenuAt($center[0], $center[1], -18000)
+    if ($UseScrollbar) {
+        $firstRow = Wait-ForStartBounds $firstName
+        $scale = $preview.StartMenuDpi() / 96.0
+        $client = $preview.StartMenuClientBounds()
+        # The right gutter includes the border and panel padding above the track's center.
+        $scrollX = [int]($client.Right - (1 + 16 + 8) * $scale)
+        $thumbTop = [int]($firstRow.Top + 14 * $scale)
+        $footerTop = $client.Bottom - (52 + 16) * $scale
+        $scrollY = [int]($thumbTop + ($footerTop - $thumbTop) / 4)
+        $preview.DragStartScrollbarAt($scrollX, $thumbTop, $scrollY)
+        if (!(Wait-For {
+            $after = Get-StartBounds $firstName
+            $null -eq $after -or $after.Top -lt $firstRow.Top - 10
+        } 2500)) {
+            throw 'Dragging the right scrollbar did not move the application rows.'
+        }
+    } else {
+        $center = Get-StartCenter $firstName
+        $preview.ScrollStartMenuAt($center[0], $center[1], -18000)
+    }
     if (!(Wait-For { (Count-Icons) -gt $atTop } 2500)) { throw "Scrolling did not request any new icons. See $trace." }
     Start-Sleep -Milliseconds 1000
     $afterScroll = Count-Icons
     if ($afterScroll - $atTop -gt 36) { throw "Scrolling requested too many icons. See $trace." }
+    if ($UseScrollbar) {
+        $preview.DragStartScrollbarAt($scrollX, $scrollY, $thumbTop)
+        if (!(Wait-For {
+            $after = Get-StartBounds $firstName
+            $null -ne $after -and [Math]::Abs($after.Top - $firstRow.Top) -le 1
+        } 2500)) {
+            throw 'Dragging the scrollbar back up did not restore the original first row.'
+        }
+    }
     if (!$preview.WaitForExit(12000) -or $preview.ExitCode -ne 0) {
         throw "The private preview did not exit normally. See $trace."
     }
@@ -105,7 +155,9 @@ try {
 
 [ordered]@{
     fixtureShortcuts = $appCount
+    method = $(if ($UseScrollbar) { 'scrollbar' } else { 'wheel' })
     initialIconRequests = $atTop
     newRequestsAfterScroll = $afterScroll - $atTop
+    scrollbarDragPixels = $(if ($UseScrollbar) { $scrollY - $thumbTop })
     trace = $trace
 } | ConvertTo-Json | Tee-Object -FilePath (Join-Path $root 'results.json')
