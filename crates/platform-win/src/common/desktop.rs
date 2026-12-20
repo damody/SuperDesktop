@@ -452,12 +452,26 @@ pub fn launch_settings_uri(uri: &str) -> Result<(), DesktopPlatformError> {
     unsafe {
         ShellExecuteExW(&mut SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOCLOSEPROCESS,
             lpFile: PCWSTR(uri.as_ptr()),
-            nShow: SW_HIDE.0,
+            nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         })
         .map_err(|error| DesktopPlatformError::Association(error.to_string()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SystemSettingsPage {
+    Network,
+    Power,
+}
+
+impl SystemSettingsPage {
+    pub const fn uri(self) -> &'static str {
+        match self {
+            Self::Network => "ms-settings:network-status",
+            Self::Power => "ms-settings:powersleep",
+        }
     }
 }
 

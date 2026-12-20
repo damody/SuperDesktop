@@ -113,12 +113,18 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
     public static SuperDesktopPrivatePreview Start(
         string exe, string cwd, int captureMs, Dictionary<string, string> overrides)
     {
+        return StartWithArguments(exe, cwd, "--verification-capture-ms " + captureMs, overrides);
+    }
+
+    public static SuperDesktopPrivatePreview StartWithArguments(
+        string exe, string cwd, string arguments, Dictionary<string, string> overrides)
+    {
         var preview = new SuperDesktopPrivatePreview();
         Exception failure = null;
         // CreateDesktop changes the calling thread's assigned desktop.
         var worker = new Thread(() =>
         {
-            try { preview.Launch(exe, cwd, captureMs, overrides); }
+            try { preview.Launch(exe, cwd, arguments, overrides); }
             catch (Exception error) { failure = error; }
         });
         worker.Start();
@@ -131,7 +137,7 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
         return preview;
     }
 
-    private void Launch(string exe, string cwd, int captureMs, Dictionary<string, string> overrides)
+    private void Launch(string exe, string cwd, string arguments, Dictionary<string, string> overrides)
     {
         var variables = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (DictionaryEntry variable in Environment.GetEnvironmentVariables())
@@ -153,7 +159,7 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
             desktop = CreateDesktop(name, IntPtr.Zero, IntPtr.Zero, 0, GenericAll, IntPtr.Zero);
             if (desktop == IntPtr.Zero) throw new Win32Exception();
             var startup = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Desktop = name };
-            var command = new StringBuilder("\"" + exe + "\" --verification-capture-ms " + captureMs);
+            var command = new StringBuilder("\"" + exe + "\" " + arguments);
             if (!CreateProcess(exe, command, IntPtr.Zero, IntPtr.Zero, false,
                 CreateUnicodeEnvironment, environment, cwd, ref startup, out var started))
                 throw new Win32Exception();
@@ -378,7 +384,10 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
             if (owner == Id && IsWindowVisible(window)) windows.Add(window);
             return true;
         }, IntPtr.Zero))
-            throw new Win32Exception();
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (error != 0) throw new Win32Exception(error);
+        }
         return windows.ToArray();
     }
 

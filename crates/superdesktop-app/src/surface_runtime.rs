@@ -6659,6 +6659,12 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                         &action_start,
                                                     );
                                                 }),
+                                                Rc::new(|page| {
+                                                    match platform_win::common::desktop::launch_settings_uri(page.uri()) {
+                                                        Ok(()) => trace_action("status:windows-settings-launched"),
+                                                        Err(error) => report_error("status:windows-settings", format!("{page:?}: {error:?}")),
+                                                    }
+                                                }),
                                                 Rc::new(move |action, _| {
                                                     let result = match action {
                                                         NotificationCenterAction::Dismiss {

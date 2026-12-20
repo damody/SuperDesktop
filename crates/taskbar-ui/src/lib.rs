@@ -71,7 +71,7 @@ pub use system_control_context::{
     SystemControlContextKind, SystemControlContextView,
 };
 pub use system_flyout::{
-    NotificationCenterAction, NotificationCenterActionHandler, SystemFlyoutAction,
+    NotificationCenterAction, NotificationCenterActionHandler, OpenSystemSettings, SystemFlyoutAction,
     SystemFlyoutDismiss, SystemFlyoutPresentation, SystemFlyoutTheme, SystemFlyoutView,
 };
 pub use system_performance::SystemPerformanceView;

@@ -135,6 +135,7 @@ fn open_panel(app: &mut App, kind: SystemFlyoutKind, log: Option<PathBuf>) {
     app.open_window(options(440., 620., 510., 110., true), move |window, cx| {
         window.set_window_title(&format!("SuperDesktop {kind:?} Panel Fixture"));
         window.activate_window();
+        let settings_log = log.clone();
         cx.new(move |cx| {
             SystemFlyoutView::new(
                 kind,
@@ -146,6 +147,7 @@ fn open_panel(app: &mut App, kind: SystemFlyoutKind, log: Option<PathBuf>) {
                     Catalog::new(AppLocale::En),
                 ),
                 Rc::new(move |action, _| trace(&log, format_args!("status {action:?}"))),
+                Rc::new(move |page| trace(&settings_log, format_args!("settings {page:?} {}", page.uri()))),
                 Rc::new(|_, _| Err("fixture has no notification provider".into())),
                 Rc::new(|window, _| window.remove_window()),
                 window,

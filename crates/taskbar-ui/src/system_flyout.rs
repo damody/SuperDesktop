@@ -9,6 +9,7 @@ use gpui::{
     MouseMoveEvent, ObjectFit, ParentElement, Render, StatefulInteractiveElement, Styled,
     StyledImage, Subscription, Window, div, img, prelude::FluentBuilder as _, px, rgb, svg,
 };
+use platform_win::common::desktop::SystemSettingsPage;
 use shell_provider_protocol::{
     InputProfile, InputProfileKind, NotificationSnapshot, StatusAvailability, SystemStatusSnapshot,
     WifiNetwork, WindowsNotificationAccess,
@@ -17,6 +18,7 @@ use shell_provider_protocol::{
 use crate::{StatusRegion, SystemFlyoutKind, SystemStatusAction, view::icon_render_image};
 
 pub type SystemFlyoutAction = Rc<dyn Fn(SystemStatusAction, &mut gpui::App)>;
+pub type OpenSystemSettings = Rc<dyn Fn(SystemSettingsPage)>;
 pub type NotificationCenterActionHandler =
     Rc<dyn Fn(NotificationCenterAction, &mut gpui::App) -> Result<NotificationSnapshot, String>>;
 pub type SystemFlyoutDismiss = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
@@ -123,6 +125,7 @@ pub struct SystemFlyoutView {
     pub notifications: Option<NotificationSnapshot>,
     presentation: SystemFlyoutPresentation,
     action: SystemFlyoutAction,
+    open_settings: OpenSystemSettings,
     notification_action: NotificationCenterActionHandler,
     notification_error: Option<String>,
     optimistic_volume: Option<u8>,
@@ -140,6 +143,7 @@ impl SystemFlyoutView {
         notifications: Option<NotificationSnapshot>,
         presentation: SystemFlyoutPresentation,
         action: SystemFlyoutAction,
+        open_settings: OpenSystemSettings,
         notification_action: NotificationCenterActionHandler,
         dismiss: SystemFlyoutDismiss,
         window: &mut Window,
@@ -160,6 +164,7 @@ impl SystemFlyoutView {
             notifications,
             presentation,
             action,
+            open_settings,
             notification_action,
             notification_error: None,
             optimistic_volume: None,
@@ -1017,6 +1022,7 @@ impl Render for SystemFlyoutView {
             })
             .when(kind == SystemFlyoutKind::NetworkPower, |root| {
                 let refresh = action.clone();
+                let open_settings = self.open_settings.clone();
                 root.child(
                     div()
                         .flex()
@@ -1260,39 +1266,36 @@ impl Render for SystemFlyoutView {
                 })
                 .child(
                     div()
-                        .id("owned-network-quick-tiles")
+                        .id("owned-network-settings-links")
                         .role(gpui::Role::Group)
                         .aria_label(presentation.catalog.t("desktop-quick-settings"))
                         .flex()
                         .gap_2()
-                        .children(
-                            [
-                                presentation.catalog.t("desktop-wifi"),
-                                presentation.catalog.t("desktop-airplane-unavailable"),
-                                presentation.catalog.t("desktop-hotspot-unavailable"),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, label)| {
-                                div()
-                                    .id(("owned-network-quick-tile", index))
-                                    .role(gpui::Role::Status)
-                                    .flex_1()
-                                    .min_h(px(42.))
-                                    .p_2()
-                                    .rounded(px(6.))
-                                    .border_1()
-                                    .border_color(rgb(tokens.border))
-                                    .bg(rgb(tokens.card))
-                                    .text_size(px(11.))
-                                    .text_color(rgb(if index == 0 {
-                                        tokens.text
-                                    } else {
-                                        tokens.unavailable
-                                    }))
-                                    .child(label)
-                            }),
-                        ),
+                        .children([
+                            (SystemSettingsPage::Network, "desktop-network-settings"),
+                            (SystemSettingsPage::Power, "desktop-power-settings"),
+                        ].into_iter().map(|(page, label_key)| {
+                            let label = presentation.catalog.t(label_key);
+                            let open_settings = open_settings.clone();
+                            div()
+                                .id(label_key)
+                                .role(gpui::Role::Button)
+                                .aria_label(label.clone())
+                                .tab_index(0)
+                                .flex_1()
+                                .min_h(px(42.))
+                                .p_2()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(tokens.border))
+                                .bg(rgb(tokens.card))
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(rgb(tokens.hover)))
+                                .active(move |style| style.bg(rgb(tokens.pressed)))
+                                .focus_visible(move |style| style.border_2().border_color(rgb(tokens.focus)))
+                                .on_click(move |_, _, _| open_settings(page))
+                                .child(label)
+                        })),
                 )
                 .child(
                     div()
@@ -1922,14 +1925,14 @@ mod tests {
             "owned-wifi-empty",
             "owned-wifi-not-present",
             "owned-wifi-unavailable",
-            "owned-network-quick-tiles",
+            "owned-network-settings-links",
+            "desktop-network-settings",
+            "desktop-power-settings",
             ".overflow_y_scroll()",
             "SystemStatusAction::RefreshWifi",
             "SystemStatusAction::ConnectWifi",
             "SystemStatusAction::DisconnectWifi",
             "Password required",
-            "Airplane mode (unavailable)",
-            "Mobile hotspot (unavailable)",
             "owned-calendar-grid",
             "owned-notification-center-heading",
             "owned-notification-clear-all",
