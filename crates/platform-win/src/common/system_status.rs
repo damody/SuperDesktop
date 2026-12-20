@@ -3,6 +3,7 @@
 // is treated as a copied opaque value and validated before a message or query is issued.
 
 use std::{
+    cell::RefCell,
     ffi::c_void,
     mem::size_of,
     thread,
@@ -68,6 +69,25 @@ unsafe extern "system" {
 }
 
 struct ComApartment(bool);
+
+thread_local! {
+    // The outer option is present only while a host apartment owns the cache.
+    static NETWORK_MANAGER: RefCell<Option<Option<INetworkListManager>>> = const { RefCell::new(None) };
+}
+
+struct NetworkManagerScope(Option<Option<INetworkListManager>>);
+
+impl NetworkManagerScope {
+    fn enter() -> Self {
+        Self(NETWORK_MANAGER.with(|manager| manager.replace(Some(None))))
+    }
+}
+
+impl Drop for NetworkManagerScope {
+    fn drop(&mut self) {
+        drop(NETWORK_MANAGER.with(|manager| manager.replace(self.0.take())));
+    }
+}
 
 const MAX_WIFI_INTERFACES: usize = 64;
 const MAX_NATIVE_WIFI_NETWORKS: usize = MAX_WIFI_NETWORKS * 4;
@@ -169,7 +189,9 @@ impl Drop for ComApartment {
 /// Keeps the calling thread's COM apartment alive across a series of status reads.
 pub fn with_system_status_apartment<T>(read: impl FnOnce() -> T) -> T {
     // Individual providers still report COM failures through their usual status fields.
-    let _apartment = ComApartment::enter();
+    let apartment = ComApartment::enter();
+    // Release the cached COM interface before leaving the apartment.
+    let _network_scope = apartment.is_ok().then(NetworkManagerScope::enter);
     read()
 }
 
@@ -219,9 +241,25 @@ pub fn set_mute_and_observe(muted: bool) -> Result<AudioStatus, String> {
 
 pub fn network_status() -> Result<NetworkStatus, String> {
     let _apartment = ComApartment::enter()?;
-    let manager: INetworkListManager =
-        unsafe { CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL) }
-            .map_err(|error| format!("Network List Manager is unavailable: {error}"))?;
+    let cached =
+        NETWORK_MANAGER.with(|manager| manager.borrow_mut().as_mut().and_then(Option::take));
+    let manager = match cached {
+        Some(manager) => manager,
+        None => unsafe { CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL) }
+            .map_err(|error| format!("Network List Manager is unavailable: {error}"))?,
+    };
+    let status = read_network_status(&manager);
+    if status.is_ok() {
+        NETWORK_MANAGER.with(|cached| {
+            if let Some(cached) = cached.borrow_mut().as_mut() {
+                *cached = Some(manager);
+            }
+        });
+    }
+    status
+}
+
+fn read_network_status(manager: &INetworkListManager) -> Result<NetworkStatus, String> {
     let connected = unsafe { manager.IsConnected() }
         .map_err(|error| format!("network connected-state read failed: {error}"))?
         .as_bool();
@@ -229,7 +267,7 @@ pub fn network_status() -> Result<NetworkStatus, String> {
         .map_err(|error| format!("network internet-state read failed: {error}"))?
         .as_bool();
     let display_name = if connected {
-        connected_network_name(&manager).unwrap_or_else(|| "Connected network".into())
+        connected_network_name(manager).unwrap_or_else(|| "Connected network".into())
     } else {
         "Disconnected".into()
     };
@@ -1056,6 +1094,19 @@ fn parse_profile_id(value: &str) -> Result<HKL, String> {
 mod tests {
     use super::*;
     use shell_provider_protocol::Validate;
+
+    #[test]
+    fn network_manager_cache_is_limited_to_its_apartment_scope() {
+        assert!(NETWORK_MANAGER.with(|manager| manager.borrow().is_none()));
+        with_system_status_apartment(|| {
+            assert!(NETWORK_MANAGER.with(|manager| matches!(*manager.borrow(), Some(None))));
+            with_system_status_apartment(|| {
+                assert!(NETWORK_MANAGER.with(|manager| matches!(*manager.borrow(), Some(None))));
+            });
+            assert!(NETWORK_MANAGER.with(|manager| matches!(*manager.borrow(), Some(None))));
+        });
+        assert!(NETWORK_MANAGER.with(|manager| manager.borrow().is_none()));
+    }
 
     #[test]
     fn real_input_profiles_are_bounded_stable_and_include_active_profile() {
