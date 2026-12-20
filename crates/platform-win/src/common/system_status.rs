@@ -488,8 +488,9 @@ fn default_audio_endpoint() -> Result<(IAudioEndpointVolume, String), String> {
     let id = unsafe { device.GetId() }
         .map_err(|error| format!("default endpoint identity read failed: {error}"))?;
     let endpoint_id = unsafe { id.to_string() }
-        .map_err(|error| format!("default endpoint identity conversion failed: {error}"))?;
+        .map_err(|error| format!("default endpoint identity conversion failed: {error}"));
     unsafe { CoTaskMemFree(Some(id.0.cast())) };
+    let endpoint_id = endpoint_id?;
     let endpoint = unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }
         .map_err(|error| format!("default endpoint volume interface is unavailable: {error}"))?;
     Ok((endpoint, endpoint_id))
