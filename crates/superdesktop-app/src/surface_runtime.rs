@@ -7804,21 +7804,13 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             } else {
                                 false
                             };
-                            let taskbar_changed = taskbar_result.is_some();
-                            if let Some(result) = taskbar_result {
+                            let taskbar_changed = taskbar_result.is_some_and(|result| {
+                                let mut reconciler = refresh_taskbar_state_reconciler.borrow_mut();
                                 match result {
-                                    Ok(update) => {
-                                        refresh_taskbar_state_reconciler
-                                            .borrow_mut()
-                                            .apply(update);
-                                    }
-                                    Err(_) => {
-                                        refresh_taskbar_state_reconciler
-                                            .borrow_mut()
-                                            .provider_unavailable();
-                                    }
+                                    Ok(update) => reconciler.apply(update),
+                                    Err(_) => reconciler.provider_unavailable(),
                                 }
-                            }
+                            });
                             let clock_changed = clock.refresh(
                                 Instant::now(),
                                 display_events.resumed || display_events.clock_changed,
