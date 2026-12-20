@@ -37,6 +37,9 @@ if (Test-Path -LiteralPath $output) {
 
 Push-Location -LiteralPath $workspace
 try {
+    $metadataJson = & cargo metadata --format-version 1 --no-deps --locked --offline
+    if ($LASTEXITCODE -ne 0) { throw 'Could not locate the Cargo build output.' }
+    $releaseDirectory = Join-Path ($metadataJson | ConvertFrom-Json).target_directory 'release'
     & cargo build --workspace --all-targets --release --locked --offline
     if ($LASTEXITCODE -ne 0) { throw 'Release product build failed.' }
 }
@@ -48,13 +51,13 @@ $staging = Join-Path ([IO.Path]::GetTempPath()) ("superdesktop-package-{0}" -f [
 New-Item -ItemType Directory -Path $staging | Out-Null
 try {
     $inputs = [ordered]@{
-        'superdesktop-app.exe' = Join-Path $workspace 'target/release/superdesktop-app.exe'
-        'superdesktop-guardian.exe' = Join-Path $workspace 'target/release/superdesktop-guardian.exe'
-        'shell-installer.exe' = Join-Path $workspace 'target/release/shell-installer.exe'
-        'shell-provider-host.exe' = Join-Path $workspace 'target/release/shell-provider-host.exe'
-        'notification-area-host.exe' = Join-Path $workspace 'target/release/notification-area-host.exe'
-        'system-status-host.exe' = Join-Path $workspace 'target/release/system-status-host.exe'
-        'taskbar-state-host.exe' = Join-Path $workspace 'target/release/taskbar-state-host.exe'
+        'superdesktop-app.exe' = Join-Path $releaseDirectory 'superdesktop-app.exe'
+        'superdesktop-guardian.exe' = Join-Path $releaseDirectory 'superdesktop-guardian.exe'
+        'shell-installer.exe' = Join-Path $releaseDirectory 'shell-installer.exe'
+        'shell-provider-host.exe' = Join-Path $releaseDirectory 'shell-provider-host.exe'
+        'notification-area-host.exe' = Join-Path $releaseDirectory 'notification-area-host.exe'
+        'system-status-host.exe' = Join-Path $releaseDirectory 'system-status-host.exe'
+        'taskbar-state-host.exe' = Join-Path $releaseDirectory 'taskbar-state-host.exe'
     }
     foreach ($entry in $superExplorerInputs.GetEnumerator()) {
         $inputs.Add($entry.Key, $entry.Value)
