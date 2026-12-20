@@ -331,6 +331,14 @@ impl StartAppCategory {
     }
 }
 
+const CATEGORY_PREVIEW_LIMIT: usize = 3;
+
+#[derive(Clone, Debug, Default)]
+struct ApplicationGroup {
+    count: usize,
+    preview_indices: Vec<usize>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StartModel {
     pub open: bool,
@@ -347,6 +355,7 @@ pub struct StartModel {
     recent: Vec<SearchResult>,
     all_apps: Vec<SearchResult>,
     application_order: Vec<(usize, StartAppCategory)>,
+    application_groups: BTreeMap<StartAppCategory, ApplicationGroup>,
     batches: BTreeMap<SearchProvider, Vec<SearchResult>>,
     states: BTreeMap<SearchProvider, SearchProviderState>,
     calculation: Option<SearchResult>,
@@ -420,8 +429,17 @@ impl StartModel {
             let item = &all_apps[index];
             (item.title.to_lowercase(), item.id.as_str())
         });
+        let mut groups = BTreeMap::<_, ApplicationGroup>::new();
+        for &(index, category) in &application_order {
+            let group = groups.entry(category).or_default();
+            group.count += 1;
+            if group.preview_indices.len() < CATEGORY_PREVIEW_LIMIT {
+                group.preview_indices.push(index);
+            }
+        }
         self.all_apps = all_apps;
         self.application_order = application_order;
+        self.application_groups = groups;
     }
 
     fn show_available_packaged_apps(&mut self, packaged: &[SearchResult]) {
@@ -759,17 +777,6 @@ impl StartModel {
             .iter()
             .map(|&(index, _)| &self.all_apps[index])
             .collect()
-    }
-
-    fn application_groups(&self) -> BTreeMap<StartAppCategory, Vec<&SearchResult>> {
-        let mut groups = BTreeMap::<_, Vec<_>>::new();
-        for &(index, category) in &self.application_order {
-            groups
-                .entry(category)
-                .or_default()
-                .push(&self.all_apps[index]);
-        }
-        groups
     }
 
     pub fn move_focus(&mut self, delta: i32) {
@@ -1910,9 +1917,9 @@ impl StartView {
         self
     }
 
-    fn render_icons_for(
+    fn render_icons_for<'a>(
         &mut self,
-        results: impl IntoIterator<Item = SearchResult>,
+        results: impl IntoIterator<Item = &'a SearchResult>,
         cx: &mut Context<Self>,
     ) -> BTreeMap<String, Option<Arc<RenderImage>>> {
         if self.render_probe == StartRenderProbe::WithoutIcons {
@@ -1990,7 +1997,7 @@ impl StartView {
             .into_iter()
             .map(|result| {
                 let icon = self.icon_cache.get(&result.id).cloned().flatten();
-                (result.id, icon)
+                (result.id.clone(), icon)
             })
             .collect()
     }
@@ -2010,14 +2017,15 @@ impl StartView {
         let catalog = live_desktop_catalog();
         let groups = if home_active && self.show_categories {
             self.model
-                .application_groups()
-                .into_iter()
-                .map(|(category, apps)| {
-                    let count = apps.len();
+                .application_groups
+                .iter()
+                .map(|(&category, group)| {
                     (
                         category,
-                        count,
-                        apps.into_iter().take(3).cloned().collect::<Vec<_>>(),
+                        group.count,
+                        group.preview_indices.iter()
+                            .map(|&index| self.model.all_apps[index].clone())
+                            .collect::<Vec<_>>(),
                     )
                 })
                 .collect::<Vec<_>>()
@@ -2069,12 +2077,9 @@ impl StartView {
                 .filter(|_| home_active)
                 .chain(focused_beyond_icon_range)
                 .chain(&list_results[list_icon_range])
-                .chain(groups.iter().flat_map(|(_, _, apps)| apps))
-                .cloned(),
+                .chain(groups.iter().flat_map(|(_, _, apps)| apps)),
             cx,
         );
-        let home_icons = icons.clone();
-        let list_icons = icons;
         let focused_id = self.model.focused_result().map(|result| result.id);
         let dismiss_for_key = self.dismiss.clone();
         let account_activate = self.activate.clone();
@@ -2344,7 +2349,7 @@ impl StartView {
                                 .flex()
                                 .flex_wrap()
                                 .children(pins.into_iter().map(|result| {
-                                    let icon = home_icons.get(&result.id).cloned().flatten();
+                                    let icon = icons.get(&result.id).cloned().flatten();
                                     let focused = focused_id.as_deref() == Some(result.id.as_str());
                                     let activate_result = result.clone();
                                     let dismiss = self.dismiss.clone();
@@ -2406,7 +2411,7 @@ impl StartView {
                                     )
                                 })
                                 .children(recommendations.into_iter().map(|result| {
-                                    let icon = home_icons.get(&result.id).cloned().flatten();
+                                    let icon = icons.get(&result.id).cloned().flatten();
                                     let activate_result = result.clone();
                                     let dismiss = self.dismiss.clone();
                                     div()
@@ -2488,7 +2493,7 @@ impl StartView {
                                                     .child(label)
                                                     .child(div().text_color(rgb(tokens.secondary_text)).child(count.to_string())))
                                                 .child(div().mt_1().flex().gap_2().children(apps.into_iter().map(|app| {
-                                                    let icon = home_icons.get(&app.id).cloned().flatten();
+                                                    let icon = icons.get(&app.id).cloned().flatten();
                                                     start_icon_tile(icon, app.category, 24.0, tokens)
                                                 })))
                                         }))
@@ -2593,7 +2598,7 @@ impl StartView {
                                     strings.all_apps.clone()
                                 })
                                 .children(list_results.into_iter().map(|result| {
-                                    let icon = list_icons.get(&result.id).cloned().flatten();
+                                    let icon = icons.get(&result.id).cloned().flatten();
                                     let focused = focused_id.as_deref() == Some(result.id.as_str());
                                     let activate_result = result.clone();
                                     let dismiss = self.dismiss.clone();
@@ -3557,17 +3562,27 @@ mod tests {
                 result("browser", "Firefox"),
                 result("editor", "Visual Studio Code"),
                 result("art", "Blender"),
-                result("unknown", "作業一"),
+                result("d", "Unclassified D"),
+                result("c", "Unclassified C"),
+                result("b", "Unclassified B"),
+                result("a", "Unclassified A"),
             ],
         );
-        let groups = start.application_groups();
-        assert_eq!(groups.values().map(Vec::len).sum::<usize>(), 4);
-        assert_eq!(groups[&StartAppCategory::Other][0].id, "unknown");
+        let groups = &start.application_groups;
+        assert_eq!(groups.values().map(|group| group.count).sum::<usize>(), 7);
+        let other = &groups[&StartAppCategory::Other];
+        assert_eq!(other.count, 4);
+        let preview_ids = other.preview_indices.iter()
+            .map(|&index| start.all_apps[index].id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(preview_ids, ["a", "b", "c"]);
+        start.show_category(StartAppCategory::Other);
+        assert_eq!(start.results().len(), 4);
         start.show_category(StartAppCategory::Development);
         assert_eq!(start.focused_result().unwrap().id, "editor");
         assert_eq!(start.results().len(), 1);
         start.show_all_apps();
-        assert_eq!(start.results().len(), 4);
+        assert_eq!(start.results().len(), 7);
     }
 
     #[test]
@@ -3593,7 +3608,7 @@ mod tests {
 
         start.set_catalogs(Vec::new(), Vec::new(), vec![browser.clone(), setting]);
         assert!(start.results().is_empty());
-        assert!(!start.application_groups().contains_key(&StartAppCategory::Development));
+        assert!(!start.application_groups.contains_key(&StartAppCategory::Development));
         start.show_all_apps();
         assert_eq!(start.results(), vec![&browser]);
     }
