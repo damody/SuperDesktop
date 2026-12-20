@@ -1514,6 +1514,14 @@ impl StartView {
         self.dismiss_item_menu(window, cx);
     }
 
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composition_cursor = None;
+        self.model.query.clear();
+        self.schedule_search(cx);
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
     fn schedule_search(&mut self, cx: &mut Context<Self>) {
         self.active_search = None;
         self.reset_results_scroll();
@@ -1904,7 +1912,38 @@ impl StartView {
                         window.focus(&this.focus, cx);
                     }))
                     .child(div().mr_2().flex_none().text_size(px(16.)).child("⌕"))
-                    .child(self.render_search_text(strings.search_placeholder, tokens, cx)),
+                    .child(self.render_search_text(strings.search_placeholder, tokens, cx))
+                    .when(!query.is_empty() || !self.model.composition.is_empty(), |input| {
+                        input.child(
+                            div()
+                                .id("start-clear-search")
+                                .role(gpui::Role::Button)
+                                .aria_label(catalog.t("search-clear"))
+                                .tab_index(0)
+                                .ml_2()
+                                .flex_none()
+                                .size(px(32.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(rgb(tokens.hover)))
+                                .active(move |style| style.bg(rgb(tokens.pressed)))
+                                .focus_visible(move |style| style.border_2().border_color(rgb(tokens.focus)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.clear_search(window, cx);
+                                    cx.stop_propagation();
+                                }))
+                                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                        this.clear_search(window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                }))
+                                .child("×"),
+                        )
+                    }),
             )
             .when(home_active, |root| {
                 root.child(
@@ -2951,6 +2990,32 @@ mod tests {
             results: vec![result("stale", "Network")],
         }));
         assert!(start.results().is_empty());
+    }
+
+    #[test]
+    fn clearing_search_returns_to_the_previous_page_and_rejects_late_results() {
+        let mut start = StartModel::default();
+        start.open();
+        start.set_catalogs(vec![], vec![], vec![result("app", "Terminal")]);
+        start.show_all_apps();
+        let query = start.commit_query("report");
+        assert!(start.accept_batch(SearchBatch {
+            generation: query.generation,
+            provider: SearchProvider::Files,
+            state: SearchProviderState::Streaming,
+            results: vec![result("first", "Report draft")],
+        }));
+        let now = Instant::now();
+        start.commit_text("", now);
+        assert_eq!(start.page, StartPage::AllApps);
+        assert!(start.take_debounced_query(now + SEARCH_DEBOUNCE).is_none());
+        assert!(!start.accept_batch(SearchBatch {
+            generation: query.generation,
+            provider: SearchProvider::Files,
+            state: SearchProviderState::Complete,
+            results: vec![result("late", "Report final")],
+        }));
+        assert_eq!(start.results().iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["app"]);
     }
 
     #[test]
