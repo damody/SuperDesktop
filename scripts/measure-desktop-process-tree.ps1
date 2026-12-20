@@ -9,6 +9,7 @@ also starts unrelated desktop applications. ChildProcessName limits which
 descendants are measured while still traversing the whole process tree.
 CPU includes processes first observed after starting during a sample interval.
 Processes that exit between samples have no final CPU reading.
+Descendants of processes whose start time cannot be read are left out of the tree.
 #>
 param(
     [Parameter(Mandatory)]
@@ -28,62 +29,62 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+if (!$RootOnly -and -not ('DesktopMeasurementProcessTree' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot 'ProcessTreeSnapshot.cs')
+}
+
 function Get-TreeSample([hashtable]$Roots) {
-    $ids = [Collections.Generic.HashSet[int]]::new()
-    foreach ($rootId in $Roots.Keys) { [void]$ids.Add($rootId) }
-    if (-not $RootOnly) {
-        $children = @{}
-        $created = @{}
-        foreach ($entry in Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate) {
-            $childId = [int]$entry.ProcessId
-            $parentId = [int]$entry.ParentProcessId
-            $created[$childId] = $entry.CreationDate
-            if (-not $children.ContainsKey($parentId)) {
-                $children[$parentId] = [Collections.Generic.List[int]]::new()
-            }
-            $children[$parentId].Add($childId)
-        }
-
-        $pending = [Collections.Generic.Queue[int]]::new()
-        foreach ($rootId in $Roots.Keys) { $pending.Enqueue($rootId) }
-        $parentId = 0
-        while ($pending.TryDequeue([ref]$parentId)) {
-            if (-not $children.ContainsKey($parentId)) { continue }
-            foreach ($childId in $children[$parentId]) {
-                # A reused parent PID must never claim an older child.
-                if ($created[$childId] -ge $created[$parentId] -and $ids.Add($childId)) {
-                    $pending.Enqueue($childId)
-                }
-            }
-        }
+    $snapshotStarted = [DateTime]::UtcNow
+    $snapshotStartedTicks = $snapshotStarted.Ticks
+    $children = if (!$RootOnly) { [DesktopMeasurementProcessTree]::ReadChildren() }
+    $pending = [Collections.Generic.Queue[ValueTuple[int,long]]]::new()
+    foreach ($rootId in $Roots.Keys) {
+        $pending.Enqueue([ValueTuple[int,long]]::new($rootId, 0))
     }
-
+    $seen = [Collections.Generic.HashSet[int]]::new()
     $rows = @{}
-    foreach ($process in Get-Process -Id @($ids) -ErrorAction SilentlyContinue) {
+    $candidate = [ValueTuple[int,long]]::new(0, 0)
+    while ($pending.TryDequeue([ref]$candidate)) {
+        $id, $parentStartTicks = $candidate.Item1, $candidate.Item2
+        if ($seen.Contains($id)) { continue }
+        $process = $null
         try {
+            $process = [Diagnostics.Process]::GetProcessById($id)
             $startTicks = $process.StartTime.ToUniversalTime().Ticks
-            if ($Roots.ContainsKey($process.Id)) {
-                if ($startTicks -ne $Roots[$process.Id]) { continue }
-            } elseif ($ChildProcessName.Count -gt 0 -and $process.ProcessName -notin $ChildProcessName) {
+            if ($Roots.ContainsKey($id)) {
+                if ($startTicks -ne $Roots[$id]) { continue }
+            } elseif ($startTicks -lt $parentStartTicks -or $startTicks -gt $snapshotStartedTicks) {
+                # A reused parent PID cannot claim an older child. A child started
+                # during enumeration can be read at the next stable snapshot.
                 continue
             }
-            $rows[$process.Id] = [pscustomobject]@{
+            [void]$seen.Add($id)
+            if ($children -and $children.ContainsKey($id)) {
+                foreach ($childId in $children[$id]) {
+                    $pending.Enqueue([ValueTuple[int,long]]::new($childId, $startTicks))
+                }
+            }
+            if (!$Roots.ContainsKey($id) -and $ChildProcessName.Count -gt 0 -and
+                $process.ProcessName -notin $ChildProcessName) {
+                continue
+            }
+            $rows[$id] = [pscustomobject]@{
                 name = $process.ProcessName
                 startTicks = $startTicks
                 cpuMs = $process.TotalProcessorTime.TotalMilliseconds
                 privateBytes = $process.PrivateMemorySize64
                 workingSetBytes = $process.WorkingSet64
             }
-        } catch [InvalidOperationException], [System.ComponentModel.Win32Exception] {
+        } catch [ArgumentException], [InvalidOperationException], [System.ComponentModel.Win32Exception] {
             # A child can exit between discovery and the individual counters.
         } finally {
-            $process.Dispose()
+            if ($process) { $process.Dispose() }
         }
     }
     foreach ($rootId in $Roots.Keys) {
         if (-not $rows.ContainsKey($rootId)) { throw "Root process $rootId exited or is no longer accessible." }
     }
-    $rows
+    @{ rows = $rows; capturedAtUtc = $snapshotStarted }
 }
 
 function Get-P95([double[]]$Values) {
@@ -106,17 +107,21 @@ foreach ($process in Get-Process -Id $RootProcessId) {
 $os = Get-CimInstance Win32_OperatingSystem -Property Caption,BuildNumber
 $logicalProcessors = (Get-CimInstance Win32_ComputerSystem -Property NumberOfLogicalProcessors).NumberOfLogicalProcessors
 $clock = [Diagnostics.Stopwatch]::StartNew()
-$previous = Get-TreeSample $roots
+$baseline = Get-TreeSample $roots
+$previous = $baseline.rows
 $previousMs = $clock.Elapsed.TotalMilliseconds
-$startedUtc = [DateTime]::UtcNow
+$startedUtc = $baseline.capturedAtUtc
 $previousSampleUtcTicks = $startedUtc.Ticks
+$nextSampleMs = $previousMs + $IntervalMs
 $series = [Collections.Generic.List[object]]::new()
 $observedNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 for ($iteration = 0; $iteration -lt $Samples; $iteration++) {
-    Start-Sleep -Milliseconds $IntervalMs
-    $current = Get-TreeSample $roots
+    $remainingMs = $nextSampleMs - $clock.Elapsed.TotalMilliseconds
+    if ($remainingMs -gt 0) { Start-Sleep -Milliseconds ([int][Math]::Ceiling($remainingMs)) }
+    $snapshot = Get-TreeSample $roots
+    $current = $snapshot.rows
     $nowMs = $clock.Elapsed.TotalMilliseconds
-    $sampleUtcTicks = [DateTime]::UtcNow.Ticks
+    $sampleUtcTicks = $snapshot.capturedAtUtc.Ticks
     $elapsedMs = $nowMs - $previousMs
     $cpuMs = 0.0
     $privateBytes = 0L
@@ -155,6 +160,8 @@ for ($iteration = 0; $iteration -lt $Samples; $iteration++) {
     $previous = $current
     $previousMs = $nowMs
     $previousSampleUtcTicks = $sampleUtcTicks
+    $nextSampleMs += $IntervalMs
+    if ($nextSampleMs -le $nowMs) { $nextSampleMs = $nowMs + $IntervalMs }
 }
 
 $durationMs = ($series.intervalMs | Measure-Object -Sum).Sum
