@@ -278,7 +278,7 @@ fn table_row(image: String, pid: String, private: String, working: String) -> Di
         .gap_2()
         .px_2()
         .child(div().flex_1().min_w_0().truncate().child(image))
-        .child(div().w(px(58.)).flex_none().text_right().child(pid))
+        .child(div().w(px(PID_COLUMN_WIDTH)).flex_none().text_right().child(pid))
         .child(number(private))
         .child(number(working))
 }
@@ -313,25 +313,28 @@ pub(crate) fn performance_button(
         .child(title)
 }
 
+// Linux process ids reach seven digits (pid_max 4194304).
+const PID_COLUMN_WIDTH: f32 = if cfg!(windows) { 58. } else { 72. };
+
 fn is_superdesktop_process(image: &str) -> bool {
     [
-        "superdesktop-app.exe",
-        "superdesktop-guardian.exe",
-        "shell-provider-host.exe",
-        "notification-area-host.exe",
-        "system-status-host.exe",
-        "taskbar-state-host.exe",
-        "SuperExplorer.exe",
-        "explorer-extension-broker.exe",
-        "explorer-extension-worker.exe",
-        "superexplorer-mft-service.exe",
-        "superexplorer-mft-helper.exe",
-        "superexplorer-shell-reveal.exe",
-        "superexplorer-indexed-search.exe",
-        "superdesktop-indexed-search.exe",
+        "superdesktop-app",
+        "superdesktop-guardian",
+        "shell-provider-host",
+        "notification-area-host",
+        "system-status-host",
+        "taskbar-state-host",
+        "SuperExplorer",
+        "explorer-extension-broker",
+        "explorer-extension-worker",
+        "superexplorer-mft-service",
+        "superexplorer-mft-helper",
+        "superexplorer-shell-reveal",
+        "superexplorer-indexed-search",
+        "superdesktop-indexed-search",
     ]
     .iter()
-    .any(|known| known.eq_ignore_ascii_case(image))
+    .any(|known| format!("{known}{}", std::env::consts::EXE_SUFFIX).eq_ignore_ascii_case(image))
 }
 
 #[cfg(test)]
@@ -339,6 +342,10 @@ mod tests {
     use super::*;
     use explorer_i18n::AppLocale;
     use platform_win::common::system_performance::ProcessMemory;
+
+    fn exe(stem: &str) -> String {
+        format!("{stem}{}", std::env::consts::EXE_SUFFIX)
+    }
 
     fn process(process_id: u32, image_name: &str, private_mib: Option<u64>) -> ProcessMemoryRow {
         ProcessMemoryRow {
@@ -353,20 +360,20 @@ mod tests {
 
     #[test]
     fn process_filter_matches_application_helpers_by_full_image_name() {
-        assert!(is_superdesktop_process("EXPLORER-EXTENSION-BROKER.EXE"));
-        assert!(is_superdesktop_process("superdesktop-app.exe"));
-        assert!(!is_superdesktop_process("explorer.exe"));
-        assert!(!is_superdesktop_process("unrelated-superdesktop-app.exe"));
+        assert!(is_superdesktop_process(&exe("EXPLORER-EXTENSION-BROKER").to_uppercase()));
+        assert!(is_superdesktop_process(&exe("superdesktop-app")));
+        assert!(!is_superdesktop_process(&exe("explorer")));
+        assert!(!is_superdesktop_process(&exe("unrelated-superdesktop-app")));
     }
 
     #[test]
     fn process_scope_totals_count_brokers_and_show_incomplete_coverage() {
         let snapshot = ProcessRows::from_snapshot(vec![
-            process(1, "other.exe", Some(600)),
-            process(2, "SuperExplorer.exe", Some(20)),
-            process(3, "explorer-extension-broker.exe", Some(10)),
-            process(4, "explorer-extension-broker.exe", Some(8)),
-            process(5, "system-status-host.exe", None),
+            process(1, &exe("other"), Some(600)),
+            process(2, &exe("SuperExplorer"), Some(20)),
+            process(3, &exe("explorer-extension-broker"), Some(10)),
+            process(4, &exe("explorer-extension-broker"), Some(8)),
+            process(5, &exe("system-status-host"), None),
         ]);
         assert_eq!(snapshot.all.private_bytes, 638 << 20);
         assert_eq!(snapshot.all.measured, 4);

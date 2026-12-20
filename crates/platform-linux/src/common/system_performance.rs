@@ -117,7 +117,15 @@ pub fn read_process_memory() -> std::io::Result<Vec<ProcessMemoryRow>> {
         .filter_map(|process_id| {
             // Processes may exit between listing and reading; skip them.
             let status = std::fs::read_to_string(format!("/proc/{process_id}/status")).ok()?;
-            Some(parse_status(process_id, &status))
+            let mut row = parse_status(process_id, &status);
+            // `Name:` is cut to 15 bytes; prefer the executable's file name.
+            if let Some(name) = std::fs::read_link(format!("/proc/{process_id}/exe"))
+                .ok()
+                .and_then(|path| Some(path.file_name()?.to_str()?.to_owned()))
+            {
+                row.image_name = name;
+            }
+            Some(row)
         })
         .collect::<Vec<_>>();
     rows.sort_by_key(|row| {
@@ -181,7 +189,11 @@ mod tests {
             .find(|row| row.process_id == std::process::id())
             .expect("current process");
         let memory = row.memory.expect("current process memory");
-        assert!(!row.image_name.is_empty());
+        let executable = std::env::current_exe().expect("current executable");
+        assert_eq!(
+            Some(row.image_name.as_str()),
+            executable.file_name().and_then(|name| name.to_str())
+        );
         assert!(memory.private_bytes > 0 && memory.working_set_bytes > 0);
         assert!(rows.windows(2).all(|pair| {
             pair[0].memory.map(|value| value.private_bytes)

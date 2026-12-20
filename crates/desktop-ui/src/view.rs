@@ -214,6 +214,11 @@ pub struct DesktopView {
     drag_consumed: bool,
     transfer_status: Option<DesktopTransferStatus>,
     marquee: Option<MarqueeGesture>,
+    /// Off Windows only: per-icon focus handles, so pressing an icon gives it
+    /// keyboard focus (its mouse-down stops propagation, which otherwise also
+    /// skips GPUI's focus-on-press) and F2/Delete/rename typing reach it.
+    item_focus: BTreeMap<String, FocusHandle>,
+    pending_item_focus: Option<String>,
 }
 
 impl DesktopView {
@@ -250,6 +255,8 @@ impl DesktopView {
             drag_consumed: false,
             transfer_status: None,
             marquee: None,
+            item_focus: BTreeMap::new(),
+            pending_item_focus: None,
         }
     }
 
@@ -488,6 +495,9 @@ impl DesktopView {
                 if let Some(item) = self.items.iter().find(|item| item.stable_id == target) {
                     self.rename_target = Some(target.to_owned());
                     self.rename_buffer.clone_from(&item.name);
+                    if !cfg!(windows) {
+                        self.pending_item_focus = Some(target.to_owned());
+                    }
                 }
             }
             "recycle" => {
@@ -556,6 +566,22 @@ impl Render for DesktopView {
         let cancel_transfer_action = self.cancel_transfer_action.clone();
         let item_positions = self.item_positions.clone();
         let marquee_bounds = self.marquee.as_ref().map(MarqueeGesture::bounds);
+        if !cfg!(windows) {
+            let items = &self.items;
+            self.item_focus
+                .retain(|id, _| items.iter().any(|item| &item.stable_id == id));
+            for item in &self.items {
+                self.item_focus
+                    .entry(item.stable_id.clone())
+                    .or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true));
+            }
+            if let Some(id) = self.pending_item_focus.take()
+                && let Some(focus) = self.item_focus.get(&id)
+            {
+                window.focus(focus, cx);
+            }
+        }
+        let item_focus = self.item_focus.clone();
         if let Some(action) = &self.rendered_action {
             action();
         }
@@ -638,6 +664,11 @@ impl Render for DesktopView {
                     .py_2()
                     .rounded_sm()
                     .when(node.focused, |element| element.bg(rgb(0x285b8f)))
+                    // Off Windows: keep the press from reaching the root, whose
+                    // mouse-down closes the menu before this entry's click lands.
+                    .when(!cfg!(windows), |element| {
+                        element.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    })
                     .when(!node.enabled, |element| element.text_color(rgb(0x8b929a)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.invoke_context(Some(index));
@@ -827,6 +858,8 @@ impl Render for DesktopView {
                         let a11y_id = stable_id.clone();
                         let a11y_fixed_action = fixed_action.clone();
                         let a11y_item_action = item_action.clone();
+                        let focus = item_focus.get(&stable_id).cloned();
+                        let press_focus = focus.clone();
                         let renaming = rename_target.as_deref() == Some(stable_id.as_str());
                         let display_name = if renaming {
                             rename_buffer.clone()
@@ -864,9 +897,15 @@ impl Render for DesktopView {
                             .justify_center()
                             .rounded_md()
                             .cursor_pointer()
+                            .when_some(focus, |element, focus| element.track_focus(&focus))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                cx.listener(move |_, _, window, cx| {
+                                    if let Some(focus) = &press_focus {
+                                        window.focus(focus, cx);
+                                    }
+                                    cx.stop_propagation();
+                                }),
                             )
                             .on_drag(
                                 DesktopDrag {
