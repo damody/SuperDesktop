@@ -6,7 +6,7 @@ use shell_provider_protocol::{
     CommandDescriptor, SearchBatch, SearchProvider, SearchProviderState, SearchQuery, SearchResult,
     rank_search_results,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::Path;
@@ -22,8 +22,8 @@ use gpui::{
     AppContext, Bounds, ContentMask, Context, DispatchPhase, ElementInputHandler, EntityInputHandler,
     FocusHandle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage, ScrollHandle,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, TextAlign, UTF16Selection,
-    Window,
+    ShapedLine, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, TextAlign,
+    UTF16Selection, Window,
     anchored, canvas, div, fill, img, point, prelude::FluentBuilder as _, px, rgb, size,
 };
 use shell_provider_protocol::SearchCategory;
@@ -336,6 +336,7 @@ pub struct StartModel {
     pub query: String,
     pub composition: String,
     composition_replacement: Option<Range<usize>>,
+    query_cursor: Option<usize>,
     query_selected_all: bool,
     pub page: StartPage,
     pub power_open: bool,
@@ -362,6 +363,7 @@ impl StartModel {
     pub fn close(&mut self) {
         self.open = false;
         self.query_selected_all = false;
+        self.query_cursor = None;
         self.composition.clear();
         self.composition_replacement = None;
         self.power_open = false;
@@ -427,8 +429,7 @@ impl StartModel {
             return;
         }
         if self.composition_replacement.is_none() {
-            let end = self.query.encode_utf16().count();
-            let range = self.take_query_edit_range(range).unwrap_or(end..end);
+            let range = self.take_query_edit_range(range);
             let start_byte = utf16_to_byte(&self.query, range.start);
             let end_byte = utf16_to_byte(&self.query, range.end).max(start_byte);
             self.composition_replacement = Some(
@@ -464,12 +465,18 @@ impl StartModel {
                 && range == (0..self.query.encode_utf16().count());
             return false;
         }
-        replace_utf16(&mut self.query, range, text);
+        self.replace_query_text(range, text);
         true
     }
 
     pub fn commit_text(&mut self, value: impl Into<String>, now: Instant) {
-        let query = self.commit_query(value);
+        self.query = value.into();
+        self.query_cursor = None;
+        self.schedule_query(now);
+    }
+
+    fn schedule_query(&mut self, now: Instant) {
+        let query = self.refresh_query();
         if !query.providers.is_empty() {
             self.pending_query = Some((now + SEARCH_DEBOUNCE, query));
         }
@@ -484,10 +491,15 @@ impl StartModel {
     }
 
     pub fn commit_query(&mut self, value: impl Into<String>) -> SearchQuery {
+        self.query = value.into();
+        self.query_cursor = None;
+        self.refresh_query()
+    }
+
+    fn refresh_query(&mut self) -> SearchQuery {
         self.pending_query = None;
         self.query_selected_all = false;
         self.generation = self.generation.saturating_add(1);
-        self.query = value.into();
         self.composition.clear();
         self.composition_replacement = None;
         self.batches.clear();
@@ -520,20 +532,81 @@ impl StartModel {
             .then(|| 0..self.query.encode_utf16().count())
     }
 
-    fn take_query_edit_range(&mut self, range: Option<Range<usize>>) -> Option<Range<usize>> {
-        let range = range.or_else(|| self.selected_query_range());
+    fn take_query_edit_range(&mut self, range: Option<Range<usize>>) -> Range<usize> {
+        let range = range
+            .or_else(|| self.selected_query_range())
+            .unwrap_or_else(|| {
+                let cursor = self.query[..self.query_cursor()].encode_utf16().count();
+                cursor..cursor
+            });
         self.query_selected_all = false;
         range
     }
 
-    fn erase_query_grapheme(&mut self) {
+    fn query_cursor(&self) -> usize {
+        self.query
+            .floor_char_boundary(self.query_cursor.unwrap_or(self.query.len()))
+    }
+
+    fn set_query_cursor(&mut self, byte: usize) {
         use unicode_segmentation::UnicodeSegmentation as _;
 
-        if std::mem::take(&mut self.query_selected_all) {
-            self.query.clear();
-        } else if let Some((index, _)) = self.query.grapheme_indices(true).next_back() {
-            self.query.truncate(index);
+        self.query_cursor = if byte >= self.query.len() {
+            None
+        } else {
+            self.query
+                .grapheme_indices(true)
+                .map(|(index, _)| index)
+                .find(|&boundary| boundary >= byte)
+        };
+        self.query_selected_all = false;
+    }
+
+    fn adjacent_query_boundary(&self, forward: bool) -> usize {
+        use unicode_segmentation::UnicodeSegmentation as _;
+
+        let cursor = self.query_cursor();
+        let mut boundaries = self.query.grapheme_indices(true).map(|(index, _)| index);
+        if forward {
+            boundaries
+                .find(|&boundary| boundary > cursor)
+                .unwrap_or(self.query.len())
+        } else {
+            boundaries.rfind(|&boundary| boundary < cursor).unwrap_or(0)
         }
+    }
+
+    fn move_query_cursor(&mut self, forward: bool) {
+        let cursor = if self.query_selected_all {
+            if forward { self.query.len() } else { 0 }
+        } else {
+            self.adjacent_query_boundary(forward)
+        };
+        self.set_query_cursor(cursor);
+    }
+
+    fn replace_query_text(&mut self, range: Range<usize>, text: &str) {
+        let start = utf16_to_byte(&self.query, range.start);
+        let end = utf16_to_byte(&self.query, range.end).max(start);
+        self.query.replace_range(start..end, text);
+        self.set_query_cursor(start + text.len());
+    }
+
+    fn erase_query_grapheme(&mut self, forward: bool) -> bool {
+        let range = if self.query_selected_all {
+            0..self.query.len()
+        } else {
+            let cursor = self.query_cursor();
+            let adjacent = self.adjacent_query_boundary(forward);
+            cursor.min(adjacent)..cursor.max(adjacent)
+        };
+        if range.is_empty() {
+            return false;
+        }
+        let start = range.start;
+        self.query.replace_range(range, "");
+        self.set_query_cursor(start);
+        true
     }
 
     pub fn accept_batch(&mut self, mut batch: SearchBatch) -> bool {
@@ -1077,6 +1150,12 @@ pub enum StartRenderProbe {
     BackgroundOnly,
 }
 
+struct SearchTextLayout {
+    bounds: Bounds<Pixels>,
+    origin_x: Pixels,
+    line: ShapedLine,
+}
+
 pub struct StartView {
     pub model: StartModel,
     search: StartSearch,
@@ -1092,6 +1171,7 @@ pub struct StartView {
     item_menu: Option<StartItemMenu>,
     taskbar_pin_actions: Option<StartTaskbarPinActions>,
     search_caret: Rc<Cell<Option<Bounds<Pixels>>>>,
+    search_text_layout: Rc<RefCell<Option<SearchTextLayout>>>,
     composition_cursor: Option<usize>,
     home_scroll: ScrollHandle,
     results_scroll: ScrollHandle,
@@ -1168,6 +1248,7 @@ impl StartView {
             item_menu: None,
             taskbar_pin_actions: None,
             search_caret: Rc::default(),
+            search_text_layout: Rc::default(),
             composition_cursor: None,
             home_scroll: ScrollHandle::new(),
             results_scroll: ScrollHandle::new(),
@@ -1365,8 +1446,17 @@ impl StartView {
         if let Some(marked) = self.model.marked_query_range() {
             marked.start + self.composition_cursor.unwrap_or(marked.len()).min(marked.len())
         } else {
-            self.model.query.encode_utf16().count()
+            self.model.query[..self.model.query_cursor()].encode_utf16().count()
         }
+    }
+
+    fn search_byte_at_point(&self, position: Point<Pixels>) -> Option<usize> {
+        let layout = self.search_text_layout.borrow();
+        let layout = layout.as_ref()?;
+        layout
+            .bounds
+            .contains(&position)
+            .then(|| layout.line.closest_index_for_x(position.x - layout.origin_x))
     }
 
     fn render_search_text(
@@ -1382,6 +1472,7 @@ impl StartView {
         let input_entity = cx.entity();
         let input_focus = self.focus.clone();
         let caret_bounds = self.search_caret.clone();
+        let text_layout = self.search_text_layout.clone();
         let select_all = self.model.query_selected_all;
         canvas(
             |_, _, _| (),
@@ -1412,6 +1503,7 @@ impl StartView {
                     size: size(width, line_height),
                 };
                 caret_bounds.set(Some(caret));
+                let origin_x = bounds.left() - scroll_x;
                 window.handle_input(
                     &input_focus,
                     ElementInputHandler::new(bounds, input_entity),
@@ -1427,11 +1519,16 @@ impl StartView {
                         window.paint_quad(fill(selection, rgb(tokens.focus)));
                     }
                     let placeholder_gap = if empty && draw_caret { px(3.0) } else { px(0.0) };
-                    let origin = point(bounds.left() - scroll_x + placeholder_gap, y);
+                    let origin = point(origin_x + placeholder_gap, y);
                     let _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
                     if draw_caret {
                         window.paint_quad(fill(caret, rgb(tokens.text)));
                     }
+                });
+                *text_layout.borrow_mut() = (!empty).then_some(SearchTextLayout {
+                    bounds,
+                    origin_x,
+                    line,
                 });
             },
         )
@@ -1615,6 +1712,7 @@ impl StartView {
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composition_cursor = None;
         self.model.query.clear();
+        self.model.query_cursor = None;
         self.schedule_search(cx);
         window.focus(&self.focus, cx);
         cx.notify();
@@ -1623,8 +1721,7 @@ impl StartView {
     fn schedule_search(&mut self, cx: &mut Context<Self>) {
         self.active_search = None;
         self.reset_results_scroll();
-        self.model
-            .commit_text(self.model.query.clone(), Instant::now());
+        self.model.schedule_query(Instant::now());
         let Some((due, _)) = self.model.pending_query else {
             return;
         };
@@ -1958,6 +2055,17 @@ impl StartView {
                                 dismiss_for_key(window, cx);
                             }
                         }
+                        "left" | "right" | "home" | "end"
+                            if this.focus.is_focused(window)
+                                && !this.model.query.is_empty()
+                                && !event.keystroke.modifiers.modified() =>
+                        {
+                            match event.keystroke.key.as_str() {
+                                "home" => this.model.set_query_cursor(0),
+                                "end" => this.model.set_query_cursor(this.model.query.len()),
+                                key => this.model.move_query_cursor(key == "right"),
+                            }
+                        }
                         "down" | "right" | "up" | "left" => {
                             let forward = matches!(event.keystroke.key.as_str(), "down" | "right");
                             this.model.move_focus(if forward { 1 } else { -1 });
@@ -1995,11 +2103,11 @@ impl StartView {
                             this.model.query_selected_all = !this.model.query.is_empty();
                         }
                         "delete" | "backspace" if this.focus.is_focused(window)
-                            && this.model.composition.is_empty()
-                            && (this.model.query_selected_all || event.keystroke.key == "backspace") =>
+                            && this.model.composition.is_empty() =>
                         {
-                            this.model.erase_query_grapheme();
-                            this.schedule_search(cx);
+                            if this.model.erase_query_grapheme(event.keystroke.key == "delete") {
+                                this.schedule_search(cx);
+                            }
                         }
                         _ => return,
                     }
@@ -2027,8 +2135,14 @@ impl StartView {
                     .relative()
                     .hover(move |style| style.bg(rgb(tokens.hover)))
                     .focus_visible(move |style| style.border_2().border_color(rgb(tokens.focus)))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if std::mem::take(&mut this.model.query_selected_all) {
+                    .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                        if this.model.composition_replacement.is_none()
+                            && !event.is_right_click()
+                            && let Some(byte) = event.mouse_position().and_then(|p| this.search_byte_at_point(p))
+                        {
+                            this.model.set_query_cursor(byte);
+                            cx.notify();
+                        } else if std::mem::take(&mut this.model.query_selected_all) {
                             cx.notify();
                         }
                         window.focus(&this.focus, cx);
@@ -2853,12 +2967,8 @@ impl EntityInputHandler for StartView {
         if range.is_none() && text.is_empty() {
             return;
         }
-        let maximum = self.model.query.encode_utf16().count();
-        let range = self
-            .model
-            .take_query_edit_range(range)
-            .unwrap_or(maximum..maximum);
-        replace_utf16(&mut self.model.query, range, text);
+        let range = self.model.take_query_edit_range(range);
+        self.model.replace_query_text(range, text);
         self.schedule_search(cx);
         cx.notify();
     }
@@ -2888,11 +2998,16 @@ impl EntityInputHandler for StartView {
 
     fn character_index_for_point(
         &mut self,
-        _point: gpui::Point<Pixels>,
+        point: gpui::Point<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.search_cursor_utf16())
+        let Some(byte) = self.search_byte_at_point(point) else {
+            return Some(self.search_cursor_utf16());
+        };
+        let text = self.model.displayed_query();
+        let byte = text.floor_char_boundary(byte);
+        Some(text[..byte].encode_utf16().count())
     }
 }
 
@@ -2925,18 +3040,18 @@ mod tests {
         model.commit_query("中文👩‍💻");
         model.query_selected_all = true;
         assert_eq!(model.selected_query_range(), Some(0..7));
-        let range = model.take_query_edit_range(None).unwrap();
+        let range = model.take_query_edit_range(None);
         assert!(model.selected_query_range().is_none());
         replace_utf16(&mut model.query, range, "=2+3");
         assert_eq!(model.query, "=2+3");
 
         model.commit_query("中文e\u{301}👩‍💻");
-        model.erase_query_grapheme();
+        assert!(model.erase_query_grapheme(false));
         assert_eq!(model.query, "中文e\u{301}");
-        model.erase_query_grapheme();
+        assert!(model.erase_query_grapheme(false));
         assert_eq!(model.query, "中文");
         model.query_selected_all = true;
-        model.erase_query_grapheme();
+        assert!(model.erase_query_grapheme(false));
         assert!(model.query.is_empty());
         assert!(model.selected_query_range().is_none());
     }
@@ -3059,6 +3174,27 @@ mod tests {
     }
 
     #[test]
+    fn query_caret_edits_complete_graphemes_and_survives_search_updates() {
+        let mut start = StartModel::default();
+        start.commit_query("甲e\u{301}👩‍💻乙");
+        start.move_query_cursor(false);
+        start.move_query_cursor(false);
+        assert_eq!(&start.query[..start.query_cursor()], "甲e\u{301}");
+        assert!(start.erase_query_grapheme(true));
+        assert_eq!(start.query, "甲e\u{301}乙");
+
+        let range = start.take_query_edit_range(None);
+        start.replace_query_text(range, "新");
+        start.schedule_query(Instant::now());
+        assert_eq!(start.query, "甲e\u{301}新乙");
+        assert_eq!(&start.query[..start.query_cursor()], "甲e\u{301}新");
+        assert!(start.erase_query_grapheme(false));
+        assert!(start.erase_query_grapheme(false));
+        assert_eq!(start.query, "甲乙");
+        assert_eq!(&start.query[..start.query_cursor()], "甲");
+    }
+
+    #[test]
     fn ime_cancellation_keeps_the_selected_query_until_commit() {
         let mut start = StartModel::default();
         start.open();
@@ -3092,6 +3228,9 @@ mod tests {
         assert_eq!(start.marked_query_range(), Some(1..3));
         assert!(start.finish_query_composition(None));
         assert_eq!(start.query, "前輸入後");
+        assert_eq!(&start.query[..start.query_cursor()], "前輸入");
+        start.mark_query_text(None, "法");
+        assert_eq!(start.displayed_query(), "前輸入法後");
     }
 
     #[test]

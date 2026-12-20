@@ -447,13 +447,26 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
         }
     }
 
-    public void PressStartBackspace()
+    public void PressStartBackspace() { PressStartEditingKey(0x08); }
+
+    public void PressStartEditingKey(int virtualKey)
     {
         const uint KeyDown = 0x0100, KeyUp = 0x0101;
-        var backspace = new IntPtr(0x08);
+        int scanCode = virtualKey switch
+        {
+            0x08 => 0x0E, // Backspace
+            0x23 => 0x4F, // End
+            0x24 => 0x47, // Home
+            0x25 => 0x4B, // Left
+            0x27 => 0x4D, // Right
+            0x2E => 0x53, // Delete
+            _ => throw new ArgumentOutOfRangeException(nameof(virtualKey)),
+        };
+        int keyData = 1 | (scanCode << 16) | (virtualKey == 0x08 ? 0 : (1 << 24));
+        var key = new IntPtr(virtualKey);
         IntPtr window = StartMenuHandle();
-        if (!PostMessage(window, KeyDown, backspace, new IntPtr(0x000E0001)) ||
-            !PostMessage(window, KeyUp, backspace, new IntPtr(unchecked((int)0xC00E0001))))
+        if (!PostMessage(window, KeyDown, key, new IntPtr(keyData)) ||
+            !PostMessage(window, KeyUp, key, new IntPtr(keyData | unchecked((int)0xC0000000))))
             throw new Win32Exception();
     }
 

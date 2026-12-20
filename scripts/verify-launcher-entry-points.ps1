@@ -54,7 +54,7 @@ function Has-Calculation([string]$Result) {
     return $false
 }
 
-$preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), 16000, $environment)
+$preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), 22000, $environment)
 try {
     Wait-For { Test-Trace ' taskbar:owned-surfaces:1$' } 'The private taskbar was not ready.'
     [void]$preview.ClickStart()
@@ -79,7 +79,31 @@ try {
     Wait-For { !(Has-Calculation '81') } 'The combining character did not change the query.'
     $preview.PressStartBackspace()
     Wait-For { Has-Calculation '81' } 'One Backspace did not remove the complete combining character.'
-    if (!$preview.WaitForExit(18000) -or $preview.ExitCode -ne 0) {
+
+    $preview.PressStartEditingKey(0x25) # Left
+    $preview.TypeStartText('2')
+    Wait-For { Has-Calculation '261' } 'Left did not move the caret before the last digit.'
+    $preview.PressStartEditingKey(0x24) # Home
+    $preview.PressStartEditingKey(0x27) # Right
+    $preview.PressStartEditingKey(0x2E) # Delete
+    $preview.TypeStartText('2')
+    Wait-For { Has-Calculation '58' } 'Home, Right and Delete did not preserve the rest of the query.'
+    $preview.PressStartEditingKey(0x23) # End
+    $preview.PressStartBackspace()
+    Wait-For { Has-Calculation '4' } 'End did not move the caret after the last digit.'
+
+    $preview.PressStartEditingKey(0x24) # Home
+    $startElement = [Windows.Automation.AutomationElement]::FromHandle($preview.StartMenuHandle())
+    $editType = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Edit)
+    $edit = $startElement.FindFirst([Windows.Automation.TreeScope]::Descendants, $editType)
+    if ($null -eq $edit) { throw "The search field was not available through UI Automation. See $trace." }
+    $bounds = $edit.Current.BoundingRectangle
+    $preview.ClickStartMenuAt([int]($bounds.Left + $bounds.Width / 2), [int]($bounds.Top + $bounds.Height / 2), $false)
+    $preview.TypeStartText('3')
+    Wait-For { Has-Calculation '46' } 'Clicking beyond the query did not place the caret at the end.'
+
+    if (!$preview.WaitForExit(24000) -or $preview.ExitCode -ne 0) {
         throw "The private preview did not exit normally. See $trace."
     }
 } finally {
@@ -91,5 +115,9 @@ try {
     preservedSearchCalculation = 14
     freshSearchCalculation = 81
     calculationAfterGraphemeBackspace = 81
+    calculationAfterLeftAndInsert = 261
+    calculationAfterHomeRightAndDelete = 58
+    calculationAfterEndAndBackspace = 4
+    calculationAfterClickAndInsert = 46
     trace = $trace
 } | ConvertTo-Json | Tee-Object -FilePath (Join-Path $root 'results.json')
