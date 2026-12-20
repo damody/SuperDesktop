@@ -371,6 +371,11 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
 
     public bool ChangeTrayIcon(TaskWindow fixture, int expectedHostPid, bool add)
     {
+        return ChangeTrayIcon(fixture, expectedHostPid, add, 1);
+    }
+
+    public bool ChangeTrayIcon(TaskWindow fixture, int expectedHostPid, bool add, uint iconId)
+    {
         bool accepted = false;
         Exception failure = null;
         var worker = new Thread(() =>
@@ -385,7 +390,7 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
                 {
                     Size = (uint)Marshal.SizeOf<NotifyIconData>(),
                     Window = fixture.Handle,
-                    IconId = 1,
+                    IconId = iconId,
                     Flags = 7, // NIF_MESSAGE | NIF_ICON | NIF_TIP
                     CallbackMessage = 0x8025,
                     Icon = LoadIcon(IntPtr.Zero, new IntPtr(32512)), // Shared application icon.

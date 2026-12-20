@@ -11,9 +11,9 @@ use platform_win::common::windows_notification_events::{
 use shell_provider_protocol::{
     IconKey, MAX_TEXT_BYTES, NotificationEvent, NotificationEventKind, NotificationHostHealth,
     NotificationHostResponse, NotificationIcon, NotificationMutation, NotificationSnapshot,
-    NotifyIconCompatibilityTerminal, NotifyIconIdentity, NotifyIconTerminalKind, OwnedNotification,
-    OwnedNotificationContent, RegisteredIcon, Validate, WindowsNotificationAccess,
-    WindowsNotificationChange, WindowsNotificationEventStatus,
+    NotifyIconClientIdentity, NotifyIconCompatibilityTerminal, NotifyIconIdentity,
+    NotifyIconTerminalKind, OwnedNotification, OwnedNotificationContent, RegisteredIcon, Validate,
+    WindowsNotificationAccess, WindowsNotificationChange, WindowsNotificationEventStatus,
 };
 
 pub const MAX_CLIENTS: usize = 64;
@@ -57,7 +57,9 @@ impl NativeCompatibilityRegistry {
             windows_events_enabled: true,
             ..Self::default()
         };
-        match WindowsNotificationEventSource::new_with_access_request(request_access) {
+        let source = WindowsNotificationEventSource::new_with_access_request(request_access);
+        result.last_windows_reconcile = Some(Instant::now());
+        match source {
             Ok(source) => {
                 result.registry.windows_events = source.access_status();
                 result.windows_events = Some(source);
@@ -138,7 +140,10 @@ impl NativeCompatibilityRegistry {
         let Some(source) = self.windows_events.as_ref() else {
             return;
         };
-        if !force && !due && !source.take_dirty() {
+        // Consume the pending change before taking a snapshot, including on a
+        // periodic refresh. A change arriving during the snapshot stays pending.
+        let dirty = source.take_dirty();
+        if !force && !due && !dirty {
             return;
         }
         self.last_windows_reconcile = Some(Instant::now());
@@ -229,21 +234,38 @@ impl NativeCompatibilityRegistry {
     }
 
     pub fn reconcile_dead_clients(&mut self) -> usize {
-        let dead = self
-            .native
-            .iter()
-            .filter_map(|(key, icon)| {
-                platform_win::common::notify_icon_compat::validate_window_owner(
-                    icon.client.window_identity as isize,
-                    icon.client.process_id,
-                    icon.client.session_id,
-                )
-                .is_err()
-                .then_some(key.client_id.clone())
-            })
-            .collect::<BTreeSet<_>>();
+        self.reconcile_dead_clients_with(|client| {
+            platform_win::common::notify_icon_compat::validate_window_owner(
+                client.window_identity as isize,
+                client.process_id,
+                client.session_id,
+            )
+            .is_ok()
+        })
+    }
+
+    fn reconcile_dead_clients_with(
+        &mut self,
+        mut owner_is_alive: impl FnMut(&NotifyIconClientIdentity) -> bool,
+    ) -> usize {
+        // IconKey sorts by client first. All icons for a native client share
+        // the same session, process and owner window.
+        let mut previous_client = None;
+        let mut dead = BTreeSet::new();
+        for (key, icon) in &self.native {
+            let client_id = key.client_id.as_str();
+            if previous_client == Some(client_id) {
+                continue;
+            }
+            previous_client = Some(client_id);
+            if !owner_is_alive(&icon.client) {
+                dead.insert(key.client_id.clone());
+            }
+        }
+        if !dead.is_empty() {
+            self.native.retain(|key, _| !dead.contains(&key.client_id));
+        }
         for client_id in &dead {
-            self.native.retain(|key, _| key.client_id != *client_id);
             let _ = self.registry.apply(NotificationMutation::Disconnect {
                 client_id: client_id.clone(),
             });
@@ -873,6 +895,62 @@ mod tests {
             },
             always_visible: false,
         }
+    }
+
+    #[test]
+    fn native_owner_is_checked_once_per_client_and_all_dead_icons_are_removed() {
+        use shell_provider_protocol::{
+            NotifyIconCallbackRoute, NotifyIconLayoutVersion, OwnedNotifyIcon,
+        };
+
+        let mut compatibility = NativeCompatibilityRegistry::default();
+        for (window, count) in [(10, 64), (20, 32)] {
+            let client_id = format!("native:1:2:{window}");
+            compatibility.registry.apply(NotificationMutation::RegisterClient {
+                client_id: client_id.clone(),
+            });
+            for numeric_id in 1..=count {
+                let key = IconKey {
+                    client_id: client_id.clone(),
+                    icon_id: numeric_id,
+                };
+                let icon = OwnedNotifyIcon {
+                    client: NotifyIconClientIdentity {
+                        process_id: 2,
+                        session_id: 1,
+                        window_identity: window,
+                    },
+                    identity: NotifyIconIdentity { numeric_id, guid: None },
+                    callback: NotifyIconCallbackRoute {
+                        message_id: 0x500,
+                        negotiated_version: NotifyIconLayoutVersion::V4,
+                    },
+                    tooltip: "Fixture".into(),
+                    visible: true,
+                    pixels: None,
+                    notification: None,
+                    generation: 1,
+                };
+                compatibility.registry.apply(NotificationMutation::Add {
+                    icon: registered_icon(&key, &icon),
+                });
+                compatibility.native.insert(key, icon);
+            }
+        }
+        assert_eq!(compatibility.registry.snapshot().icons.len(), 96);
+        let mut checked = Vec::new();
+        assert_eq!(
+            compatibility.reconcile_dead_clients_with(|client| {
+                checked.push(client.window_identity);
+                client.window_identity == 20
+            }),
+            1
+        );
+        assert_eq!(checked, [10, 20]);
+        assert_eq!(compatibility.native.len(), 32);
+        assert_eq!(compatibility.registry.snapshot().icons.len(), 32);
+        assert!(!compatibility.registry.clients.contains("native:1:2:10"));
+        assert!(compatibility.registry.clients.contains("native:1:2:20"));
     }
 
     #[test]

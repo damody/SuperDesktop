@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$Executable,
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-notification-reconnect-' + [Guid]::NewGuid().ToString('N'))),
-    [switch]$RequireConditionalSnapshots
+    [switch]$RequireConditionalSnapshots,
+    [switch]$VerifyOwnerCleanup
 )
 
 Set-StrictMode -Version Latest
@@ -98,6 +99,41 @@ try {
     if ($reconnectMs -lt 0) { throw "The reconnection trace predates the host stop. See $trace." }
     Set-TestIcon $restarted.ProcessId $true
     Set-TestIcon $restarted.ProcessId $false
+    $ownerCleanupMs = $null
+    if ($VerifyOwnerCleanup) {
+        $survivor = $preview.CreateTaskWindow()
+        try {
+            if (!$preview.ChangeTrayIcon($survivor, $restarted.ProcessId, $true)) {
+                throw 'The private host did not accept the surviving icon.'
+            }
+            foreach ($iconId in 1..24) {
+                if (!$preview.ChangeTrayIcon($fixture, $restarted.ProcessId, $true, $iconId)) {
+                    throw "The private host did not accept icon $iconId."
+                }
+            }
+            if (!(Wait-For { Select-String -LiteralPath $transport -Pattern '^snapshot-icons=25$' -Quiet } 2500)) {
+                throw "The host did not publish all fixture icons. See $transport."
+            }
+            $beforeClose = @(Get-Content -LiteralPath $transport).Count
+            $cleanupClock = [Diagnostics.Stopwatch]::StartNew()
+            $fixture.Dispose()
+            $fixture = $null
+            if (!(Wait-For {
+                @(Get-Content -LiteralPath $transport | Select-Object -Skip $beforeClose) -contains 'snapshot-icons=1'
+            } 2000)) {
+                throw "The host did not discard only the departed owner's icons. See $transport."
+            }
+            $ownerCleanupMs = $cleanupClock.ElapsedMilliseconds
+            $beforeSurvivorRemoval = @(Get-Content -LiteralPath $transport).Count
+            if (!$preview.ChangeTrayIcon($survivor, $restarted.ProcessId, $false) -or !(Wait-For {
+                @(Get-Content -LiteralPath $transport | Select-Object -Skip $beforeSurvivorRemoval) -contains 'snapshot-icons=0'
+            } 2000)) {
+                throw "The remaining icon did not belong to the surviving window. See $transport."
+            }
+        } finally {
+            $survivor.Dispose()
+        }
+    }
     if (!$preview.WaitForExit(21000) -or $preview.ExitCode -ne 0) {
         throw "The private preview did not exit normally. See $trace."
     }
@@ -108,6 +144,7 @@ try {
         trayReconciliations = Count-Trace ' notification:snapshot-reconciled$'
         idleFullSnapshots = $idleFull
         idleUnchangedReplies = $idleUnchanged
+        ownerCleanupMs = $ownerCleanupMs
         trace = $trace
     } | ConvertTo-Json
 } finally {
