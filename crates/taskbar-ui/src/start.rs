@@ -430,6 +430,7 @@ impl StartModel {
         // Categories can use the available apps while pins and history wait
         // for the complete catalogue.
         let mut catalog = std::mem::take(&mut self.all_apps);
+        catalog.retain(|item| !item.id.starts_with("packaged:"));
         catalog.extend(packaged.iter().cloned());
         self.set_application_catalog(catalog);
         if !self.query.trim().is_empty() || self.page != StartPage::Home {
@@ -1372,16 +1373,20 @@ impl StartView {
         on_ready: impl FnOnce() + 'static,
         cx: &mut Context<Self>,
     ) {
-        // Saved paths absent from the cache still need background resolution.
-        if !self.classic_catalog_ready
-            && let Some(catalog) = self.search.cached_home_catalog()
-            && snapshot.items_available(&catalog)
-        {
-            Self::apply_catalog(&mut self.model, catalog, &snapshot);
-            self.classic_catalog_ready = true;
-            on_ready();
-            return;
-        }
+        let has_cached_catalog = if let Some(catalog) = self.search.cached_home_catalog() {
+            // Keep the previous entries visible while refreshing an expired catalog
+            // or resolving saved paths that are missing from the cached sources.
+            let ready = catalog.fresh && snapshot.items_available(&catalog.items);
+            Self::apply_catalog(&mut self.model, catalog.items, &snapshot);
+            if ready {
+                self.classic_catalog_ready = true;
+                on_ready();
+                return;
+            }
+            true
+        } else {
+            false
+        };
         self.pending_catalog = Some(snapshot.clone());
         let search = self.search.clone();
         let executor = cx.background_executor().clone();
@@ -1401,10 +1406,10 @@ impl StartView {
                 }
                 catalog
             });
-            let (catalog, remaining_packages) = match select(classic, packaged).await {
+            let (mut catalog, remaining_packages) = match select(classic, packaged).await {
                 Either::Left((catalog, remaining)) => (catalog, Some(remaining)),
                 Either::Right((packaged, remaining)) => {
-                    if !packaged.is_empty() {
+                    if has_cached_catalog || !packaged.is_empty() {
                         this.update(cx, |this, cx| {
                             this.capture_catalog_scroll_anchor();
                             this.model.show_available_packaged_apps(&packaged);
@@ -1421,6 +1426,13 @@ impl StartView {
                 let focused_id = this.model.focused_result().map(|result| result.id);
                 this.capture_catalog_scroll_anchor();
                 if let Some(snapshot) = &this.pending_catalog {
+                    if remaining_packages.is_some() && has_cached_catalog {
+                        catalog.extend(
+                            this.model.all_apps.iter()
+                                .filter(|item| item.id.starts_with("packaged:"))
+                                .cloned(),
+                        );
+                    }
                     Self::apply_catalog(&mut this.model, catalog, snapshot);
                 }
                 this.classic_catalog_ready = true;
@@ -1442,11 +1454,12 @@ impl StartView {
                 let Some(snapshot) = this.pending_catalog.take() else {
                     return;
                 };
-                if !packaged.is_empty() {
+                if has_cached_catalog || !packaged.is_empty() {
                     let focused_id = this.model.focused_result().map(|result| result.id);
                     this.capture_catalog_scroll_anchor();
                     this.model.add_late_packaged_matches(&packaged);
                     let mut catalog = std::mem::take(&mut this.model.all_apps);
+                    catalog.retain(|item| !item.id.starts_with("packaged:"));
                     catalog.extend(packaged);
                     Self::apply_catalog(&mut this.model, catalog, &snapshot);
                     if !this.model.query.trim().is_empty() || this.model.page != StartPage::Home {
@@ -3623,6 +3636,21 @@ mod tests {
         assert_eq!(model.results()[0].id, classic.id);
         assert_eq!(model.focused_result(), Some(calculator.clone()));
         assert_eq!(model.results().iter().filter(|item| item.id == calculator.id).count(), 1);
+    }
+
+    #[test]
+    fn refreshing_packaged_apps_replaces_the_previous_package_entries() {
+        let mut model = StartModel::default();
+        model.open();
+        let classic = result("classic", "Desktop application");
+        let previous = result("packaged:fixture!app", "Previous title");
+        let updated = result(&previous.id, "Updated title");
+        model.set_application_catalog(vec![classic.clone(), previous]);
+
+        model.show_available_packaged_apps(&[updated.clone()]);
+        assert_eq!(model.all_apps, [classic.clone(), updated]);
+        model.show_available_packaged_apps(&[]);
+        assert_eq!(model.all_apps, [classic]);
     }
 
     #[test]

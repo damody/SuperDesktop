@@ -5935,6 +5935,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                     "start:first-draw-icons:{}",
                                                     view.ready_icon_count()
                                                 ));
+                                                trace_action(&format!(
+                                                    "start:first-draw-items:{}",
+                                                    view.search_results().len()
+                                                ));
                                             }
                                         }
                                         *start_window_for_taskbar.borrow_mut() = Some(handle);

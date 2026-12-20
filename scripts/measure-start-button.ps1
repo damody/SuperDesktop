@@ -9,7 +9,8 @@ param(
     [int]$IdleWarmupMilliseconds = 0,
     [switch]$RequireWarmCatalog,
     [switch]$IconFixture,
-    [switch]$RequireWarmIcons
+    [switch]$RequireWarmIcons,
+    [switch]$VerifyExpiredCatalog
 )
 
 Set-StrictMode -Version Latest
@@ -22,7 +23,8 @@ $settings = @{
     schema_version = 1
     taskbar = @{ edge = $TaskbarEdge; alignment = 'left'; all_monitors = $false; keep_windows_desktop_in_preview = $true }
 }
-if ($IconFixture -or $RequireWarmIcons) {
+$withIconFixture = $IconFixture -or $RequireWarmIcons -or $VerifyExpiredCatalog
+if ($withIconFixture) {
     $programs = (New-Item -ItemType Directory -Path (Join-Path $runDirectory 'Microsoft/Windows/Start Menu/Programs')).FullName
     $shortcut = Join-Path $programs 'Fixture icon.lnk'
     $shell = New-Object -ComObject WScript.Shell
@@ -48,7 +50,7 @@ $environment.Add('LOCALAPPDATA', $runDirectory)
 $environment.Add('SUPERDESKTOP_VERIFICATION_SURFACE', $null)
 $environment.Add('SUPERDESKTOP_VERIFICATION_STATE_MATRIX', $null)
 $environment.Add('SUPERDESKTOP_ACTION_TRACE', $trace)
-if ($IconFixture -or $RequireWarmIcons) {
+if ($withIconFixture) {
     $environment.Add('APPDATA', $runDirectory)
     $environment.Add('ProgramData', $runDirectory)
 }
@@ -65,7 +67,8 @@ function Wait-TraceEvents([string]$Pattern, [int]$Count, [int]$TimeoutMs = 3000)
 }
 
 $samples = [Collections.Generic.List[object]]::new()
-$preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), 30000, $environment)
+$duration = if ($VerifyExpiredCatalog) { 50000 } else { 30000 }
+$preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), $duration, $environment)
 try {
     [void](Wait-TraceEvents ' taskbar:owned-surfaces:1$' 1 5000)
     if ($IdleWarmupMilliseconds -gt 0 -and $preview.WaitForExit($IdleWarmupMilliseconds)) {
@@ -84,11 +87,17 @@ try {
             releaseToCatalogMs = [long]$ready.Matches[0].Groups[1].Value - $clickedAt
             catalogReadyBeforeFirstDraw = $ready.LineNumber -lt $draws[$index - 1].LineNumber
         })
-        if ($index -eq 1 -and ($IconFixture -or $RequireWarmIcons)) {
+        if ($index -eq 1 -and $withIconFixture) {
             Start-Sleep -Milliseconds 1000
         }
         [void]$preview.ClickStart()
         [void](Wait-TraceEvents ' start:closed$' $index)
+        if ($index -eq 1 -and $VerifyExpiredCatalog) {
+            Remove-Item -LiteralPath $shortcut
+            if ($preview.WaitForExit(32000)) {
+                throw "Private preview exited before the catalog expired. See $trace."
+            }
+        }
         Start-Sleep -Milliseconds 175
     }
     if (!$preview.WaitForExit(31000) -or $preview.ExitCode -ne 0) {
@@ -112,6 +121,12 @@ $iconCounts = @($all | Select-String -Pattern ' start:first-draw-icons:(\d+)$' |
 $warmPaintsWithIcons = if ($iconCounts.Count -eq 10) {
     @($iconCounts[1..9] | Where-Object { $_ -gt 0 }).Count
 }
+$homeItemCounts = @($all | Select-String -Pattern ' start:first-draw-items:(\d+)$' |
+    ForEach-Object { [int]$_.Matches[0].Groups[1].Value })
+if ($VerifyExpiredCatalog -and ($homeItemCounts.Count -ne 10 -or $homeItemCounts[1] -ne 1 -or
+    $samples[1].catalogReadyBeforeFirstDraw -or $homeItemCounts[2] -ne 0)) {
+    throw "Expected the expired item on the first draw and its removal after the refresh. See $trace."
+}
 if ($RequireWarmIcons -and (!$warmPaintsWithIcons -or $iconCounts[0] -ne 0)) {
     throw "The icon fixture did not show a cold-to-warm first draw transition. See $trace."
 }
@@ -124,6 +139,7 @@ $result = [ordered]@{
     warmMaximumMs = $warm[-1]
     warmCatalogBeforeDraw = $catalogBeforeDraw
     firstDrawIcons = $iconCounts
+    firstDrawHomeItems = $homeItemCounts
     warmFirstDrawsWithIcons = $warmPaintsWithIcons
     samples = $samples.ToArray()
     trace = $trace

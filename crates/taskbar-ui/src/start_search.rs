@@ -38,6 +38,11 @@ type IndexedPaths = dyn Fn(&str, Instant, &AtomicBool) -> Vec<std::path::PathBuf
 type ApplicationCatalog = Option<(Instant, Vec<SearchResult>)>;
 type ApplicationIcon = Option<Arc<RenderImage>>;
 
+pub(crate) struct CachedHomeCatalog {
+    pub items: Vec<SearchResult>,
+    pub fresh: bool,
+}
+
 #[derive(Default)]
 struct ApplicationIcons(BTreeMap<String, (Instant, ApplicationIcon)>);
 
@@ -71,6 +76,8 @@ impl ApplicationIcons {
 pub struct StartSearch {
     applications: Arc<Mutex<ApplicationCatalog>>,
     packaged: Arc<Mutex<ApplicationCatalog>>,
+    application_scan: Arc<Mutex<()>>,
+    packaged_scan: Arc<Mutex<()>>,
     application_icons: Arc<Mutex<ApplicationIcons>>,
     files: Arc<Mutex<()>>,
     explicit_paths: Arc<Mutex<()>>,
@@ -118,15 +125,17 @@ impl StartSearch {
         }
     }
 
-    pub(crate) fn cached_home_catalog(&self) -> Option<Vec<SearchResult>> {
+    pub(crate) fn cached_home_catalog(&self) -> Option<CachedHomeCatalog> {
         // The Start button must remain responsive if either source is refreshing.
         let applications = self.applications.try_lock()?;
         let packaged = self.packaged.try_lock()?;
-        let applications = fresh_application_catalog(&applications)?;
-        let packaged = fresh_application_catalog(&packaged)?;
-        let mut catalog = self.settings_catalog();
-        catalog.extend(applications.iter().chain(packaged).cloned());
-        Some(catalog)
+        let (application_time, applications) = applications.as_ref()?;
+        let (package_time, packaged) = packaged.as_ref()?;
+        let fresh = application_time.elapsed() < APPLICATION_CATALOG_LIFETIME
+            && package_time.elapsed() < APPLICATION_CATALOG_LIFETIME;
+        let mut items = self.settings_catalog();
+        items.extend(applications.iter().chain(packaged).cloned());
+        Some(CachedHomeCatalog { items, fresh })
     }
 
     fn can_query_index(&self, query: &SearchQuery) -> bool {
@@ -358,22 +367,22 @@ impl StartSearch {
     }
 
     pub(crate) async fn application_catalog(&self) -> Vec<SearchResult> {
-        let mut catalog = self.applications.lock().await;
-        if let Some(apps) = fresh_application_catalog(&catalog) {
+        let _scan = self.application_scan.lock().await;
+        if let Some(apps) = fresh_application_catalog(&*self.applications.lock().await) {
             return apps.to_vec();
         }
         let apps = discover_applications(&default_application_roots(), APPLICATION_CATALOG_LIMIT);
-        *catalog = Some((Instant::now(), apps.clone()));
+        *self.applications.lock().await = Some((Instant::now(), apps.clone()));
         apps
     }
 
     pub(crate) async fn packaged_catalog(&self) -> Vec<SearchResult> {
-        let mut catalog = self.packaged.lock().await;
-        if let Some(apps) = fresh_application_catalog(&catalog) {
+        let _scan = self.packaged_scan.lock().await;
+        if let Some(apps) = fresh_application_catalog(&*self.packaged.lock().await) {
             return apps.to_vec();
         }
         let apps = packaged_applications();
-        *catalog = Some((Instant::now(), apps.clone()));
+        *self.packaged.lock().await = Some((Instant::now(), apps.clone()));
         apps
     }
 
@@ -394,6 +403,7 @@ impl StartSearch {
             };
         }
         let applications = Arc::clone(&self.applications);
+        let application_scan = Arc::clone(&self.application_scan);
         let files = Arc::clone(&self.files);
         let explicit_paths = Arc::clone(&self.explicit_paths);
         let generation = query.generation;
@@ -414,11 +424,11 @@ impl StartSearch {
             let results = match provider {
                 SearchProvider::Applications => {
                     // The menu and application searches share a single directory scan.
-                    let catalog = applications.lock().await;
+                    let _scan = application_scan.lock().await;
                     if state() == SearchProviderState::Complete {
-                        fresh_application_catalog(&catalog)
-                            .and_then(|apps| cached_application_results(&query, apps))
-                            .unwrap_or_else(scan)
+                        let cached = fresh_application_catalog(&*applications.lock().await)
+                            .and_then(|apps| cached_application_results(&query, apps));
+                        cached.unwrap_or_else(scan)
                     } else {
                         Vec::new()
                     }
@@ -618,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn home_catalog_reuses_both_fresh_sources_without_waiting_for_a_lock() {
+    fn home_catalog_reuses_previous_sources_after_expiry_without_waiting_for_a_lock() {
         let search = StartSearch::default();
         let classic = settings_catalog().remove(0);
         let mut packaged = classic.clone();
@@ -630,10 +640,16 @@ mod tests {
         drop(applications);
         let mut expected = search.settings_catalog();
         expected.extend([classic, packaged]);
-        assert_eq!(search.cached_home_catalog(), Some(expected));
+        let cached = search.cached_home_catalog().unwrap();
+        assert!(cached.fresh);
+        assert_eq!(cached.items, expected);
         search.packaged.try_lock().unwrap().as_mut().unwrap().0 =
             Instant::now() - APPLICATION_CATALOG_LIFETIME;
-        assert!(search.cached_home_catalog().is_none());
+        let _application_refresh = search.application_scan.try_lock().unwrap();
+        let _packaged_refresh = search.packaged_scan.try_lock().unwrap();
+        let expired = search.cached_home_catalog().unwrap();
+        assert!(!expired.fresh);
+        assert_eq!(expired.items, expected);
     }
 
     #[test]
