@@ -8270,6 +8270,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                         let available = view.notification_area.provider_available();
                                                         if available {
                                                             view.notification_area.provider_unavailable();
+                                                            trace_action("notification:snapshot-lost");
                                                         }
                                                         available
                                                     }
