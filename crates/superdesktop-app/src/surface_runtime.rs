@@ -344,14 +344,29 @@ struct ProductionTransferSnapshot {
     refresh_pending: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct ProductionTransferRuntime {
     active: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     snapshot: Arc<Mutex<ProductionTransferSnapshot>>,
+    changed: async_channel::Sender<()>,
 }
 
 impl ProductionTransferRuntime {
+    fn channel() -> (Self, async_channel::Receiver<()>) {
+        // A single pending signal represents all changes in the shared snapshot.
+        let (changed, receiver) = async_channel::bounded(1);
+        (
+            Self {
+                active: Arc::new(AtomicBool::new(false)),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                snapshot: Arc::new(Mutex::new(ProductionTransferSnapshot::default())),
+                changed,
+            },
+            receiver,
+        )
+    }
+
     fn start(&self, requests: Vec<(DesktopOperationRequest, Vec<PathBuf>, String)>) -> bool {
         if requests.is_empty() {
             return false;
@@ -367,6 +382,7 @@ impl ProductionTransferRuntime {
                     .extend(requests.into_iter().map(|(request, _, _)| {
                         (request.correlation_id, DesktopOperationTerminal::Failed)
                     }));
+                let _ = self.changed.try_send(());
             }
             return false;
         }
@@ -382,25 +398,31 @@ impl ProductionTransferRuntime {
                 .iter()
                 .map(|(request, _, _)| request.correlation_id)
                 .collect();
-            snapshot.refresh_pending = false;
         }
+        let _ = self.changed.try_send(());
         let active = Arc::clone(&self.active);
         let cancelled = Arc::clone(&self.cancelled);
         let snapshot = Arc::clone(&self.snapshot);
+        let changed = self.changed.clone();
         std::thread::spawn(move || {
             let mut requests = requests.into_iter();
             while let Some((request, roots, label)) = requests.next() {
                 let progress = Arc::clone(&snapshot);
                 let cancel = Arc::clone(&cancelled);
+                let progress_changed = changed.clone();
+                let mut next_progress = Instant::now();
                 let terminal =
                     execute_desktop_operation(&request, &roots, move |completed, total| {
-                        if let Ok(mut current) = progress.lock() {
+                        let now = Instant::now();
+                        if now >= next_progress && let Ok(mut current) = progress.lock() {
+                            next_progress = now + Duration::from_millis(50);
                             current.status = Some(DesktopTransferStatus {
                                 label: label.clone(),
                                 completed_bytes: completed,
                                 total_bytes: total,
                                 cancellable: true,
                             });
+                            let _ = progress_changed.try_send(());
                         }
                         !cancel.load(Ordering::Acquire)
                     });
@@ -422,6 +444,7 @@ impl ProductionTransferRuntime {
                     }
                     break;
                 }
+                let _ = changed.try_send(());
             }
             if let Ok(mut current) = snapshot.lock() {
                 current.status = None;
@@ -429,6 +452,7 @@ impl ProductionTransferRuntime {
                 current.refresh_pending = true;
             }
             active.store(false, Ordering::Release);
+            let _ = changed.try_send(());
         });
         true
     }
@@ -4562,7 +4586,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
         && !hidden_start_verification;
     let desktop_namespace = Rc::new(RefCell::new(DesktopNamespaceRuntime::default()));
     let desktop_operations = Rc::new(RefCell::new(DesktopOperationController::default()));
-    let desktop_transfers = ProductionTransferRuntime::default();
+    let (desktop_transfers, transfer_changes) = ProductionTransferRuntime::channel();
     let provider_client = Rc::new(RefCell::new(ProviderClient::adjacent()?));
     let start_search = taskbar_ui::StartSearch::with_indexed_paths(move |query, deadline, cancelled| {
         let started = Instant::now();
@@ -6923,16 +6947,25 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let transfer_background = cx.background_executor().clone();
                 let transfer_foreground = cx.foreground_executor().clone();
                 let transfer_app = cx.to_async();
-                let transfer_runtime = desktop_transfers.clone();
+                let transfer_snapshot = Arc::clone(&desktop_transfers.snapshot);
                 let transfer_operations = Rc::clone(&desktop_operations);
                 transfer_foreground
                     .spawn(async move {
                         let mut presented_status = None;
+                        let mut retry = false;
                         loop {
-                            transfer_background.timer(Duration::from_millis(50)).await;
+                            if retry {
+                                if transfer_changes.is_closed() {
+                                    break;
+                                }
+                                transfer_background.timer(Duration::from_millis(50)).await;
+                            } else if transfer_changes.recv().await.is_err() {
+                                break;
+                            }
+                            retry = false;
                             let (status, terminals, refresh) = {
-                                let Ok(mut snapshot) = transfer_runtime.snapshot.lock() else {
-                                    continue;
+                                let Ok(mut snapshot) = transfer_snapshot.lock() else {
+                                    break;
                                 };
                                 let terminals = std::mem::take(&mut snapshot.terminals);
                                 let refresh = std::mem::take(&mut snapshot.refresh_pending);
@@ -6960,9 +6993,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             }) {
                                 Ok(()) => presented_status = status,
                                 Err(error) => {
-                                    if refresh && let Ok(mut snapshot) = transfer_runtime.snapshot.lock() {
+                                    if refresh && let Ok(mut snapshot) = transfer_snapshot.lock() {
                                         snapshot.refresh_pending = true;
                                     }
+                                    retry = true;
                                     report_error("desktop:transfer-update", error);
                                 }
                             }
@@ -10584,5 +10618,77 @@ mod live_parity_tests {
         assert_eq!(super::preview_card_width_for_size(1080, 1920, 420.0), 160);
         assert_eq!(super::preview_card_width_for_size(1920, 1080, 264.0), 264);
         assert_eq!(super::preview_card_width_for_size(0, 1080, 420.0), 1);
+    }
+
+    #[test]
+    fn desktop_transfer_wakes_on_completion_and_when_a_busy_request_is_rejected() {
+        use platform_win::common::desktop_operations::CollisionPolicy;
+        use shell_core::CorrelationId;
+        use std::{
+            fs,
+            sync::atomic::Ordering,
+            time::{Duration, Instant},
+        };
+        use super::{
+            DesktopOperation, DesktopOperationRequest, DesktopOperationTerminal,
+            ProductionTransferRuntime, TransferIntent,
+        };
+
+        let root = std::env::temp_dir()
+            .join(format!("superdesktop-transfer-wake-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("來源.txt");
+        let destination = root.join("複製.txt");
+        fs::write(&source, b"isolated transfer").unwrap();
+
+        let (runtime, changes) = ProductionTransferRuntime::channel();
+        assert!(changes.is_empty());
+        let request = DesktopOperationRequest {
+            correlation_id: CorrelationId(1),
+            operation: DesktopOperation::Transfer {
+                source: source.clone(),
+                destination: destination.clone(),
+                intent: TransferIntent::Copy,
+                collision: CollisionPolicy::Fail,
+            },
+        };
+        assert!(runtime.start(vec![(request, vec![root.clone()], "Copy".into())]));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut completed = false;
+        while Instant::now() < deadline {
+            if changes.try_recv().is_ok() {
+                let state = runtime.snapshot.lock().unwrap();
+                if state.refresh_pending {
+                    assert!(state.status.is_none());
+                    assert!(state.active_correlations.is_empty());
+                    assert_eq!(
+                        state.terminals.as_slice(),
+                        [(CorrelationId(1), DesktopOperationTerminal::Succeeded)]
+                    );
+                    completed = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(completed, "the completed transfer did not wake the consumer");
+        assert_eq!(fs::read(&destination).unwrap(), b"isolated transfer");
+        fs::remove_file(&destination).unwrap();
+        fs::remove_file(&source).unwrap();
+        fs::remove_dir(&root).unwrap();
+
+        let (busy, changes) = ProductionTransferRuntime::channel();
+        busy.active.store(true, Ordering::Release);
+        let request = DesktopOperationRequest {
+            correlation_id: CorrelationId(2),
+            operation: DesktopOperation::Refresh,
+        };
+        assert!(!busy.start(vec![(request, Vec::new(), "Busy".into())]));
+        assert!(changes.try_recv().is_ok());
+        assert!(changes.is_empty());
+        assert_eq!(
+            busy.snapshot.lock().unwrap().terminals.as_slice(),
+            [(CorrelationId(2), DesktopOperationTerminal::Failed)]
+        );
     }
 }

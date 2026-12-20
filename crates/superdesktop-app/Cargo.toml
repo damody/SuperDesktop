@@ -14,6 +14,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+async-channel = "2.5.0"
 desktop-ui = { path = "../desktop-ui" }
 explorer-bridge = { path = "../explorer-bridge" }
 explorer-i18n.workspace = true
