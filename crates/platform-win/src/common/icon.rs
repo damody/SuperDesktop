@@ -1,6 +1,6 @@
 //! Native Windows icon lookup with an owned RGBA boundary.
 
-use std::{ffi::c_void, mem::size_of, os::windows::ffi::OsStrExt, path::Path, slice};
+use std::{cell::RefCell, ffi::c_void, mem::size_of, os::windows::ffi::OsStrExt, path::Path, ptr::NonNull, slice};
 
 use shell_provider_protocol::IconData;
 use windows::{
@@ -8,7 +8,7 @@ use windows::{
         Foundation::{HWND, LPARAM, RPC_E_CHANGED_MODE, WPARAM},
         Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
-            DIB_RGB_COLORS, DeleteDC, DeleteObject, HGDIOBJ, SelectObject,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, HBITMAP, HDC, HGDIOBJ, SelectObject,
         },
         Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
         System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
@@ -126,9 +126,22 @@ impl Drop for ShellIconApartment {
     }
 }
 
-/// Retains the calling thread's Shell apartment across a synchronous icon batch.
+thread_local! {
+    static BATCH_ICON_BITMAP: RefCell<Option<Option<IconBitmap>>> = const { RefCell::new(None) };
+}
+
+struct IconBatchBitmap(Option<Option<IconBitmap>>);
+
+impl Drop for IconBatchBitmap {
+    fn drop(&mut self) {
+        drop(BATCH_ICON_BITMAP.with(|bitmap| bitmap.replace(self.0.take())));
+    }
+}
+
+/// Retains the calling thread's Shell apartment and temporary bitmap for a synchronous icon batch.
 pub fn with_shell_icon_apartment<T>(load: impl FnOnce() -> T) -> T {
     let _apartment = ShellIconApartment::enter();
+    let _bitmap = IconBatchBitmap(BATCH_ICON_BITMAP.with(|bitmap| bitmap.replace(Some(None))));
     load()
 }
 
@@ -309,47 +322,82 @@ fn borrowed_window_icon(hwnd: HWND, kind: u32) -> Option<HICON> {
 
 pub(super) fn icon_to_rgba(icon: HICON, edge: u32) -> Option<IconData> {
     let edge = edge.clamp(1, MAX_ICON_EDGE);
-    let byte_len = edge.checked_mul(edge)?.checked_mul(4)? as usize;
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: edge as i32,
-            biHeight: -(edge as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            biSizeImage: byte_len as u32,
-            ..BITMAPINFOHEADER::default()
-        },
-        ..BITMAPINFO::default()
-    };
-
-    // SAFETY: every acquired GDI object is restored/released below before return.
-    unsafe {
-        let dc = CreateCompatibleDC(None);
-        if dc.is_invalid() {
-            return None;
+    if let Some(result) = BATCH_ICON_BITMAP.with(|bitmap| {
+        let mut batch = bitmap.try_borrow_mut().ok()?;
+        let bitmap = batch.as_mut()?;
+        if bitmap.as_ref().is_none_or(|bitmap| bitmap.edge != edge) {
+            *bitmap = IconBitmap::new(edge);
         }
-        let mut bits = std::ptr::null_mut::<c_void>();
-        let bitmap = match CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
-            Ok(bitmap) => bitmap,
-            Err(_) => {
+        Some(bitmap.as_mut()?.draw(icon))
+    }) {
+        return result;
+    }
+    IconBitmap::new(edge)?.draw(icon)
+}
+
+struct IconBitmap {
+    dc: HDC,
+    bitmap: HBITMAP,
+    original_object: HGDIOBJ,
+    bits: NonNull<u8>,
+    edge: u32,
+    byte_len: usize,
+}
+
+impl IconBitmap {
+    fn new(edge: u32) -> Option<Self> {
+        let byte_len = edge.checked_mul(edge)?.checked_mul(4)? as usize;
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: edge as i32,
+                biHeight: -(edge as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                biSizeImage: byte_len as u32,
+                ..BITMAPINFOHEADER::default()
+            },
+            ..BITMAPINFO::default()
+        };
+        // SAFETY: The DC and DIB belong exclusively to this object on the calling thread.
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return None;
+            }
+            let mut bits = std::ptr::null_mut::<c_void>();
+            let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+            else {
+                let _ = DeleteDC(dc);
+                return None;
+            };
+            let Some(bits) = NonNull::new(bits.cast()) else {
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                let _ = DeleteDC(dc);
+                return None;
+            };
+            let original_object = SelectObject(dc, HGDIOBJ(bitmap.0));
+            if original_object.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
                 let _ = DeleteDC(dc);
                 return None;
             }
-        };
-        let old = SelectObject(dc, HGDIOBJ(bitmap.0));
-        let drawn = !old.is_invalid()
-            && !bits.is_null()
-            && DrawIconEx(dc, 0, 0, icon, edge as i32, edge as i32, 0, None, DI_NORMAL).is_ok();
-        let mut rgba = drawn.then(|| slice::from_raw_parts(bits.cast::<u8>(), byte_len).to_vec());
-        if !old.is_invalid() {
-            let _ = SelectObject(dc, old);
+            Some(Self { dc, bitmap, original_object, bits, edge, byte_len })
         }
-        let _ = DeleteObject(HGDIOBJ(bitmap.0));
-        let _ = DeleteDC(dc);
+    }
 
-        let rgba = rgba.as_mut()?;
+    fn draw(&mut self, icon: HICON) -> Option<IconData> {
+        // SAFETY: The DIB is still selected into our private DC. Clear previous
+        // pixels before alpha blending and flush the GDI draw before reading them.
+        let mut rgba = unsafe {
+            self.bits.as_ptr().write_bytes(0, self.byte_len);
+            let drawn = DrawIconEx(self.dc, 0, 0, icon, self.edge as i32, self.edge as i32, 0, None, DI_NORMAL).is_ok();
+            if !GdiFlush().as_bool() || !drawn {
+                return None;
+            }
+            slice::from_raw_parts(self.bits.as_ptr(), self.byte_len).to_vec()
+        };
         for pixel in rgba.chunks_exact_mut(4) {
             pixel.swap(0, 2);
         }
@@ -361,11 +409,22 @@ pub(super) fn icon_to_rgba(icon: HICON, edge: u32) -> Option<IconData> {
             }
         }
         let output = IconData {
-            width: edge,
-            height: edge,
-            rgba: std::mem::take(rgba),
+            width: self.edge,
+            height: self.edge,
+            rgba,
         };
         valid_icon_data(&output).then_some(output)
+    }
+}
+
+impl Drop for IconBitmap {
+    fn drop(&mut self) {
+        // SAFETY: Restore the original object before deleting the DIB and its DC.
+        unsafe {
+            let _ = SelectObject(self.dc, self.original_object);
+            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            let _ = DeleteDC(self.dc);
+        }
     }
 }
 
@@ -385,6 +444,7 @@ mod tests {
     use windows::Win32::{
         System::Console::GetConsoleWindow,
         System::Threading::{GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources},
+        UI::WindowsAndMessaging::{IDI_ERROR, IDI_INFORMATION, LoadIconW},
     };
 
     static ICON_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -431,6 +491,28 @@ mod tests {
         let icon = shell_icon_for_path(&std::env::current_exe().unwrap(), 32).unwrap();
         assert!(valid_icon_data(&icon));
         assert!(icon.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
+    }
+
+    #[test]
+    fn batch_bitmap_reuse_clears_previous_pixels_and_releases_objects() {
+        let _guard = ICON_TEST_LOCK.lock().unwrap();
+        // SAFETY: The system-owned stock icons remain valid for the test.
+        let error = unsafe { LoadIconW(None, IDI_ERROR) }.unwrap();
+        let info = unsafe { LoadIconW(None, IDI_INFORMATION) }.unwrap();
+        let first = icon_to_rgba(error, 32).unwrap();
+        let second = icon_to_rgba(info, 32).unwrap();
+        assert_ne!(first.rgba, second.rgba);
+        let before = unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
+        with_shell_icon_apartment(|| {
+            for _ in 0..8 {
+                assert_eq!(icon_to_rgba(error, 32).unwrap().rgba, first.rgba);
+                assert_eq!(icon_to_rgba(info, 32).unwrap().rgba, second.rgba);
+            }
+            assert_eq!(icon_to_rgba(info, 48).unwrap().width, 48);
+            assert_eq!(icon_to_rgba(error, 32).unwrap().rgba, first.rgba);
+        });
+        let after = unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
+        assert!(after <= before.saturating_add(1), "GDI objects grew from {before} to {after}");
     }
 
     #[test]
