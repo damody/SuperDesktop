@@ -37,6 +37,7 @@ pub enum TaskAction {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AccessibleTask {
     pub stable_id: String,
+    pub pinned_application: Option<String>,
     pub name: String,
     pub icon: Option<IconData>,
     pub role: &'static str,
@@ -168,6 +169,7 @@ impl TaskInteraction {
     ) -> AccessibleTask {
         AccessibleTask {
             stable_id: format!("taskbar:{}", group.application_id),
+            pinned_application: None,
             name: title.into(),
             icon: None,
             role: "button",

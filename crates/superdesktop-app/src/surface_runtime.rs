@@ -1682,6 +1682,21 @@ fn set_taskbar_application_pin(
     }
 }
 
+fn move_taskbar_pin(pins: &mut [String], source: &str, target: &str) -> bool {
+    let Some(source) = pins.iter().position(|pin| pin.eq_ignore_ascii_case(source)) else {
+        return false;
+    };
+    let Some(target) = pins.iter().position(|pin| pin.eq_ignore_ascii_case(target)) else {
+        return false;
+    };
+    match source.cmp(&target) {
+        std::cmp::Ordering::Less => pins[source..=target].rotate_left(1),
+        std::cmp::Ordering::Greater => pins[target..=source].rotate_right(1),
+        std::cmp::Ordering::Equal => return false,
+    }
+    true
+}
+
 fn open_pinned_application(application: &str, executor: &gpui::BackgroundExecutor) {
     use platform_win::common::{
         desktop::{AssociationAdmission, launch_desktop_application},
@@ -2585,6 +2600,9 @@ fn group_task_windows(
     groups.into_iter()
         .take(16)
         .map(|(application, windows)| {
+            let pinned_application = pin_order.iter()
+                .find(|pin| pin.eq_ignore_ascii_case(&application))
+                .cloned();
             let group_size = windows.len();
             let stable_id = if group_size == 0 {
                 format!("{PINNED_TASK_PREFIX}{application}")
@@ -2616,6 +2634,7 @@ fn group_task_windows(
             });
             AccessibleTask {
                 stable_id,
+                pinned_application,
                 name,
                 icon,
                 role: "button",
@@ -2649,6 +2668,7 @@ fn verification_state_tasks() -> Vec<AccessibleTask> {
     .map(
         |(state, active, minimized, attention, group_size, available)| AccessibleTask {
             stable_id: format!("verification-state:{state}"),
+            pinned_application: None,
             name: format!("State {state}"),
             icon: None,
             role: "button",
@@ -5149,6 +5169,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let context_settings_store = Rc::clone(&settings_store);
                 let context_settings_target = Rc::clone(&settings_target);
                 let context_persisted_settings = Rc::clone(&persisted_settings);
+                let pin_order_store = Rc::clone(&settings_store);
+                let pin_order_target = Rc::clone(&settings_target);
+                let pin_order_settings = Rc::clone(&persisted_settings);
                 let (production_taskbar_settings, reduce_motion) = {
                     let settings = persisted_settings.borrow();
                     (settings.taskbar.clone(), settings.accessibility.reduce_motion || force_reduce_motion)
@@ -5429,6 +5452,18 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         alignment: production_taskbar_settings.alignment,
                         locked: production_taskbar_settings.locked,
                         callbacks: Some(TaskbarCallbacks {
+                            reorder_pin: Some(Rc::new(move |source, target| {
+                                let mut next = pin_order_settings.borrow().clone();
+                                if move_taskbar_pin(&mut next.taskbar.pins, source, target) {
+                                    match pin_order_store.borrow_mut().save(&pin_order_target, &next) {
+                                        Ok(saved) => {
+                                            *pin_order_settings.borrow_mut() = saved;
+                                            trace_action("taskbar:pin-order-saved");
+                                        }
+                                        Err(error) => report_error("taskbar:pin-order-save", error),
+                                    }
+                                }
+                            })),
                             start: Rc::new(move |invocation, app| {
                                 guard_ui_action("start", || {
                                 trace_action("start");
@@ -8060,6 +8095,21 @@ mod live_parity_tests {
         assert_eq!(second.len(), 2);
         assert_eq!(second[0].stable_id, closed_id);
         assert_eq!(second[1].stable_id, running_pin_id);
+        assert_eq!(primary[1].pinned_application.as_deref(), Some(running));
+        assert_eq!(second[0].pinned_application.as_deref(), Some(closed));
+    }
+
+    #[test]
+    fn taskbar_pin_drop_moves_to_target_slot_without_losing_other_pins() {
+        let mut pins = ["A.exe", "B.exe", "C.exe", "D.exe"].map(str::to_owned);
+        assert!(super::move_taskbar_pin(&mut pins, "a.EXE", "C.exe"));
+        assert_eq!(pins, ["B.exe", "C.exe", "A.exe", "D.exe"]);
+        assert!(super::move_taskbar_pin(&mut pins, "D.exe", "b.exe"));
+        assert_eq!(pins, ["D.exe", "B.exe", "C.exe", "A.exe"]);
+        assert!(!super::move_taskbar_pin(&mut pins, "B.exe", "missing.exe"));
+        assert!(!super::move_taskbar_pin(&mut pins, "missing.exe", "B.exe"));
+        assert!(!super::move_taskbar_pin(&mut pins, "B.exe", "b.exe"));
+        assert_eq!(pins, ["D.exe", "B.exe", "C.exe", "A.exe"]);
     }
 
     #[test]

@@ -375,20 +375,57 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
     public void ClickStartMenuAt(int screenX, int screenY, bool right)
     {
         IntPtr start = StartMenuHandle();
+        ScreenPoint position = ClientPoint(start, screenX, screenY);
+        PostMouseClick(start, position.X, position.Y, right);
+    }
+
+    private static ScreenPoint ClientPoint(IntPtr window, int screenX, int screenY)
+    {
         var position = new ScreenPoint { X = screenX, Y = screenY };
         IntPtr previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
         try
         {
-            if (!ScreenToClient(start, ref position)) throw new Win32Exception();
+            if (!ScreenToClient(window, ref position)) throw new Win32Exception();
         }
         finally
         {
             if (previous != IntPtr.Zero) SetThreadDpiAwarenessContext(previous);
         }
-        PostMouseClick(start, position.X, position.Y, right);
+        return position;
     }
 
     private long ClickTaskbar(int xDip)
+    {
+        return PostClick(TaskbarHandle(), xDip, 22, false);
+    }
+
+    public void DragTaskbarPinAt(int sourceX, int sourceY, int targetX, int targetY)
+    {
+        IntPtr taskbar = TaskbarHandle();
+        ScreenPoint source = ClientPoint(taskbar, sourceX, sourceY);
+        ScreenPoint target = ClientPoint(taskbar, targetX, targetY);
+        IntPtr Position(int step)
+        {
+            int x = source.X + (target.X - source.X) * step / 8;
+            int y = source.Y + (target.Y - source.Y) * step / 8;
+            return new IntPtr((y << 16) | (x & 0xffff));
+        }
+        const uint MouseMove = 0x0200, LeftDown = 0x0201, LeftUp = 0x0202;
+        if (!PostMessage(taskbar, MouseMove, IntPtr.Zero, Position(0))
+            || !PostMessage(taskbar, LeftDown, new IntPtr(1), Position(0)))
+            throw new Win32Exception();
+        for (int step = 1; step <= 8; step++)
+        {
+            Thread.Sleep(20);
+            if (!PostMessage(taskbar, MouseMove, new IntPtr(1), Position(step)))
+                throw new Win32Exception();
+        }
+        Thread.Sleep(30);
+        if (!PostMessage(taskbar, LeftUp, IntPtr.Zero, Position(8)))
+            throw new Win32Exception();
+    }
+
+    public IntPtr TaskbarHandle()
     {
         const int ExtendedStyle = -20;
         const int TaskbarStyle = 0x08000088; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
@@ -408,7 +445,7 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
             throw new Win32Exception();
         if (candidates != 1) throw new InvalidOperationException("Expected exactly one private taskbar.");
 
-        return PostClick(taskbar, xDip, 22, false);
+        return taskbar;
     }
 
     private long PostClick(IntPtr window, int xDip, int yDip, bool right)

@@ -262,6 +262,7 @@ pub type SystemControlContextCallback =
     Rc<dyn Fn(SystemControlContextKind, gpui::Point<gpui::Pixels>, &mut App)>;
 pub type TaskbarBackgroundContextCallback = Rc<dyn Fn(gpui::Point<gpui::Pixels>, &mut App)>;
 pub type TaskbarResizeCallback = Rc<dyn Fn(u8, &mut Window, &mut App) -> bool>;
+pub type TaskbarPinReorderCallback = Rc<dyn Fn(&str, &str)>;
 
 fn taskbar_rows_for_logical_height(height: f32) -> u8 {
     ((height / WindowsGuiMetrics::TASKBAR_ROW_HEIGHT).round() as i32).clamp(1, 3) as u8
@@ -283,6 +284,36 @@ impl Render for NotificationTooltip {
     }
 }
 
+#[derive(Clone)]
+struct TaskbarPinDrag {
+    application: String,
+    name: String,
+    icon: Option<Arc<RenderImage>>,
+    tokens: TaskbarChromeTokens,
+}
+
+impl Render for TaskbarPinDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .h(px(40.))
+            .max_w(px(240.))
+            .overflow_hidden()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(self.tokens.border))
+            .bg(rgb(self.tokens.panel))
+            .text_color(rgb(self.tokens.text))
+            .when_some(self.icon.clone(), |element, icon| {
+                element.child(img(icon).size(px(24.)).flex_none().object_fit(ObjectFit::Contain))
+            })
+            .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(self.name.clone()))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LauncherInvocation {
     ToggleStart,
@@ -297,6 +328,7 @@ pub struct TaskbarCallbacks {
     pub task: TaskPrimaryCallback,
     pub task_hover: TaskHoverCallback,
     pub task_context: TaskCallback,
+    pub reorder_pin: Option<TaskbarPinReorderCallback>,
     pub taskbar_context: TaskbarBackgroundContextCallback,
     pub resize_rows: TaskbarResizeCallback,
     pub notification: NotificationCallback,
@@ -350,6 +382,7 @@ impl Render for TaskbarView {
             .callbacks
             .as_ref()
             .map(|value| Rc::clone(&value.task_context));
+        let reorder_pin = self.callbacks.as_ref().and_then(|value| value.reorder_pin.clone());
         let taskbar_context_callback = self
             .callbacks
             .as_ref()
@@ -779,6 +812,8 @@ impl Render for TaskbarView {
                         let available = task.available;
                         let observed_active = task.active;
                         let observed_minimized = task.minimized;
+                        let drag_hover_callback = hover_callback.clone();
+                        let drag_stable_id = stable_id.clone();
                         let overlay =
                             overlays
                                 .get(&task.stable_id)
@@ -832,6 +867,8 @@ impl Render for TaskbarView {
                         };
                         let indicator_width =
                             visual.indicator_width_for(show_labels, task_width);
+                        let pin_target = task.pinned_application.as_ref().zip(reorder_pin.as_ref())
+                            .filter(|_| available);
                         div()
                             .id(task.stable_id.clone())
                             .role(gpui::Role::Button)
@@ -905,9 +942,39 @@ impl Render for TaskbarView {
                                         cx.stop_propagation();
                                     })
                                     .on_hover(move |&hovered, _, cx| {
-                                        if let Some(callback) = &hover_callback {
+                                        if (!hovered || !cx.has_active_drag())
+                                            && let Some(callback) = &hover_callback
+                                        {
                                             callback(&hover_stable_id, hovered, cx);
                                         }
+                                    })
+                            })
+                            .when_some(pin_target, |element, (application, reorder)| {
+                                let source = TaskbarPinDrag {
+                                    application: application.clone(),
+                                    name: task.name.clone(),
+                                    icon: icon.clone(),
+                                    tokens,
+                                };
+                                let highlight_target = application.clone();
+                                let drop_target = application.clone();
+                                let reorder = Rc::clone(reorder);
+                                element
+                                    .on_drag(source, move |data: &TaskbarPinDrag, _, _, cx| {
+                                        if let Some(callback) = &drag_hover_callback {
+                                            callback(&drag_stable_id, false, cx);
+                                        }
+                                        cx.new(|_| data.clone())
+                                    })
+                                    .drag_over::<TaskbarPinDrag>(move |style, source, _, _| {
+                                        if source.application.eq_ignore_ascii_case(&highlight_target) {
+                                            style
+                                        } else {
+                                            style.bg(rgb(tokens.hover)).border_2().border_color(rgb(tokens.focus))
+                                        }
+                                    })
+                                    .on_drop(move |source: &TaskbarPinDrag, _, _| {
+                                        reorder(&source.application, &drop_target);
                                     })
                             })
                             .when_some(icon, |element, icon| {

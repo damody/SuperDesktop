@@ -191,6 +191,7 @@ fn main() -> ExitCode {
             let context_log = event_log.clone();
             let flyout_log = event_log.clone();
             let callbacks = TaskbarCallbacks {
+                reorder_pin: None,
                 start: Rc::new(move |invocation, _| {
                     trace(&start_log, format_args!("start {invocation:?}"))
                 }),
@@ -279,6 +280,7 @@ fn main() -> ExitCode {
                         layout: TaskbarLayout::calculate(1, 96, 900.0, &[], &[]),
                         tasks: if status_fixture {
                             vec![AccessibleTask {
+                                pinned_application: None,
                                 stable_id: "fixture-task".into(),
                                 name: "Fixture Task".into(),
                                 icon: None,

@@ -91,7 +91,7 @@ pub use tracker::{
 pub use view::{
     LauncherInvocation, NotificationOverflowCallback, SystemControlContextCallback,
     SystemFlyoutCallback, TaskHoverCallback, TaskPrimaryCallback, TaskbarBackgroundContextCallback,
-    TaskbarCallbacks, TaskbarResizeCallback, TaskbarView,
+    TaskbarCallbacks, TaskbarPinReorderCallback, TaskbarResizeCallback, TaskbarView,
 };
 pub use windows_metrics::WindowsGuiMetrics;
 
