@@ -461,7 +461,7 @@ impl Render for TaskbarView {
         let volume_callback = system_status_callback.clone();
         let mute_callback = system_status_callback.clone();
         let input_callback = system_status_callback.clone();
-        let system_snapshot = self.system_snapshot.clone();
+        let system_snapshot = self.system_snapshot.as_ref();
         // Product composition opens the flyout in its own popup window. Keep
         // the inline branch disabled so the taskbar HWND never clips it.
         let system_flyout: Option<SystemFlyoutKind> = None;
@@ -470,19 +470,11 @@ impl Render for TaskbarView {
         let keyboard_focus = self.keyboard_focus.clone();
         let dismiss_focus = self.keyboard_focus.clone();
         let overflow_open = false;
-        let notification_nodes = self.notification_area.accessible_nodes();
-        let visible_notifications = notification_nodes
-            .iter()
-            .filter(|node| node.placement == NotificationPlacement::Visible)
-            .cloned()
-            .collect::<Vec<_>>();
-        let overflow_notifications = notification_nodes
-            .iter()
-            .filter(|node| node.placement == NotificationPlacement::Overflow)
-            .cloned()
-            .collect::<Vec<_>>();
-        let notification_area_reserved_width =
-            visible_notifications.len() as f32 * WindowsGuiMetrics::STATUS_TARGET_SIZE + 32.0;
+        let visible_notifications = self
+            .notification_area
+            .accessible_nodes_at(NotificationPlacement::Visible);
+        let notification_area_reserved_width = self.notification_area.visible().len() as f32
+            * WindowsGuiMetrics::STATUS_TARGET_SIZE + 32.0;
         let theme = crate::desktop_appearance(window.appearance());
         let high_contrast = theme == platform_win::common::appearance::DesktopAppearance::HighContrast;
         let tokens = TaskbarChromeTokens::new(Some(theme.as_str()));
@@ -596,7 +588,7 @@ impl Render for TaskbarView {
                     .right(px(210.))
                     .flex()
                     .items_center()
-                    .children(visible_notifications.into_iter().map(|node| {
+                    .children(visible_notifications.map(|node| {
                         let callback = notification_callback.clone();
                         let context_callback = notification_callback.clone();
                         let key = node.key.clone();
@@ -685,6 +677,9 @@ impl Render for TaskbarView {
                                 .child("⌃"),
                     )
                     .when(overflow_open, |area| {
+                        let overflow_notifications = self
+                            .notification_area
+                            .accessible_nodes_at(NotificationPlacement::Overflow);
                         area.child(
                             div()
                                 .id("notification-overflow")
@@ -698,7 +693,7 @@ impl Render for TaskbarView {
                                 .flex_wrap()
                                 .w(px(220.))
                                 .bg(rgb(0x20242b))
-                                .children(overflow_notifications.into_iter().map(|node| {
+                                .children(overflow_notifications.map(|node| {
                                     let callback = notification_callback.clone();
                                     let key = node.key.clone();
                                     let icon = node.icon.as_ref().and_then(icon_render_image);
@@ -1378,7 +1373,6 @@ impl Render for TaskbarView {
                                 .gap_2()
                                 .children(match flyout {
                                     SystemFlyoutKind::Input => system_snapshot
-                                        .as_ref()
                                         .and_then(|snapshot| match &snapshot.input {
                                             StatusAvailability::Available(input) => Some(
                                                 input.profiles
@@ -1446,7 +1440,7 @@ impl Render for TaskbarView {
                                     ],
                                     SystemFlyoutKind::Calendar => vec![
                                         div().id("calendar-value").child(format!("{} {}", self.status.date, self.status.time)),
-                                        div().id("calendar-zone").child(system_snapshot.as_ref().and_then(|snapshot| match &snapshot.clock { StatusAvailability::Available(clock)=>Some(format!("{} · {}",clock.locale,clock.time_zone)), _=>None }).unwrap_or_else(|| catalog.t("desktop-calendar-provider-unavailable"))),
+                                        div().id("calendar-zone").child(system_snapshot.and_then(|snapshot| match &snapshot.clock { StatusAvailability::Available(clock)=>Some(format!("{} · {}",clock.locale,clock.time_zone)), _=>None }).unwrap_or_else(|| catalog.t("desktop-calendar-provider-unavailable"))),
                                     ],
                                 }),
                         )
@@ -1770,7 +1764,7 @@ mod tests {
             .expect("inline overflow boundary");
         let control = &production[start..end];
         for required in [
-            "visible_notifications.len() as f32 * WindowsGuiMetrics::STATUS_TARGET_SIZE",
+            "self.notification_area.visible().len() as f32",
             ".aria_label(catalog.t(\"desktop-show-all-tray-icons\"))",
             "callback(this.notification_area.accessible_nodes(), cx)",
             ".text_color(rgb(tokens.text))",

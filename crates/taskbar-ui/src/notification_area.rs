@@ -130,27 +130,31 @@ impl NotificationAreaModel {
     }
 
     pub fn accessible_nodes(&self) -> Vec<NotificationAccessibleNode> {
-        self.visible
-            .iter()
-            .map(|key| (key, NotificationPlacement::Visible))
-            .chain(
-                self.overflow
-                    .iter()
-                    .map(|key| (key, NotificationPlacement::Overflow)),
-            )
-            .filter_map(|(key, placement)| {
-                let icon = self.icons.get(key)?;
-                Some(NotificationAccessibleNode {
-                    key: key.clone(),
-                    stable_id: format!("notification:{}:{}", key.client_id, key.icon_id),
-                    name: icon.icon.tooltip.clone(),
-                    role: "button",
-                    focused: self.focus.as_ref() == Some(key),
-                    placement,
-                    icon: icon.icon.icon.clone(),
-                })
-            })
+        self.accessible_nodes_at(NotificationPlacement::Visible)
+            .chain(self.accessible_nodes_at(NotificationPlacement::Overflow))
             .collect()
+    }
+
+    pub(crate) fn accessible_nodes_at(
+        &self,
+        placement: NotificationPlacement,
+    ) -> impl Iterator<Item = NotificationAccessibleNode> + '_ {
+        let keys = match placement {
+            NotificationPlacement::Visible => &self.visible,
+            NotificationPlacement::Overflow => &self.overflow,
+        };
+        keys.iter().filter_map(move |key| {
+            let icon = self.icons.get(key)?;
+            Some(NotificationAccessibleNode {
+                key: key.clone(),
+                stable_id: format!("notification:{}:{}", key.client_id, key.icon_id),
+                name: icon.icon.tooltip.clone(),
+                role: "button",
+                focused: self.focus.as_ref() == Some(key),
+                placement,
+                icon: icon.icon.icon.clone(),
+            })
+        })
     }
 
     fn relayout(&mut self, visible_capacity: usize) {
@@ -303,6 +307,11 @@ mod tests {
         assert_eq!(model.visible().len(), 2);
         assert_eq!(model.overflow().len(), 2);
         let nodes = model.accessible_nodes();
+        let rendered_keys = model
+            .accessible_nodes_at(NotificationPlacement::Visible)
+            .map(|node| node.key)
+            .collect::<Vec<_>>();
+        assert_eq!(rendered_keys, model.visible());
         assert_eq!(nodes.len(), 4);
         let unique = nodes
             .iter()
