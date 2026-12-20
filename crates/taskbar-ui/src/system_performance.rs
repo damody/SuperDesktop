@@ -20,6 +20,8 @@ pub struct SystemPerformanceView {
     snapshot: Option<SystemPerformance>,
     cpu_percent: Option<u8>,
     page: PerformancePage,
+    process_memory: Option<Entity<ProcessMemoryView>>,
+    disk_usage: Option<Entity<DiskUsageView>>,
     open_disk_root: OpenDiskRoot,
     sampling: Option<Task<()>>,
 }
@@ -38,6 +40,8 @@ impl SystemPerformanceView {
             snapshot: None,
             cpu_percent: None,
             page: PerformancePage::Overview,
+            process_memory: None,
+            disk_usage: None,
             open_disk_root,
             sampling: None,
         };
@@ -95,9 +99,11 @@ impl SystemPerformanceView {
     pub fn show_process_memory(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.page, PerformancePage::ProcessMemory(_)) {
             self.stop_overview_sampling();
-            self.page = PerformancePage::ProcessMemory(
-                cx.new(|cx| ProcessMemoryView::new(self.catalog, cx)),
-            );
+            let view = self
+                .process_memory
+                .get_or_insert_with(|| cx.new(|_| ProcessMemoryView::new(self.catalog)));
+            view.update(cx, |view, cx| view.refresh(cx));
+            self.page = PerformancePage::ProcessMemory(view.clone());
             cx.notify();
         }
     }
@@ -105,10 +111,12 @@ impl SystemPerformanceView {
     pub fn show_disk_usage(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.page, PerformancePage::DiskUsage(_)) {
             self.stop_overview_sampling();
-            let open_root = Arc::clone(&self.open_disk_root);
-            self.page = PerformancePage::DiskUsage(
-                cx.new(|cx| DiskUsageView::new(self.catalog, open_root, cx)),
-            );
+            let view = self.disk_usage.get_or_insert_with(|| {
+                let open_root = Arc::clone(&self.open_disk_root);
+                cx.new(|_| DiskUsageView::new(self.catalog, open_root))
+            });
+            view.update(cx, |view, cx| view.refresh(cx));
+            self.page = PerformancePage::DiskUsage(view.clone());
             cx.notify();
         }
     }

@@ -3,9 +3,10 @@ use std::{collections::BTreeSet, rc::Rc};
 use explorer_i18n::{AppLocale, Catalog, FluentArgs};
 use platform_win::common::appearance::DesktopAppearance;
 use gpui::{
-    Context, FocusHandle, InteractiveElement, IntoElement, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Render, ScrollHandle, StatefulInteractiveElement, Styled,
-    Subscription, Toggled, Window, canvas, div, point, prelude::FluentBuilder as _, px, rgb,
+    Context, FocusHandle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ScrollHandle,
+    StatefulInteractiveElement, Styled, Subscription, Toggled, Window, canvas, div, point,
+    prelude::FluentBuilder as _, px, rgb,
 };
 use settings_store::{SettingsV1, TaskbarAlignment, TaskbarEdge, TaskbarSearchMode, TaskbarSettings, ThemePreference};
 
@@ -176,6 +177,12 @@ pub(crate) fn taskbar_settings_offset_for_thumb(
         return 0.0;
     }
     -geometry.max_offset * (thumb_top / movable_height).clamp(0.0, 1.0)
+}
+
+fn scroll_settings_page(scroll: &ScrollHandle, direction: f32) {
+    let page = scroll.bounds().size.height * 0.8;
+    let offset = (scroll.offset().y + page * direction).clamp(-scroll.max_offset().y, px(0.0));
+    scroll.set_offset(point(px(0.0), offset));
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1267,6 +1274,7 @@ impl TaskbarSettingsView {
         self.scrollbar_geometry_refreshes = 3;
         let entity = cx.entity();
         let scroll_handle = self.scroll.clone();
+        let track_scroll = self.scroll.clone();
         let track_origin_y = bounds.origin.y + px(SETTINGS_SCROLLBAR_TRACK_TOP);
         let thumb_top = px(geometry.thumb_top);
         let thumb_height = px(geometry.thumb_height);
@@ -1288,6 +1296,21 @@ impl TaskbarSettingsView {
                 .w(px(12.0))
                 .rounded_full()
                 .bg(rgb(tokens.border))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                        let track_y = event.position.y - track_origin_y;
+                        let direction = if track_y < thumb_top {
+                            1.0
+                        } else if track_y > thumb_top + thumb_height {
+                            -1.0
+                        } else {
+                            return;
+                        };
+                        scroll_settings_page(&track_scroll, direction);
+                        cx.notify();
+                    }),
+                )
                 .child(
                     div()
                         .id("taskbar-settings-scrollbar-thumb")
@@ -1307,7 +1330,9 @@ impl TaskbarSettingsView {
                                     window.on_mouse_event({
                                         let entity = entity.clone();
                                         move |event: &MouseDownEvent, _, _, cx| {
-                                            if thumb_bounds.contains(&event.position) {
+                                            if event.button == MouseButton::Left
+                                                && thumb_bounds.contains(&event.position)
+                                            {
                                                 entity.update(cx, |this, _| {
                                                     this.scrollbar_drag_position = Some(
                                                         event.position.y - thumb_bounds.origin.y,
@@ -1427,18 +1452,8 @@ impl Render for TaskbarSettingsView {
                     "down" => window.focus_next(cx),
                     "tab" if event.keystroke.modifiers.shift => window.focus_prev(cx),
                     "tab" => window.focus_next(cx),
-                    "pageup" => {
-                        let viewport = scroll_for_key.bounds().size.height.as_f32();
-                        let next = (scroll_for_key.offset().y.as_f32() + viewport * 0.8).min(0.0);
-                        scroll_for_key.set_offset(point(px(0.0), px(next)));
-                    }
-                    "pagedown" => {
-                        let viewport = scroll_for_key.bounds().size.height.as_f32();
-                        let maximum = scroll_for_key.max_offset().y.as_f32();
-                        let next = (scroll_for_key.offset().y.as_f32() - viewport * 0.8)
-                            .max(-maximum);
-                        scroll_for_key.set_offset(point(px(0.0), px(next)));
-                    }
+                    "pageup" => scroll_settings_page(&scroll_for_key, 1.0),
+                    "pagedown" => scroll_settings_page(&scroll_for_key, -1.0),
                     "home" => scroll_for_key.set_offset(point(px(0.0), px(0.0))),
                     "end" => scroll_for_key.set_offset(point(
                         px(0.0),

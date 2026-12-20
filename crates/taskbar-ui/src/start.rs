@@ -1,7 +1,7 @@
 use platform_win::common::{
     appearance::DesktopAppearance,
     monitor_dpi_start::{StartHostProbe, invoke_start_host_controlled},
-    start_search::explicit_launcher_path,
+    start_search::{explicit_launcher_path, restore_persisted_results},
 };
 use shell_provider_protocol::{
     CommandDescriptor, SearchBatch, SearchProvider, SearchProviderState, SearchQuery, SearchResult,
@@ -1398,14 +1398,12 @@ impl StartView {
             let classic = executor.spawn(async move {
                 let mut catalog = search.settings_catalog();
                 catalog.extend(search.application_catalog().await);
-                for id in snapshot.pinned_ids.iter().chain(&snapshot.recent_ids) {
-                    if !catalog.iter().any(|item| item.id == *id)
-                        && let Some(item) =
-                            platform_win::common::start_search::restore_persisted_result(id)
-                    {
-                        catalog.push(item);
-                    }
-                }
+                let mut seen = catalog.iter().map(|item| item.id.as_str()).collect::<BTreeSet<_>>();
+                let saved = snapshot.pinned_ids.iter().chain(&snapshot.recent_ids)
+                    .map(String::as_str)
+                    .filter(|id| seen.insert(*id));
+                let restored = restore_persisted_results(saved).collect::<Vec<_>>();
+                catalog.extend(restored);
                 catalog
             });
             let (mut catalog, remaining_packages) = match select(classic, packaged).await {

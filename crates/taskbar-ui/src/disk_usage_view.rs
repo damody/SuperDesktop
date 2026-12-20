@@ -31,8 +31,8 @@ pub(crate) struct DiskUsageView {
 }
 
 impl DiskUsageView {
-    pub(crate) fn new(catalog: Catalog, open_root: OpenDiskRoot, cx: &mut Context<Self>) -> Self {
-        let mut view = Self {
+    pub(crate) fn new(catalog: Catalog, open_root: OpenDiskRoot) -> Self {
+        Self {
             catalog,
             open_root,
             volumes: None,
@@ -41,12 +41,10 @@ impl DiskUsageView {
             opening: false,
             scroll: ScrollHandle::new(),
             drag: Rc::new(Cell::new(None)),
-        };
-        view.refresh(cx);
-        view
+        }
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.refreshing.is_some() {
             return;
         }
