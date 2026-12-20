@@ -768,6 +768,14 @@ struct StartVisualTokens {
 
 const START_PANEL_PADDING: f32 = 16.0;
 const START_BACK_HEADER_HEIGHT: f32 = 40.0;
+const START_RESULT_MIN_HEIGHT: f32 = 50.0;
+
+fn result_icon_range(count: usize, top_item: usize, viewport_height: f32) -> Range<usize> {
+    let top_item = top_item.min(count.saturating_sub(1));
+    let visible_rows = (viewport_height / START_RESULT_MIN_HEIGHT).ceil() as usize;
+    let end = top_item.saturating_add(visible_rows).saturating_add(4).min(count);
+    top_item.saturating_sub(2)..end
+}
 
 impl StartVisualTokens {
     const fn new(appearance: DesktopAppearance) -> Self {
@@ -1008,6 +1016,7 @@ pub struct StartView {
     scrollbar_drag: Rc<Cell<Option<Pixels>>>,
     icon_cache: BTreeMap<String, Option<Arc<RenderImage>>>,
     icon_load_active: bool,
+    icon_batch_observer: Option<Rc<dyn Fn(usize)>>,
     show_categories: bool,
     pending_catalog: Option<StartSnapshot>,
     classic_catalog_ready: bool,
@@ -1082,6 +1091,7 @@ impl StartView {
             scrollbar_drag: Rc::default(),
             icon_cache: BTreeMap::new(),
             icon_load_active: false,
+            icon_batch_observer: None,
             show_categories: true,
             pending_catalog: None,
             classic_catalog_ready: false,
@@ -1262,6 +1272,11 @@ impl StartView {
         cx.notify();
     }
 
+    fn reset_results_scroll(&mut self) {
+        self.results_scroll = ScrollHandle::new();
+        self.scrollbar_drag.set(None);
+    }
+
     fn search_cursor_utf16(&self) -> usize {
         let committed = self.model.query.encode_utf16().count();
         let marked = self.model.composition.encode_utf16().count();
@@ -1329,6 +1344,11 @@ impl StartView {
 
     pub fn with_categories(mut self, show_categories: bool) -> Self {
         self.show_categories = show_categories;
+        self
+    }
+
+    pub fn with_icon_batch_observer(mut self, observer: Rc<dyn Fn(usize)>) -> Self {
+        self.icon_batch_observer = Some(observer);
         self
     }
 
@@ -1496,6 +1516,7 @@ impl StartView {
 
     fn schedule_search(&mut self, cx: &mut Context<Self>) {
         self.active_search = None;
+        self.reset_results_scroll();
         self.model
             .commit_text(self.model.query.clone(), Instant::now());
         let Some((due, _)) = self.model.pending_query else {
@@ -1615,6 +1636,9 @@ impl StartView {
                 .take(12)
                 .collect::<Vec<_>>();
             if !pending.is_empty() {
+                if let Some(observer) = &self.icon_batch_observer {
+                    observer(pending.len());
+                }
                 self.icon_load_active = true;
                 let executor = cx.background_executor().clone();
                 let search = self.search.clone();
@@ -1712,11 +1736,20 @@ impl StartView {
         } else {
             Vec::new()
         };
+        let list_icon_range = result_icon_range(
+            list_results.len(),
+            self.results_scroll.top_item(),
+            window.viewport_size().height.as_f32(),
+        );
+        let focused_beyond_icon_range = self.model.focused_result
+            .filter(|index| !list_icon_range.contains(index))
+            .and_then(|index| list_results.get(index));
         let icons = self.render_icons_for(
             pins.iter()
                 .chain(&recommendations)
                 .filter(|_| home_active)
-                .chain(&list_results)
+                .chain(focused_beyond_icon_range)
+                .chain(&list_results[list_icon_range])
                 .chain(groups.iter().flat_map(|(_, _, apps)| apps))
                 .cloned(),
             cx,
@@ -1808,8 +1841,15 @@ impl StartView {
                                 dismiss_for_key(window, cx);
                             }
                         }
-                        "down" | "right" => this.model.move_focus(1),
-                        "up" | "left" => this.model.move_focus(-1),
+                        "down" | "right" | "up" | "left" => {
+                            let forward = matches!(event.keystroke.key.as_str(), "down" | "right");
+                            this.model.move_focus(if forward { 1 } else { -1 });
+                            if (!this.model.query.trim().is_empty() || this.model.page != StartPage::Home)
+                                && let Some(index) = this.model.focused_result
+                            {
+                                this.results_scroll.scroll_to_item(index);
+                            }
+                        }
                         "enter" => {
                             if let Some(result) = this.model.focused_result() {
                                 if event.keystroke.modifiers.control {
@@ -1899,6 +1939,7 @@ impl StartView {
                                             style.border_2().border_color(rgb(tokens.focus))
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reset_results_scroll();
                                             this.model.show_all_apps();
                                             cx.notify();
                                         }))
@@ -2041,11 +2082,13 @@ impl StartView {
                                                 .hover(move |style| style.bg(rgb(tokens.hover)))
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.reset_results_scroll();
                                                     this.model.show_category(category);
                                                     cx.notify();
                                                 }))
                                                 .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
                                                     if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                                        this.reset_results_scroll();
                                                         this.model.show_category(category);
                                                         cx.stop_propagation();
                                                         cx.notify();
@@ -2170,7 +2213,7 @@ impl StartView {
                                         .role(gpui::Role::ListItem)
                                         .aria_label(result.title.clone())
                                         .tab_index(0)
-                                        .min_h(px(50.))
+                                        .min_h(px(START_RESULT_MIN_HEIGHT))
                                         .px_3()
                                         .py_1()
                                         .rounded_md()
@@ -2719,6 +2762,14 @@ fn map_reason(reason: &str) -> StartFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn result_icon_range_tracks_the_viewport_and_clamps_after_results_shrink() {
+        assert_eq!(result_icon_range(0, 39, 600.0), 0..0);
+        assert_eq!(result_icon_range(200, 0, 600.0), 0..16);
+        assert_eq!(result_icon_range(200, 80, 600.0), 78..96);
+        assert_eq!(result_icon_range(7, 80, 600.0), 4..7);
+    }
     #[test]
     fn missing_refused_and_stale_are_truthful() {
         assert_eq!(

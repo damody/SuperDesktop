@@ -379,6 +379,15 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
         PostMouseClick(start, position.X, position.Y, right);
     }
 
+    public void ScrollStartMenuAt(int screenX, int screenY, int wheelDelta)
+    {
+        const uint MouseWheel = 0x020a;
+        var position = new IntPtr((screenY << 16) | (screenX & 0xffff));
+        var amount = new IntPtr((wheelDelta & 0xffff) << 16);
+        if (!PostMessage(StartMenuHandle(), MouseWheel, amount, position))
+            throw new Win32Exception();
+    }
+
     private static ScreenPoint ClientPoint(IntPtr window, int screenX, int screenY)
     {
         var position = new ScreenPoint { X = screenX, Y = screenY };

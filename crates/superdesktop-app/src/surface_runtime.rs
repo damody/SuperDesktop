@@ -5661,6 +5661,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 });
                                             }),
                                         });
+                                        if started.is_some() {
+                                            view = view.with_icon_batch_observer(Rc::new(|count| {
+                                                trace_action(&format!("start:icon-batch:{count}"));
+                                            }));
+                                        }
                                         view.load_catalog(snapshot, move || {
                                             if let Some(started) = started {
                                                 trace_action(&format!(
