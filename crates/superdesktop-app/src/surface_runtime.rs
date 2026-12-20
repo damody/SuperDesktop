@@ -32,7 +32,8 @@ use platform_win::common::{
     monitor_dpi_start::{MonitorRecord, enable_per_monitor_v2, snapshot_real_monitors},
     shell_hotkey::ShellHotkeyAction,
     taskbar::{
-        MinimizedWindowShelf, OwnedTaskWindow, TaskWindowInventory, configure_and_show_taskbar_window,
+        FullscreenMonitor, MinimizedWindowShelf, OwnedTaskWindow, TaskWindowInventory,
+        configure_and_show_taskbar_window,
         enumerate_task_windows, move_owned_taskbar_client, owned_taskbar_resize_active, owned_window_client_rect,
         physical_cursor_position,
         post_owned_taskbar_reveal, promote_owned_popup_topmost, reconcile_owned_taskbar_visibility,
@@ -7517,8 +7518,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let mut use_monitor_routing = false;
                         let count = refresh_taskbars.borrow().len();
                         let mut last_monitor_geometries = vec![None::<TaskbarPhysicalGeometry>; count];
-                        let mut applied_taskbar_visibility = vec![None; count];
+                        let mut applied_taskbar_visibility = vec![None::<(bool, Option<FullscreenMonitor>)>; count];
                         let mut next_monitor_refresh = Instant::now();
+                        let mut monitor_update_pending = true;
                         let mut all_monitors = refresh_settings.borrow().taskbar.all_monitors;
                         let mut edge = refresh_settings.borrow().taskbar.edge;
                         let (local, until_next_second) = local_date_time_with_next_second();
@@ -7657,6 +7659,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 // Windows may move a taskbar HWND while changing the topology,
                                 // even when its intended geometry did not change.
                                 last_monitor_geometries.fill(None);
+                                monitor_update_pending = true;
                                 task_windows.invalidate(now);
                                 next_monitor_refresh = now;
                             }
@@ -7717,14 +7720,25 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                             .collect::<Vec<_>>();
                                         last_monitor_geometries.resize(names.len(), None);
                                         applied_taskbar_visibility.resize(names.len(), None);
-                                        taskbar_geometry_updates(
+                                        let updates = taskbar_geometry_updates(
                                             &monitors,
                                             &names,
                                             &mut last_monitor_geometries,
                                             taskbar_bounds_mode,
                                             refresh_settings.borrow().taskbar.rows,
                                             edge,
-                                        )
+                                        );
+                                        let pending = std::mem::take(&mut monitor_update_pending);
+                                        // Recheck suppressed windows in case Windows showed one again.
+                                        let visibility_check = applied_taskbar_visibility.iter().flatten()
+                                            .any(|(attached, fullscreen)| !attached || fullscreen.is_some());
+                                        if pending || layout_changed || visibility_check
+                                            || updates.iter().flatten().any(|monitor| monitor.placement.is_some())
+                                        {
+                                            updates
+                                        } else {
+                                            Vec::new()
+                                        }
                                     }
                                     Err(error) => {
                                         next_monitor_refresh = now + TASKBAR_MONITOR_RETRY_INTERVAL;
@@ -8097,6 +8111,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                             &taskbar_settings,
                                         )
                                     {
+                                        monitor_update_pending = true;
                                         next_monitor_refresh = next_monitor_refresh
                                             .min(now + TASKBAR_MONITOR_RETRY_INTERVAL);
                                         report_error("taskbar:monitor-geometry", error);
