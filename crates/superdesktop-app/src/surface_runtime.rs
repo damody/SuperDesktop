@@ -4650,13 +4650,17 @@ fn superexplorer_executable() -> Option<PathBuf> {
 
 pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> {
     enable_per_monitor_v2()?;
+    let (taskbar_wake, taskbar_wakes) = async_channel::bounded(1);
     let _downloads_reveal = if shell {
         DownloadsRevealSupervisor::start()
     } else {
         None
     };
     let shell_hotkeys = Rc::new(if shell {
-        match platform_win::common::shell_hotkey::ShellHotkeys::start() {
+        let shell_wake = taskbar_wake.clone();
+        match platform_win::common::shell_hotkey::ShellHotkeys::start_with_wake(move || {
+            let _ = shell_wake.try_send(());
+        }) {
             Ok(hotkey) => {
                 trace_action("win-e:hook-active");
                 Some(hotkey)
@@ -4799,7 +4803,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     let verification_notifyicon_compatibility = verification_surface.as_deref() == Some("taskbar")
         && std::env::var("SUPERDESKTOP_VERIFICATION_NOTIFYICON_COMPAT")
             .is_ok_and(|value| value == "1");
-    let (taskbar_wake, taskbar_wakes) = async_channel::bounded(1);
     let mut initial_notification_client =
         NotificationClient::adjacent(shell || verification_notifyicon_compatibility)?
             .with_wake(taskbar_wake.clone());
@@ -9039,7 +9042,7 @@ mod live_parity_tests {
         let production = source.split("#[cfg(test)]").next().unwrap_or(source);
         for required in [
             "if shell {",
-            "shell_hotkey::ShellHotkeys::start()",
+            "shell_hotkey::ShellHotkeys::start_with_wake",
             "request_superexplorer_foreground()",
             "focus_superexplorer_window(",
             "WindowAction::RestoreAndActivate",

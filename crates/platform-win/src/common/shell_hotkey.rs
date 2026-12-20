@@ -1,6 +1,7 @@
 //! Shell-owned Windows-key routing with bounded thread and hook lifetime.
 
 use std::{
+    cell::OnceCell,
     mem::size_of,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
@@ -183,6 +184,11 @@ static REQUESTED: AtomicU32 = AtomicU32::new(0);
 static ALT_TAB_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ALT_TAB_DELTA: AtomicI32 = AtomicI32::new(0);
 
+thread_local! {
+    // Windows invokes the low-level callback on the thread that installed the hook.
+    static WAKE_TASKBAR: OnceCell<Box<dyn Fn()>> = const { OnceCell::new() };
+}
+
 const TRACKED_LWIN: u32 = 1 << 0;
 const TRACKED_RWIN: u32 = 1 << 1;
 const TRACKED_LSHIFT: u32 = 1 << 2;
@@ -223,6 +229,11 @@ fn request(action: ShellHotkeyAction) {
             REQUESTED.fetch_or(action as u32, Ordering::AcqRel);
         }
     }
+    WAKE_TASKBAR.with(|wake| {
+        if let Some(wake) = wake.get() {
+            wake();
+        }
+    });
 }
 
 fn action_for_key(
@@ -577,6 +588,11 @@ pub struct ShellHotkeys {
 
 impl ShellHotkeys {
     pub fn start() -> Result<Self, String> {
+        Self::start_with_wake(|| {})
+    }
+
+    /// `wake` runs in the native hook. It must return promptly without blocking.
+    pub fn start_with_wake(wake: impl Fn() + Send + 'static) -> Result<Self, String> {
         REQUESTED.store(0, Ordering::Release);
         ACTIVE_KEY.store(0, Ordering::Release);
         LAUNCHER_SHORTCUT_ENABLED.store(false, Ordering::Release);
@@ -588,6 +604,9 @@ impl ShellHotkeys {
         let worker = std::thread::Builder::new()
             .name("superdesktop-win-e".into())
             .spawn(move || {
+                WAKE_TASKBAR.with(|slot| {
+                    let _ = slot.set(Box::new(wake));
+                });
                 let thread_id = unsafe { GetCurrentThreadId() };
                 let mut message = MSG::default();
                 // SAFETY: a no-remove peek creates this thread's message queue.
@@ -924,6 +943,38 @@ mod tests {
             );
         }
         assert!(!production.contains("RegisterHotKey"));
+    }
+
+    #[test]
+    fn shell_hotkey_requests_wake_after_queueing_actions() {
+        let _guard = lock_request_tests();
+        REQUESTED.store(0, Ordering::Release);
+        ALT_TAB_DELTA.store(0, Ordering::Release);
+        let (wake, wakes) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            WAKE_TASKBAR.with(|slot| {
+                let result = slot.set(Box::new(move || {
+                    let _ = wake.try_send((
+                        REQUESTED.load(Ordering::Acquire),
+                        ALT_TAB_DELTA.load(Ordering::Acquire),
+                    ));
+                }));
+                assert!(result.is_ok());
+            });
+            request(ShellHotkeyAction::ToggleStart);
+            request(ShellHotkeyAction::AltTabForward);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            wakes.try_recv().unwrap(),
+            (ShellHotkeyAction::ToggleStart as u32, 0)
+        );
+        assert_eq!(
+            REQUESTED.swap(0, Ordering::AcqRel),
+            ShellHotkeyAction::ToggleStart as u32
+        );
+        assert_eq!(ALT_TAB_DELTA.swap(0, Ordering::AcqRel), 1);
     }
 
     #[test]
