@@ -1,3 +1,15 @@
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("this example drives Windows-only evidence and is not available on this platform");
+}
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    windows_example::main()
+}
+
+#[cfg(windows)]
+mod windows_example {
 use std::process::ExitCode;
 
 use platform_win::common::system_status::{
@@ -39,7 +51,7 @@ fn run() -> Result<(), String> {
     }
 }
 
-fn main() -> ExitCode {
+pub(super) fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -47,4 +59,5 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
 }

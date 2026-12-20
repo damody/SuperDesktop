@@ -55,7 +55,7 @@ pub fn invoke_completion_callback(
     fence.invoke(|| terminal)
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use crate::{ExecutableResolver, build_default_launch};

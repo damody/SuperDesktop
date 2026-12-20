@@ -1,5 +1,17 @@
 #![windows_subsystem = "windows"]
 
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("this example drives Windows-only evidence and is not available on this platform");
+}
+
+#[cfg(windows)]
+fn main() {
+    windows_example::main()
+}
+
+#[cfg(windows)]
+mod windows_example {
 use std::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     thread,
@@ -75,7 +87,7 @@ fn set_info(data: &mut NOTIFYICONDATAW, title: &str, body: &str) {
     data.Anonymous.uTimeout = 5_000;
 }
 
-fn main() {
+pub(super) fn main() {
     let hold_ms = std::env::args()
         .skip_while(|arg| arg != "--hold-ms")
         .nth(1)
@@ -210,4 +222,5 @@ fn main() {
     let _ = unsafe { DestroyWindow(hwnd) };
     let _ = unsafe { UnregisterClassW(class_name, Some(instance)) };
     println!("fixture-complete");
+}
 }

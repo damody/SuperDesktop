@@ -1,7 +1,7 @@
 //! Bounded dispatcher for providers hosted outside the GPUI shell process.
 
-#[cfg(not(windows))]
-compile_error!("shell-provider-host is supported only on Windows targets.");
+#[cfg(not(any(windows, target_os = "linux")))]
+compile_error!("shell-provider-host is supported only on Windows and Linux targets.");
 
 use std::collections::{BTreeMap, BTreeSet};
 

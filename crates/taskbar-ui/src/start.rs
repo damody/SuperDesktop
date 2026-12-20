@@ -2869,6 +2869,12 @@ fn result_path(result: &SearchResult) -> Option<&Path> {
     path.is_absolute().then_some(path)
 }
 
+#[cfg(windows)]
+const PIN_SOURCE_EXTENSIONS: &[&str] = &["exe", "lnk"];
+/// Linux applications are desktop entries.
+#[cfg(not(windows))]
+const PIN_SOURCE_EXTENSIONS: &[&str] = &["desktop"];
+
 fn taskbar_pin_source(result: &SearchResult) -> Option<&Path> {
     if result.category != SearchCategory::Application || !result.activation.enabled {
         return None;
@@ -2876,7 +2882,9 @@ fn taskbar_pin_source(result: &SearchResult) -> Option<&Path> {
     let path = Path::new(result.activation.id.0.strip_prefix("open:")?);
     let extension = path.extension()?;
     (path.is_absolute()
-        && (extension.eq_ignore_ascii_case("exe") || extension.eq_ignore_ascii_case("lnk")))
+        && PIN_SOURCE_EXTENSIONS
+            .iter()
+            .any(|pinnable| extension.eq_ignore_ascii_case(pinnable)))
         .then_some(path)
 }
 
@@ -3238,26 +3246,24 @@ mod tests {
 
     #[test]
     fn file_location_command_preserves_the_selected_path() {
+        #[cfg(windows)]
+        let (file, folder, app) = (r"D:\下載 報告一.txt", r"D:\下載 報告", r"D:\開始選單\應用程式.lnk");
+        #[cfg(not(windows))]
+        let (file, folder, app) = ("/下載 報告一.txt", "/下載 報告", "/開始選單/應用程式.desktop");
         let mut item = result(r"D:下載 報告一.txt", "一");
         assert!(reveal_command(&item).is_none());
         item.category = SearchCategory::File;
         assert!(reveal_command(&item).is_none());
-        item.activation.id.0 = r"open:D:\下載 報告一.txt".into();
-        assert_eq!(
-            reveal_command(&item).unwrap().id.0,
-            r"reveal:D:\下載 報告一.txt"
-        );
+        item.activation.id.0 = format!("open:{file}");
+        assert_eq!(reveal_command(&item).unwrap().id.0, format!("reveal:{file}"));
         item.activation.enabled = false;
         assert!(reveal_command(&item).is_none());
         item.activation.enabled = true;
-        item.activation.id.0 = r"folder:D:\下載 報告".into();
+        item.activation.id.0 = format!("folder:{folder}");
         assert!(reveal_command(&item).is_none());
         item.category = SearchCategory::Application;
-        item.activation.id.0 = r"open:D:\開始選單\應用程式.lnk".into();
-        assert_eq!(
-            reveal_command(&item).unwrap().id.0,
-            r"reveal:D:\開始選單\應用程式.lnk"
-        );
+        item.activation.id.0 = format!("open:{app}");
+        assert_eq!(reveal_command(&item).unwrap().id.0, format!("reveal:{app}"));
         item.activation.id.0 = "packaged:Example!App".into();
         assert!(reveal_command(&item).is_none());
     }
@@ -3498,7 +3504,11 @@ mod tests {
     #[test]
     fn absolute_paths_only_schedule_the_file_provider() {
         let mut start = StartModel::default();
-        for path in [r"C:\下載", "\"D:\\指定 目錄\\檔案.txt\""] {
+        #[cfg(windows)]
+        let paths = [r"C:\下載", "\"D:\\指定 目錄\\檔案.txt\""];
+        #[cfg(not(windows))]
+        let paths = ["/下載", "\"/指定 目錄/檔案.txt\""];
+        for path in paths {
             assert_eq!(start.commit_query(path).providers, [SearchProvider::Files]);
         }
         assert_eq!(

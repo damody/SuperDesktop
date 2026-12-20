@@ -4,6 +4,18 @@
 //! topology portion is an in-memory fixture, explicitly distinct from the real
 //! profile snapshot collected before and after it.
 
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("this example drives Windows-only evidence and is not available on this platform");
+}
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    windows_example::main()
+}
+
+#[cfg(windows)]
+mod windows_example {
 use platform_win::common::{
     monitor_dpi_start::{
         MonitorRecord, ScreenRect, StartHostProbe, TopologyEvent, VirtualTopologyAdapter,
@@ -207,7 +219,7 @@ fn run() -> Result<String, String> {
         resources(resources_after)
     ))
 }
-fn main() -> std::process::ExitCode {
+pub(super) fn main() -> std::process::ExitCode {
     match run() {
         Ok(trace) => {
             println!("{trace}");
@@ -221,4 +233,5 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::from(2)
         }
     }
+}
 }

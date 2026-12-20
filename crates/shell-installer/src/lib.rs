@@ -1,10 +1,11 @@
 //! Transactional, explicit-opt-in installer contracts for the per-user shell.
 
-#[cfg(not(windows))]
-compile_error!("shell-installer is supported only on Windows targets.");
+#[cfg(not(any(windows, target_os = "linux")))]
+compile_error!("shell-installer is supported only on Windows and Linux targets.");
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+#[cfg(windows)]
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -162,21 +163,21 @@ pub fn lock_shell_registration() -> Result<File, InstallerError> {
 }
 
 fn lock_registration_file(path: &Path) -> Result<File, InstallerError> {
-    const FILE_SHARE_READ_WRITE: u32 = 0x0000_0003;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     let parent = path.parent().ok_or_else(|| {
         InstallerError::RollbackStore("Shell registration lock directory is unavailable".into())
     })?;
     fs::create_dir_all(parent).map_err(store_error)?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(FILE_SHARE_READ_WRITE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .map_err(store_error)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        const FILE_SHARE_READ_WRITE: u32 = 0x0000_0003;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(store_error)?;
     let metadata = file.metadata().map_err(store_error)?;
     if !metadata.is_file() || is_reparse_point(&metadata) || metadata.len() != 0 {
         return Err(InstallerError::RollbackStore(
@@ -885,6 +886,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows shell registration paths")]
     fn restore_reuses_original_record_and_removes_it_only_after_verification() {
         let original = RollbackRecord {
             target: SHELL_TARGET.into(),
@@ -916,6 +918,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows shell registration paths")]
     fn restore_retry_cleans_the_record_without_rewriting_the_restored_shell() {
         let original = RollbackRecord {
             target: SHELL_TARGET.into(),

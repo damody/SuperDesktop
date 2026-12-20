@@ -1,5 +1,17 @@
 #![windows_subsystem = "windows"]
 
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("this example drives Windows-only evidence and is not available on this platform");
+}
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    windows_example::main()
+}
+
+#[cfg(windows)]
+mod windows_example {
 use std::{
     cell::RefCell, fmt, fs::OpenOptions, io::Write as _, path::PathBuf, process::ExitCode, rc::Rc,
     time::Duration,
@@ -158,7 +170,7 @@ fn open_panel(app: &mut App, kind: SystemFlyoutKind, log: Option<PathBuf>) {
     .expect("open system flyout fixture");
 }
 
-fn main() -> ExitCode {
+pub(super) fn main() -> ExitCode {
     let mode = std::env::args()
         .skip_while(|argument| argument != "--mode")
         .nth(1)
@@ -341,4 +353,5 @@ fn main() -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
 }

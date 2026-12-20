@@ -6,10 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-windows = { workspace = true, features = ["Win32_UI_Accessibility", "Win32_UI_Shell_Common", "Win32_System_Diagnostics_ToolHelp"] }
-intel_tex_2.workspace = true
 shell-provider-protocol = { path = "../shell-provider-protocol" }
 settings-store = { path = "../settings-store" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_UI_Accessibility", "Win32_UI_Shell_Common", "Win32_System_Diagnostics_ToolHelp"] }
+intel_tex_2.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+platform-linux = { path = "../platform-linux" }
 
 [lints.rust]
 unsafe_code = "allow"

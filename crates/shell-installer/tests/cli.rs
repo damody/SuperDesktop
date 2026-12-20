@@ -14,6 +14,7 @@ fn unique_record() -> std::path::PathBuf {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "Windows shell registration paths")]
 fn invalid_product_identity_is_rejected_without_metadata_or_registry_authority() {
     let executable = std::env::current_exe().unwrap();
     let record = unique_record();

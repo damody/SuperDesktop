@@ -1173,6 +1173,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "BC7 icon encoding is Windows-only")]
     fn bc7_desktop_icon_payload_is_directly_renderable() {
         let icon = IconData {
             width: 4,

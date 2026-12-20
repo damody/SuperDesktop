@@ -1,8 +1,20 @@
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("this example drives Windows-only evidence and is not available on this platform");
+}
+
+#[cfg(windows)]
+fn main() -> Result<(), String> {
+    windows_example::main()
+}
+
+#[cfg(windows)]
+mod windows_example {
 use std::time::Duration;
 
 use platform_win::common::system_status::{input_status, request_input_profile};
 
-fn main() -> Result<(), String> {
+pub(super) fn main() -> Result<(), String> {
     let before = input_status()?;
     let original_id = before.active_profile_id.clone();
     let Some(alternate_id) = before
@@ -36,4 +48,5 @@ fn main() -> Result<(), String> {
         before.profiles.len()
     );
     Ok(())
+}
 }

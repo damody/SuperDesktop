@@ -1,5 +1,17 @@
 #![windows_subsystem = "windows"]
 
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("this example drives Windows-only evidence and is not available on this platform");
+}
+
+#[cfg(windows)]
+fn main() {
+    windows_example::main()
+}
+
+#[cfg(windows)]
+mod windows_example {
 use std::time::Duration;
 
 use windows::{
@@ -201,9 +213,10 @@ fn determinate(state: TBPFLAG) -> bool {
     state == TBPF_NORMAL || state == TBPF_PAUSED || state == TBPF_ERROR
 }
 
-fn main() {
+pub(super) fn main() {
     if let Err(error) = run() {
         eprintln!("taskbar progress fixture failed: {error}");
         std::process::exit(1);
     }
+}
 }

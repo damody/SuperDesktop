@@ -1,5 +1,17 @@
 //! Short-lived, real GPUI window contract used by the desktop evidence gate.
 
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("this example drives Windows-only evidence and is not available on this platform");
+}
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    windows_example::main()
+}
+
+#[cfg(windows)]
+mod windows_example {
 use std::{cell::RefCell, env, fs, process::ExitCode, rc::Rc, time::Duration};
 
 use desktop_ui::{AccessibleNode, DesktopView};
@@ -153,7 +165,7 @@ fn run() -> Result<String, String> {
         .ok_or_else(|| "gpui-run-without-terminal".to_string())?
 }
 
-fn main() -> ExitCode {
+pub(super) fn main() -> ExitCode {
     match run() {
         Ok(trace) => {
             if let Ok(path) = env::var("DESKTOP_HEADFUL_OUTPUT")
@@ -170,4 +182,5 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
 }

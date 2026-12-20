@@ -1,7 +1,19 @@
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("this example drives Windows-only evidence and is not available on this platform");
+}
+
+#[cfg(windows)]
+fn main() -> Result<(), String> {
+    windows_example::main()
+}
+
+#[cfg(windows)]
+mod windows_example {
 use platform_win::common::system_status::input_status;
 use shell_provider_protocol::InputProfileKind;
 
-fn main() -> Result<(), String> {
+pub(super) fn main() -> Result<(), String> {
     let input = input_status()?;
     let processors = input
         .profiles
@@ -32,4 +44,5 @@ fn main() -> Result<(), String> {
             .any(|profile| profile.id == input.active_profile_id)
     );
     Ok(())
+}
 }

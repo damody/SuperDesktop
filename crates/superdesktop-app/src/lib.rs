@@ -1,7 +1,7 @@
 //! Product composition root and transactional Windows Shell lifecycle.
 
-#[cfg(not(windows))]
-compile_error!("SuperDesktop is supported only on Windows targets.");
+#[cfg(not(any(windows, target_os = "linux")))]
+compile_error!("SuperDesktop is supported only on Windows and Linux targets.");
 
 mod composition;
 mod identity;
@@ -36,6 +36,7 @@ fn admit_shell(
         .map_err(|_| "shell-admission-rejected")?;
         let owner = platform_win::common::owner_lease::SessionOwnerMutex::acquire()?;
         owner.revalidate()?;
+        #[cfg(windows)]
         platform_win::common::explorer_recovery::TrustedExplorer::resolve()?;
         return Ok(Some(owner));
     }
@@ -74,11 +75,16 @@ pub fn run_product_for(
         }
     }
     let owner = admit_shell(&request)?;
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut shell_active = request.shell;
+    // On Linux the session's desktop shell is never replaced: "shell" mode
+    // only means the owned panel surfaces run for real alongside it.
+    #[cfg(windows)]
     if shell_active && let Err(error) = ensure_current_user_shell_registration() {
         eprintln!("SuperDesktop error [shell-registration]: {error}");
         shell_active = false;
     }
+    #[cfg(windows)]
     if shell_active && let Err(error) = arm_recovery_guardian() {
         eprintln!("SuperDesktop error [guardian-arm]: {error}");
         if let Err(restore_error) = restore_default_explorer_registration() {
@@ -86,6 +92,7 @@ pub fn run_product_for(
         }
         shell_active = false;
     }
+    #[cfg(windows)]
     if shell_active && let Err(error) = close_explorer_with_uac() {
         eprintln!("SuperDesktop error [explorer-uac]: {error}");
         if let Err(restore_error) = restore_default_explorer_registration() {
@@ -120,6 +127,7 @@ pub fn run_owned_hotkey_verification_for(
     Ok(())
 }
 
+#[cfg(windows)]
 fn close_explorer_with_uac() -> Result<(), &'static str> {
     let executable = std::env::current_exe().map_err(|_| "app-current-executable")?;
     let helper = executable
@@ -140,6 +148,7 @@ fn close_explorer_with_uac() -> Result<(), &'static str> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn shell_registration_paths()
 -> Result<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf), String> {
     let app = std::env::current_exe().map_err(|error| format!("current-exe:{error}"))?;
@@ -155,6 +164,7 @@ fn shell_registration_paths()
     Ok((app, guardian, rollback))
 }
 
+#[cfg(windows)]
 fn is_default_explorer_registration(observed: Option<&str>) -> bool {
     observed.is_none_or(|value| {
         matches!(
@@ -168,6 +178,7 @@ fn is_default_explorer_registration(observed: Option<&str>) -> bool {
     })
 }
 
+#[cfg(windows)]
 fn owned_shell_executable(observed: &str) -> Option<&str> {
     observed
         .strip_suffix("\" --shell --explicit-opt-in")?
@@ -175,6 +186,7 @@ fn owned_shell_executable(observed: &str) -> Option<&str> {
         .filter(|path| !path.is_empty() && !path.contains('"'))
 }
 
+#[cfg(windows)]
 fn is_exact_owned_shell_registration(observed: Option<&str>, app: &std::path::Path) -> bool {
     let Some(candidate) = observed.and_then(owned_shell_executable) else {
         return false;
@@ -186,6 +198,7 @@ fn is_exact_owned_shell_registration(observed: Option<&str>, app: &std::path::Pa
     .unwrap_or(false)
 }
 
+#[cfg(windows)]
 fn reconstructed_default_explorer_record(
     observed: Option<&str>,
     app: &std::path::Path,
@@ -205,6 +218,7 @@ fn reconstructed_default_explorer_record(
     }))
 }
 
+#[cfg(windows)]
 fn is_restored_explorer_rollback(
     record: &shell_installer::RollbackRecord,
     observed: Option<&str>,
@@ -214,6 +228,7 @@ fn is_restored_explorer_rollback(
         && is_default_explorer_registration(observed)
 }
 
+#[cfg(windows)]
 fn rollback_record_matches_owned(
     record: &shell_installer::RollbackRecord,
     observed: Option<&str>,
@@ -223,6 +238,7 @@ fn rollback_record_matches_owned(
         && record.prior.as_deref() != observed
 }
 
+#[cfg(windows)]
 fn ensure_current_user_shell_registration() -> Result<(), String> {
     use shell_installer::{
         FileRollbackStore, InstallerCommand, InstallerDisposition, MutationAuthority,
@@ -282,6 +298,7 @@ fn ensure_current_user_shell_registration() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 pub(crate) fn restore_default_explorer_registration() -> Result<(), String> {
     use shell_installer::{
         FileRollbackStore, InstallerCommand, InstallerDisposition, MutationAuthority,
@@ -346,6 +363,7 @@ pub(crate) fn restore_default_explorer_registration() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn arm_recovery_guardian() -> Result<u32, &'static str> {
     let executable = std::env::current_exe().map_err(|_| "app-current-executable")?;
     let install_directory = executable.parent().ok_or("app-no-binary-directory")?;
@@ -376,6 +394,7 @@ fn arm_recovery_guardian() -> Result<u32, &'static str> {
     Ok(child_pid)
 }
 
+#[cfg(windows)]
 /// Evidence-only parent mode for the real restricted guardian topology. The
 /// process exits after the guardian accepts, causing its inherited process
 /// handle to signal and recovery to run.
@@ -397,7 +416,7 @@ pub fn run_guardian_parent_fixture(terminal_path: &str) -> Result<u32, &'static 
 pub const APP_USER_MODEL_ID: &str = identity::APP_USER_MODEL_ID;
 pub const ORIGINAL_FILENAME: &str = identity::ORIGINAL_FILENAME;
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod shell_registration_tests {
     use super::{
         is_default_explorer_registration, is_exact_owned_shell_registration,

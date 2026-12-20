@@ -46,8 +46,8 @@ pub fn query_launcher_indexed_paths(
 
 fn resolve_indexed_helper(explorer: Option<&Path>, launcher: Option<&Path>) -> Option<PathBuf> {
     [
-        (explorer, "superexplorer-indexed-search.exe"),
-        (launcher, "superdesktop-indexed-search.exe"),
+        (explorer, format!("superexplorer-indexed-search{}", std::env::consts::EXE_SUFFIX)),
+        (launcher, format!("superdesktop-indexed-search{}", std::env::consts::EXE_SUFFIX)),
     ]
     .into_iter()
     .find_map(|(owner, name)| {
@@ -72,6 +72,9 @@ fn query_with_helper(
         return Vec::new();
     }
     let Some(helper) = helper else {
+        #[cfg(not(windows))]
+        return locate::query(query, deadline, cancelled);
+        #[cfg(windows)]
         return Vec::new();
     };
     let Ok(mut child) = Command::new(helper)
@@ -125,7 +128,85 @@ fn query_with_helper(
         let _ = child.kill();
         let _ = child.wait();
     }
+    // A helper that cannot answer (SuperExplorer builds without a Linux index
+    // helper exit non-zero) falls back to the locate database.
+    #[cfg(not(windows))]
+    return result.unwrap_or_else(|| locate::query(query, deadline, cancelled));
+    #[cfg(windows)]
     result.unwrap_or_default()
+}
+
+/// `plocate`/`locate` basename search, used on Linux when no index helper
+/// is installed next to SuperExplorer or SuperDesktop.
+#[cfg(not(windows))]
+mod locate {
+    use std::{
+        io::{BufRead, BufReader},
+        path::PathBuf,
+        process::{Command, Stdio},
+        sync::atomic::{AtomicBool, Ordering},
+        time::{Duration, Instant},
+    };
+
+    const MAX_RESULTS: usize = 32;
+
+    pub(super) fn query(query: &str, deadline: Instant, cancelled: &AtomicBool) -> Vec<PathBuf> {
+        let query = query.trim();
+        if query.is_empty() || query.contains('\0') {
+            return Vec::new();
+        }
+        let Some(program) = ["plocate", "locate"].into_iter().find(|program| on_path(program)) else {
+            return Vec::new();
+        };
+        let Ok(mut child) = Command::new(program)
+            .args(["--ignore-case", "--basename", "--limit", "128", "--"])
+            .arg(query)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return Vec::new();
+        };
+        let Some(stdout) = child.stdout.take() else {
+            return Vec::new();
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("superdesktop-locate-output".into())
+            .spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if sender.send(PathBuf::from(line)).is_err() {
+                        break;
+                    }
+                }
+            });
+        let mut paths = Vec::new();
+        while paths.len() < MAX_RESULTS && Instant::now() < deadline && !cancelled.load(Ordering::Relaxed) {
+            match receiver.recv_timeout(Duration::from_millis(10)) {
+                Ok(path) => {
+                    // Hidden trees and stale entries are not useful launcher results.
+                    let hidden = path
+                        .components()
+                        .any(|part| part.as_os_str().to_string_lossy().starts_with('.'));
+                    if !hidden && path.exists() {
+                        paths.push(path);
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        paths
+    }
+
+    fn on_path(program: &str) -> bool {
+        std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path).any(|directory| directory.join(program).is_file())
+        })
+    }
 }
 
 #[cfg(test)]

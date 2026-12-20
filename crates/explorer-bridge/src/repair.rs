@@ -126,7 +126,10 @@ mod tests {
     }
     #[test]
     fn diagnostics_redact_profile_path_and_environment_value() {
+        #[cfg(windows)]
         let path = Path::new(r"C:\Users\Private Name\SuperExplorer.exe");
+        #[cfg(not(windows))]
+        let path = Path::new("/home/Private Name/SuperExplorer");
         let diagnostic = redacted_diagnostic(path, &["EXPLORER_INITIAL_PATH", "TOKEN"]);
         assert!(!diagnostic.contains("Private Name"));
         assert!(!diagnostic.contains("TOKEN"));

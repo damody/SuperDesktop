@@ -1,0 +1,19 @@
+[package]
+name = "platform-linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+settings-store = { path = "../settings-store" }
+shell-provider-protocol = { path = "../shell-provider-protocol" }
+serde_json.workspace = true
+image = { workspace = true, features = ["png"] }
+resvg = { version = "0.45.1", default-features = false }
+x11rb = { version = "0.13.2", features = ["randr"] }
+zbus = "5.19.0"
+
+[lints.rust]
+unsafe_code = "allow"

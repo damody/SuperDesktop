@@ -266,7 +266,7 @@ mod tests {
         assert_eq!(
             controller.plan(DesktopOperation::Rename {
                 source: "item.txt".into(),
-                new_name: "bad?.txt".into(),
+                new_name: "bad/name.txt".into(),
             }),
             Err(DesktopOperationError::InvalidName)
         );

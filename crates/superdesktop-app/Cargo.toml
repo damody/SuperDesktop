@@ -28,3 +28,6 @@ shell-installer = { path = "../shell-installer" }
 shell-provider-protocol = { path = "../shell-provider-protocol" }
 taskbar-ui = { path = "../taskbar-ui" }
 serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_linux.workspace = true

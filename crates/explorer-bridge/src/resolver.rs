@@ -101,12 +101,22 @@ fn validate(path: &Path) -> Result<(PathBuf, String), &'static str> {
     if !path.is_absolute() {
         return Err("not-absolute");
     }
+    #[cfg(windows)]
     let metadata = fs::symlink_metadata(path).map_err(|_| "missing")?;
+    // Linux installs usually expose the program through a symlink
+    // (`/usr/bin/superexplorer`); identity uses the canonical target.
+    #[cfg(not(windows))]
+    let metadata = fs::metadata(path).map_err(|_| "missing")?;
     if !metadata.is_file() {
         return Err("not-regular-file");
     }
+    #[cfg(windows)]
     if std::os::windows::fs::MetadataExt::file_attributes(&metadata) & 0x400 != 0 {
         return Err("reparse-point");
+    }
+    #[cfg(not(windows))]
+    if std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o111 == 0 {
+        return Err("not-executable");
     }
     let canonical = path.canonicalize().map_err(|_| "canonicalize")?;
     let identity = identity_from(&canonical, &metadata);
@@ -134,7 +144,7 @@ fn identity_from(canonical: &Path, metadata: &fs::Metadata) -> String {
 pub fn redact(path: &Path) -> String {
     path.file_name()
         .and_then(|name| name.to_str())
-        .map(|name| format!("<redacted>\\{name}"))
+        .map(|name| format!("<redacted>{}{name}", std::path::MAIN_SEPARATOR))
         .unwrap_or_else(|| "<redacted>".into())
 }
 
@@ -144,6 +154,15 @@ mod tests {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    /// Candidates must be executable on Unix; Windows has no mode bits.
+    fn executable(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _ = path;
+    }
     fn temp() -> PathBuf {
         std::env::temp_dir().join(format!(
             "superdesktop-resolver-{}-{}",
@@ -163,6 +182,8 @@ mod tests {
             .unwrap()
             .write_all(b"x")
             .unwrap();
+        executable(&setting);
+        executable(&developer);
         let resolver = ExecutableResolver {
             setting: Some(setting.clone()),
             developer_release: developer,
@@ -218,6 +239,8 @@ mod tests {
         };
         fs::write(&adjacent, b"adjacent").unwrap();
         fs::write(&installed, b"installed").unwrap();
+        executable(&adjacent);
+        executable(&installed);
         let (resolved, _) = resolver.resolve_with_installations(
             std::iter::from_fn(|| -> Option<PathBuf> { panic!("local executable takes precedence") }),
         ).unwrap();

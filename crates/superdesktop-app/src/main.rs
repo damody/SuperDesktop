@@ -1,7 +1,7 @@
 //! SuperDesktop composition-root entry point.
 
-#[cfg(not(windows))]
-compile_error!("SuperDesktop is supported only on Windows targets.");
+#[cfg(not(any(windows, target_os = "linux")))]
+compile_error!("SuperDesktop is supported only on Windows and Linux targets.");
 
 use superdesktop_app::{
     ExecutionRequest, run_owned_hotkey_verification_for, run_preflight, run_product,
@@ -10,6 +10,29 @@ use superdesktop_app::{
 
 fn main() {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    #[cfg(target_os = "linux")]
+    {
+        platform_win::common::admission::prefer_xwayland_for_panels();
+        // Desktop environments bind global shortcuts to commands; this
+        // forwards one to the running SuperDesktop instance.
+        if args.first().is_some_and(|arg| arg == "--shell-action") {
+            use platform_win::common::shell_hotkey::{ShellHotkeyAction, send_shell_action};
+            let Some(action) = args
+                .get(1)
+                .and_then(|value| value.to_str())
+                .and_then(ShellHotkeyAction::from_name)
+            else {
+                eprintln!("unknown shell action");
+                std::process::exit(2);
+            };
+            if let Err(reason) = send_shell_action(action) {
+                eprintln!("shell action failed: {reason}");
+                std::process::exit(3);
+            }
+            return;
+        }
+    }
+    #[cfg(windows)]
     if args
         .first()
         .is_some_and(|arg| arg == "--guardian-parent-fixture")

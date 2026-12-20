@@ -415,6 +415,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "runs powershell.exe / certutil.exe")]
     fn pass_failure_missing_artifact_and_timeout_are_distinct() {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
@@ -472,6 +473,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "runs powershell.exe / certutil.exe")]
     fn explorer_free_case_rejects_a_report_without_absence_and_recovery_proof() {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")

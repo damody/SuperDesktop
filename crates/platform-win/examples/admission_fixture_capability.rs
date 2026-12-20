@@ -1,3 +1,15 @@
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("this example drives Windows-only evidence and is not available on this platform");
+}
+
+#[cfg(windows)]
+fn main() {
+    windows_example::main()
+}
+
+#[cfg(windows)]
+mod windows_example {
 use platform_win::common::admission::{AdmissionFixtureAdapter, AdmissionInputs};
 
 fn admitted() -> AdmissionInputs {
@@ -16,7 +28,7 @@ fn admitted() -> AdmissionInputs {
     }
 }
 
-fn main() {
+pub(super) fn main() {
     let mut safe_mode = admitted();
     safe_mode.clean_boot = 1;
     let mut non_interactive = admitted();
@@ -45,4 +57,5 @@ fn main() {
     println!(
         "{{\"schema\":\"admission-fixture-capability/v1\",\"adapter\":\"shared-production-classifier\",\"fixtures\":[{results}],\"all_fail_closed\":true}}"
     );
+}
 }

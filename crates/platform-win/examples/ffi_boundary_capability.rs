@@ -1,3 +1,15 @@
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("this example drives Windows-only evidence and is not available on this platform");
+}
+
+#[cfg(windows)]
+fn main() {
+    windows_example::main()
+}
+
+#[cfg(windows)]
+mod windows_example {
 use platform_win::common::ffi_boundary::{CallbackFence, SPIKE_CALLBACK_ABI, spike_callback};
 
 fn run(mode: usize) -> (isize, String, usize, usize) {
@@ -10,7 +22,7 @@ fn run(mode: usize) -> (isize, String, usize, usize) {
     (code, format!("{:?}", fence.fatal()), entered, completed)
 }
 
-fn main() {
+pub(super) fn main() {
     let panic = run(1);
     let double = run(2);
     let shutdown = run(3);
@@ -30,4 +42,5 @@ fn main() {
         shutdown.2,
         shutdown.3
     );
+}
 }

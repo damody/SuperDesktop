@@ -2785,10 +2785,49 @@ fn verification_task_overlay(task: &AccessibleTask) -> taskbar_ui::TaskOverlay {
 
 fn hwnd(window: &gpui::Window) -> Result<isize, &'static str> {
     let handle = HasWindowHandle::window_handle(window).map_err(|_| "gpui-window-handle")?;
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return Err("gpui-non-win32-hwnd");
-    };
-    Ok(handle.hwnd.get())
+    #[cfg(windows)]
+    {
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+            return Err("gpui-non-win32-hwnd");
+        };
+        Ok(handle.hwnd.get())
+    }
+    // The Linux platform layer addresses windows by their X11 window id.
+    #[cfg(not(windows))]
+    match handle.as_raw() {
+        RawWindowHandle::Xlib(handle) => isize::try_from(handle.window).map_err(|_| "gpui-x11-window"),
+        RawWindowHandle::Xcb(handle) => Ok(handle.window.get() as isize),
+        _ => Err("gpui-non-x11-window"),
+    }
+}
+
+#[cfg(windows)]
+fn gpui_platform() -> Result<Rc<dyn gpui::Platform>, &'static str> {
+    let platform = gpui_windows::WindowsPlatform::new(false).map_err(|_| "gpui-platform")?;
+    Ok(Rc::new(platform))
+}
+
+/// Linux picks Wayland or X11 from the session; `main` steers GNOME Wayland
+/// sessions to XWayland so the panels can be positioned as docks.
+#[cfg(target_os = "linux")]
+fn gpui_platform() -> Result<Rc<dyn gpui::Platform>, &'static str> {
+    Ok(gpui_linux::current_platform(false))
+}
+
+#[cfg(windows)]
+fn return_to_default_shell() -> Result<(), String> {
+    crate::restore_default_explorer_registration().and_then(|_| {
+        platform_win::common::explorer_recovery::recover_explorer_shell()
+            .map(|_| ())
+            .map_err(str::to_owned)
+    })
+}
+
+/// Linux never replaces the desktop shell, so quitting hands the session back
+/// to the desktop environment's own panels.
+#[cfg(not(windows))]
+fn return_to_default_shell() -> Result<(), String> {
+    Ok(())
 }
 
 fn options(
@@ -4839,8 +4878,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     let persisted_settings = Rc::new(RefCell::new(persisted_settings));
     let terminal = Rc::new(RefCell::new(None::<Result<(), &'static str>>));
     let terminal_for_app = Rc::clone(&terminal);
-    let platform = gpui_windows::WindowsPlatform::new(false).map_err(|_| "gpui-platform")?;
-    gpui::Application::with_platform(Rc::new(platform))
+    gpui::Application::with_platform(gpui_platform()?)
         .with_quit_mode(gpui::QuitMode::Explicit)
         .run(move |cx: &mut App| {
             {
@@ -6466,11 +6504,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                         }
                                                     }
                                                     TaskbarContextCommand::ReturnToDefaultExplorer if owns_shell => {
-                                                        match crate::restore_default_explorer_registration().and_then(|_| {
-                                                            platform_win::common::explorer_recovery::recover_explorer_shell()
-                                                                .map(|_| ())
-                                                                .map_err(str::to_owned)
-                                                        }) {
+                                                        match return_to_default_shell() {
                                                             Ok(_) => {
                                                                 trace_action("explorer-return:verified");
                                                                 app.quit();
@@ -8487,8 +8521,10 @@ mod live_parity_tests {
 
     #[test]
     fn closed_desktop_pins_keep_their_order_even_on_displays_without_windows() {
-        let closed = r"C:\Apps\Closed.exe";
-        let running = r"C:\Apps\Running.exe";
+        #[cfg(windows)]
+        let (closed, running) = (r"C:\Apps\Closed.exe", r"C:\Apps\Running.exe");
+        #[cfg(not(windows))]
+        let (closed, running) = ("/apps/Closed.desktop", "/apps/Running.desktop");
         let windows = vec![super::OwnedTaskWindow {
             hwnd_identity: 1,
             process_id: 2,

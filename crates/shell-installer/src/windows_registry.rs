@@ -3,6 +3,7 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 use serde::Deserialize;
@@ -193,13 +194,18 @@ pub(crate) fn verify_product_identity(
 }
 
 pub(crate) fn probe_guardian_recovery(guardian_path: &Path) -> Result<(), InstallerError> {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut child = Command::new(guardian_path)
+    let mut command = Command::new(guardian_path);
+    command
         .arg("--installer-recovery-probe")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command
         .spawn()
         .map_err(|error| {
             InstallerError::PreflightRejected(format!("guardian-recovery-probe:{error}"))

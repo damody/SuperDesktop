@@ -3,6 +3,18 @@
 //! It neither creates a window nor invokes AppBar, Shell Hook, Explorer, or a
 //! work-area mutation API. Each unsafe operation documents its local invariant.
 
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("this example drives Windows-only evidence and is not available on this platform");
+}
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    windows_example::main()
+}
+
+#[cfg(windows)]
+mod windows_example {
 use std::{
     ffi::c_void,
     mem::{align_of, size_of},
@@ -502,7 +514,7 @@ fn collect() -> Result<Inputs, Error> {
     })
 }
 
-fn main() -> ExitCode {
+pub(super) fn main() -> ExitCode {
     let (disposition, admitted, detail) = match collect() {
         Ok(input) => {
             let (d, a) = classify(&input);
@@ -609,4 +621,5 @@ mod tests {
             r"C:\Windows"
         ));
     }
+}
 }

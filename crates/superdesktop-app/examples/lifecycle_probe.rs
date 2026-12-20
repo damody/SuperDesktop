@@ -1,3 +1,15 @@
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("this example drives Windows-only evidence and is not available on this platform");
+}
+
+#[cfg(windows)]
+fn main() {
+    windows_example::main()
+}
+
+#[cfg(windows)]
+mod windows_example {
 use platform_win::common::{
     admission::probe_current_session,
     explorer_recovery::{ShellRecoveryOutcome, TrustedExplorer, recover_explorer_shell},
@@ -99,7 +111,7 @@ fn powershell_explorer_count() -> Result<u32, &'static str> {
         .map_err(|_| "explorer-count-parse")
 }
 
-fn main() {
+pub(super) fn main() {
     match run() {
         Ok(value) => println!(
             "{}",
@@ -110,4 +122,5 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
 }

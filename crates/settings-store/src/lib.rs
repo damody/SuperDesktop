@@ -1,7 +1,7 @@
 //! Versioned, platform-neutral settings schema and persistence boundary.
 
-#[cfg(not(windows))]
-compile_error!("SuperDesktop is supported only on Windows targets.");
+#[cfg(not(any(windows, target_os = "linux")))]
+compile_error!("SuperDesktop is supported only on Windows and Linux targets.");
 
 mod json;
 mod schema;

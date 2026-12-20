@@ -4,6 +4,18 @@
 //! restricted child and exits. `--guardian-child` accepts authority only from
 //! its inherited parent handle and sealed pipe claim.
 
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("this example drives Windows-only evidence and is not available on this platform");
+}
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    windows_example::main()
+}
+
+#[cfg(windows)]
+mod windows_example {
 use std::{
     path::Path,
     time::{Duration, Instant},
@@ -210,7 +222,7 @@ fn controller() -> Result<String, String> {
     ))
 }
 
-fn main() -> std::process::ExitCode {
+pub(super) fn main() -> std::process::ExitCode {
     let result = if has_flag("--guardian-child") {
         guardian_child()
     } else if has_flag("--lease-parent") {
@@ -229,4 +241,5 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::from(3)
         }
     }
+}
 }

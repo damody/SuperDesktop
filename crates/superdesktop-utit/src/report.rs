@@ -237,6 +237,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "runs powershell.exe / certutil.exe")]
     fn validator_rejects_duplicate_count_decision_and_hash_drift() {
         let root = std::env::temp_dir().join(format!("utit-report-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();

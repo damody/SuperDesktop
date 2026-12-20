@@ -1,3 +1,24 @@
+//! Taskbar progress and attention provider. Windows implements the
+//! `ITaskbarList4` class object; Linux listens for Unity LauncherEntry
+//! updates (`linux.rs`).
+
+#[cfg(target_os = "linux")]
+mod linux;
+
+#[cfg(target_os = "linux")]
+fn main() {
+    if linux::run().is_err() {
+        std::process::exit(1);
+    }
+}
+
+#[cfg(windows)]
+fn main() {
+    windows_host::main()
+}
+
+#[cfg(windows)]
+mod windows_host {
 use std::{
     collections::BTreeMap,
     ffi::c_void,
@@ -409,7 +430,7 @@ fn run() -> Result<()> {
     result
 }
 
-fn main() {
+pub(super) fn main() {
     if run().is_err() {
         std::process::exit(1);
     }
@@ -433,4 +454,5 @@ mod tests {
         state.changed();
         assert_eq!(updates.try_recv(), Ok(()));
     }
+}
 }

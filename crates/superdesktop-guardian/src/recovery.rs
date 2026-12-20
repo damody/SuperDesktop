@@ -323,6 +323,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows terminal path fixture")]
     fn invocation_accepts_only_explicit_inherited_roles_and_absolute_terminal() {
         let args = [
             "--guardian-child",

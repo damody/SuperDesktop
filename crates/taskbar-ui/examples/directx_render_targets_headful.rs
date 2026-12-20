@@ -1,5 +1,17 @@
 #![windows_subsystem = "windows"]
 
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("this example drives Windows-only evidence and is not available on this platform");
+}
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    windows_example::main()
+}
+
+#[cfg(windows)]
+mod windows_example {
 use std::{
     cell::Cell,
     fs,
@@ -236,7 +248,7 @@ fn run(report: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
-fn main() -> ExitCode {
+pub(super) fn main() -> ExitCode {
     let Some(report) = std::env::args_os().nth(1).map(PathBuf::from) else {
         return ExitCode::FAILURE;
     };
@@ -251,4 +263,5 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
 }

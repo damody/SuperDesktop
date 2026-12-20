@@ -4,6 +4,18 @@
 //! and Shell Hook target, the other induces a controlled activation event. It never
 //! obtains, hides, moves, closes, or otherwise mutates an Explorer-owned window.
 
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("this example drives Windows-only evidence and is not available on this platform");
+}
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    windows_example::main()
+}
+
+#[cfg(windows)]
+mod windows_example {
 use std::{
     mem::zeroed,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -347,7 +359,7 @@ fn run() -> Result<String, String> {
     ))
 }
 
-fn main() -> std::process::ExitCode {
+pub(super) fn main() -> std::process::ExitCode {
     match run() {
         Ok(trace) => {
             println!("{trace}");
@@ -361,4 +373,5 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::from(2)
         }
     }
+}
 }

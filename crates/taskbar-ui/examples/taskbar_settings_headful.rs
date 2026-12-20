@@ -1,5 +1,17 @@
 #![windows_subsystem = "windows"]
 
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("this example drives Windows-only evidence and is not available on this platform");
+}
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    windows_example::main()
+}
+
+#[cfg(windows)]
+mod windows_example {
 use std::{cell::RefCell, path::PathBuf, process::ExitCode, rc::Rc, time::Duration};
 
 use explorer_i18n::{AppLocale, Catalog};
@@ -59,7 +71,7 @@ fn hwnd(window: &gpui::Window) -> Result<isize, &'static str> {
     Ok(handle.hwnd.get())
 }
 
-fn main() -> ExitCode {
+pub(super) fn main() -> ExitCode {
     let surface = std::env::args()
         .skip_while(|arg| arg != "--surface")
         .nth(1)
@@ -275,4 +287,5 @@ fn main() -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
 }

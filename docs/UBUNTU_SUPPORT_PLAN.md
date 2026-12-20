@@ -127,7 +127,7 @@ Workspace 16 個 crate，約 7 萬行，全部假設 Windows（`platform-win`、
 
 | # | 決策 | 理由 |
 |---|---|---|
-| D1 | `platform-linux` 以 Cargo 相依改名掛在 `platform_win` 名下 | 呼叫點零改動、Windows 程式碼不動；缺點是名稱誤導，在 crate 文件說明 |
+| D1 | `platform-win` 在 Linux 上 `pub use platform_linux::common`（Cargo 相依改名不可行：同名相依在不同 target 不能指向不同路徑） | 呼叫點零改動、Windows 程式碼不動；缺點是名稱誤導，在 crate 文件說明 |
 | D2 | GNOME Wayland 走 XWayland | mutter 沒有 layer-shell 與定位能力，原生 Wayland 下面板無法固定在底部 |
 | D3 | vendor 補 Linux 套件並提交 | 維持 repo 離線建置的作法；Windows 解析同一份 lock 也需要這些套件存在 |
 | D4 | vendor checksum 不改 repo，Linux 用外部副本 | 避免動到使用者 Windows 工作目錄正在用的檔案 |

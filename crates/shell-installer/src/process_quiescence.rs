@@ -105,6 +105,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows shell registration paths")]
     fn uninstall_guard_only_matches_shell_registration_for_this_installation() {
         let target = Path::new(r"D:\Applications\Super Desktop");
         assert!(shell_uses_installation(

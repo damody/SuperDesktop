@@ -1,9 +1,9 @@
 use std::{
     io::{BufRead, BufReader, Write},
     process::{Command, Stdio},
-    thread,
-    time::Duration,
 };
+#[cfg(windows)]
+use std::{thread, time::Duration};
 
 use shell_provider_protocol::{TaskbarStateHostRequest, TaskbarStateHostResponse};
 
@@ -45,6 +45,7 @@ fn host_returns_health_snapshot_and_clean_shutdown() {
 }
 
 #[test]
+#[cfg(windows)]
 fn ordinary_itaskbarlist3_calls_publish_progress_snapshot() {
     let mut host = Command::new(env!("CARGO_BIN_EXE_taskbar-state-host"))
         .stdin(Stdio::piped())

@@ -2,7 +2,6 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs,
-    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -11,7 +10,22 @@ use crate::ResolvedExecutable;
 pub const INITIAL_PATH_ENV: &str = "EXPLORER_INITIAL_PATH";
 pub const WIN_E_ENV: &str = "SUPEREXPLORER_WIN_E";
 pub(crate) const REUSE_INITIAL_FOLDER_ENV: &str = "SUPEREXPLORER_REUSE_INITIAL_FOLDER";
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+/// Metadata of a launch target. Windows refuses reparse points; Linux
+/// follows symbolic links (the target is canonicalized afterwards).
+#[cfg(windows)]
+fn target_metadata(path: &Path) -> Option<fs::Metadata> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+}
+
+#[cfg(not(windows))]
+fn target_metadata(path: &Path) -> Option<fs::Metadata> {
+    fs::metadata(path).ok()
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaunchSpec {
@@ -54,8 +68,8 @@ pub fn build_folder_launch(
     if !directory.is_absolute() {
         return Err("invalid-initial-directory");
     }
-    let metadata = fs::symlink_metadata(directory).map_err(|_| "invalid-initial-directory")?;
-    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    let metadata = target_metadata(directory).ok_or("invalid-initial-directory")?;
+    if !metadata.is_dir() {
         return Err("invalid-initial-directory");
     }
     let canonical = directory
@@ -85,8 +99,8 @@ pub fn build_reveal_launch(
     if !file.is_absolute() {
         return Err(INVALID_TARGET);
     }
-    let metadata = fs::symlink_metadata(file).map_err(|_| INVALID_TARGET)?;
-    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    let metadata = target_metadata(file).ok_or(INVALID_TARGET)?;
+    if !metadata.is_file() {
         return Err(INVALID_TARGET);
     }
     let canonical = file.canonicalize().map_err(|_| INVALID_TARGET)?;

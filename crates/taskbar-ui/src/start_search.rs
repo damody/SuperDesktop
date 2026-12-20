@@ -606,6 +606,16 @@ mod tests {
     use futures::{executor::block_on, pin_mut};
     use gpui::Platform;
 
+    #[cfg(windows)]
+    fn test_platform() -> gpui_windows::WindowsPlatform {
+        gpui_windows::WindowsPlatform::new(true).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn test_platform() -> std::rc::Rc<dyn Platform> {
+        gpui_linux::current_platform(true)
+    }
+
     #[test]
     fn shared_application_icons_bound_storage_and_expire_failed_lookups_first() {
         let mut cache = ApplicationIcons::default();
@@ -654,7 +664,7 @@ mod tests {
 
     #[test]
     fn application_search_reuses_fresh_catalog_matches_and_preserves_shortcut_names() {
-        let platform = gpui_windows::WindowsPlatform::new(true).unwrap();
+        let platform = test_platform();
         let background = platform.background_executor();
         let search = StartSearch::default();
         let mut app = settings_catalog().remove(0);
@@ -702,7 +712,7 @@ mod tests {
 
     #[test]
     fn application_catalogs_publish_matches_independently() {
-        let platform = gpui_windows::WindowsPlatform::new(true).unwrap();
+        let platform = test_platform();
         let background = platform.background_executor();
         let mut classic = settings_catalog().remove(0);
         classic.id = r"path:c:\fixture\calculator.lnk".into();
@@ -757,12 +767,12 @@ mod tests {
 
     #[test]
     fn explicit_path_arrives_while_a_directory_scan_holds_the_files_gate() {
-        let platform = gpui_windows::WindowsPlatform::new(true).unwrap();
+        let platform = test_platform();
         let background = platform.background_executor();
         let search = StartSearch::default();
         let _blocked_scan = search.files.try_lock().unwrap();
         let directory = std::env::current_dir().unwrap();
-        let text = format!("\"{}\\\"", directory.display());
+        let text = format!("\"{}{}\"", directory.display(), std::path::MAIN_SEPARATOR);
         let result = resolve_launcher_path(&text).unwrap();
         assert!(result.activation.id.0.starts_with("folder:"));
         let query = Arc::new(SearchQuery {
@@ -789,7 +799,7 @@ mod tests {
 
     #[test]
     fn indexed_files_arrive_while_local_scan_is_blocked() {
-        let platform = gpui_windows::WindowsPlatform::new(true).unwrap();
+        let platform = test_platform();
         let background = platform.background_executor();
         let directory = std::env::current_dir().unwrap();
         let search = StartSearch::with_indexed_paths(move |_, _, _| vec![directory.clone()]);
@@ -830,7 +840,7 @@ mod tests {
 
     #[test]
     fn indexed_results_use_the_launcher_folder_route_and_skip_cancelled_queries() {
-        let platform = gpui_windows::WindowsPlatform::new(true).unwrap();
+        let platform = test_platform();
         let directory = std::env::current_dir().unwrap();
         let search = StartSearch::with_indexed_paths(move |query, _, _| {
             assert_eq!(query, "folder");
@@ -868,7 +878,7 @@ mod tests {
 
     #[test]
     fn settings_arrive_while_files_wait_and_remain_available_after_timeout() {
-        let platform = gpui_windows::WindowsPlatform::new(true).unwrap();
+        let platform = test_platform();
         let background = platform.background_executor();
         let search = StartSearch::default().with_settings_locale(Catalog::new(AppLocale::ZhTw));
         let _blocked_files = search.files.try_lock().unwrap();
@@ -903,7 +913,10 @@ mod tests {
             assert_eq!(settings.state, SearchProviderState::Complete);
             assert_eq!(settings.results[0].id, "settings:display");
             assert_eq!(settings.results[0].title, "顯示設定");
+            #[cfg(windows)]
             assert_eq!(settings.results[0].activation.id.0, "settings:ms-settings:display");
+            #[cfg(not(windows))]
+            assert_eq!(settings.results[0].activation.id.0, "settings:gnome-control-center:display");
             eprintln!("settings available after {:.2?}", start.elapsed());
             let files = files.await;
             assert_eq!(files.state, SearchProviderState::TimedOut);
@@ -926,7 +939,7 @@ mod tests {
 
     #[test]
     fn a_superseded_query_skips_provider_work() {
-        let platform = gpui_windows::WindowsPlatform::new(true).unwrap();
+        let platform = test_platform();
         let batch = block_on(StartSearch::default().run(
             Arc::new(SearchQuery {
                 generation: 4,

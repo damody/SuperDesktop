@@ -388,7 +388,11 @@ mod tests {
         let directory = TempDirectory::new();
         let outside = TempDirectory::new();
         let link = directory.0.join("link");
-        if std::os::windows::fs::symlink_dir(&outside.0, &link).is_ok() {
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&outside.0, &link).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside.0, &link).is_ok();
+        if linked {
             let guard = FixtureRootGuard::new(&directory.0).unwrap();
             let target = link.join("settings.json");
             assert!(matches!(

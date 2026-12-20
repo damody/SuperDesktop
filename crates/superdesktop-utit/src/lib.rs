@@ -1,7 +1,7 @@
 //! SuperDesktop UI Test Integration Tool.
 
-#[cfg(not(windows))]
-compile_error!("SuperDesktop UTIT is supported only on Windows targets.");
+#[cfg(not(any(windows, target_os = "linux")))]
+compile_error!("SuperDesktop UTIT is supported only on Windows and Linux targets.");
 
 mod catalog;
 mod cli;

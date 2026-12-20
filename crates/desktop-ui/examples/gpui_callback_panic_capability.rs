@@ -4,6 +4,18 @@
 //! real resize reaches the backend's WM_SIZE path. The controller survives an
 //! abort and records whether typed-fatal and terminal markers were produced.
 
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("this example drives Windows-only evidence and is not available on this platform");
+}
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    windows_example::main()
+}
+
+#[cfg(windows)]
+mod windows_example {
 use std::{cell::Cell, fs, process::Command, rc::Rc, time::Duration};
 
 use gpui::{
@@ -198,7 +210,7 @@ fn controller() -> Result<(), String> {
     Ok(())
 }
 
-fn main() -> std::process::ExitCode {
+pub(super) fn main() -> std::process::ExitCode {
     let result = if std::env::args().any(|value| value == "--panic-child") {
         panic_child()
     } else if std::env::args().any(|value| value == "--controller") {
@@ -213,4 +225,5 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::from(3)
         }
     }
+}
 }
