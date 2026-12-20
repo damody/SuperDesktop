@@ -151,6 +151,12 @@ pub struct ShellHotkeys {
 
 impl ShellHotkeys {
     pub fn start() -> Result<Self, String> {
+        Self::start_with_wake(|| {})
+    }
+
+    /// `wake` runs on the socket thread after each queued action. It must
+    /// return promptly without blocking.
+    pub fn start_with_wake(wake: impl Fn() + Send + 'static) -> Result<Self, String> {
         let path = socket_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| format!("socket directory: {error}"))?;
@@ -164,7 +170,7 @@ impl ShellHotkeys {
         let worker_stopped = Arc::clone(&stopped);
         let worker = std::thread::Builder::new()
             .name("superdesktop-shell-actions".into())
-            .spawn(move || serve(listener, &worker_stopped))
+            .spawn(move || serve(listener, &worker_stopped, &wake))
             .map_err(|error| error.to_string())?;
         Ok(Self {
             stopped,
@@ -207,7 +213,7 @@ impl ShellHotkeys {
     }
 }
 
-fn serve(listener: UnixListener, stopped: &AtomicBool) {
+fn serve(listener: UnixListener, stopped: &AtomicBool, wake: &dyn Fn()) {
     while !stopped.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -216,7 +222,7 @@ fn serve(listener: UnixListener, stopped: &AtomicBool) {
                 for line in BufReader::new(stream).lines().take(16).map_while(Result::ok) {
                     if let Some(action) = ShellHotkeyAction::from_name(line.trim()) {
                         request(action);
-                        super::taskbar::request_taskbar_refresh();
+                        wake();
                     }
                 }
             }

@@ -308,6 +308,34 @@ pub(crate) fn special_folder_icon(path: &Path) -> Option<&'static str> {
 
 /// Rehydrates saved files from the admitted roots and saved local folders.
 pub fn restore_persisted_result(id: &str) -> Option<SearchResult> {
+    restore_persisted_results(std::iter::once(id)).next()
+}
+
+/// Restores saved results, resolving the file roots at most once.
+pub fn restore_persisted_results<'a>(
+    ids: impl IntoIterator<Item = &'a str>,
+) -> impl Iterator<Item = SearchResult> {
+    restore_persisted_results_with(ids, canonical_file_roots)
+}
+
+fn restore_persisted_results_with<'a>(
+    ids: impl IntoIterator<Item = &'a str>,
+    canonical_roots: impl Fn() -> Vec<PathBuf>,
+) -> impl Iterator<Item = SearchResult> {
+    let roots = std::cell::OnceCell::new();
+    ids.into_iter().filter_map(move |id| {
+        restore_persisted_path(id, || roots.get_or_init(&canonical_roots).as_slice())
+    })
+}
+
+fn canonical_file_roots() -> Vec<PathBuf> {
+    default_file_roots().into_iter().filter_map(|root| root.canonicalize().ok()).collect()
+}
+
+fn restore_persisted_path<'a>(
+    id: &str,
+    canonical_roots: impl FnOnce() -> &'a [PathBuf],
+) -> Option<SearchResult> {
     if let Some(path) = id.strip_prefix("folder:") {
         let resolved = resolve_launcher_path(path).filter(|result| result.id == id)?;
         let path = Path::new(resolved.activation.id.0.strip_prefix("folder:")?);
@@ -324,7 +352,7 @@ pub fn restore_persisted_result(id: &str) -> Option<SearchResult> {
             .then(|| application_result(&entry));
     }
     let canonical = path.canonicalize().ok()?;
-    if !canonical.is_file() || !is_path_within(&canonical, &default_file_roots()) {
+    if !canonical.is_file() || !canonical_roots().iter().any(|root| canonical.starts_with(root)) {
         return None;
     }
     Some(result_for_path(&canonical, SearchCategory::File, false))
@@ -455,6 +483,30 @@ pub fn packaged_application_icon(aumid: &str, edge: u32) -> Option<IconData> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoring_recent_files_checks_shared_roots_once_and_rejects_other_files() {
+        let root = std::env::temp_dir().join(format!("superdesktop-recent-{}", std::process::id()));
+        let documents = root.join("文件");
+        fs::create_dir_all(&documents).unwrap();
+        let first = documents.join("第一份.txt");
+        let second = documents.join("第二份.txt");
+        let outside = root.join("其它文件.txt");
+        for file in [&first, &second, &outside] {
+            fs::write(file, b"fixture").unwrap();
+        }
+        let ids = [&first, &outside, &second].map(|file| resolve_launcher_path(file.to_str().unwrap()).unwrap().id);
+        let loads = std::cell::Cell::new(0);
+        let restored = restore_persisted_results_with(ids.iter().map(String::as_str), || {
+            loads.set(loads.get() + 1);
+            vec![documents.canonicalize().unwrap()]
+        })
+        .map(|item| item.title)
+        .collect::<Vec<_>>();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(loads.get(), 1);
+        assert_eq!(restored, ["第一份.txt", "第二份.txt"]);
+    }
 
     #[test]
     fn launcher_paths_are_absolute_posix_paths() {

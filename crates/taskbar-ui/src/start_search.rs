@@ -791,7 +791,7 @@ mod tests {
 
     #[test]
     fn missing_explicit_path_does_not_wait_for_a_directory_scan() {
-        let platform = gpui_windows::WindowsPlatform::new(true).unwrap();
+        let platform = test_platform();
         let background = platform.background_executor();
         let search = StartSearch::default();
         let _blocked_scan = search.files.try_lock().unwrap();
