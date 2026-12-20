@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
@@ -7287,10 +7288,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 attention.tick(now);
                             }
                             let attention_windows = refresh_attention.borrow().active_windows();
-                            let (taskbar_settings, reduce_motion) = {
-                                let settings = refresh_settings.borrow();
-                                (settings.taskbar.clone(), settings.accessibility.reduce_motion || force_reduce_motion)
-                            };
+                            let settings = refresh_settings.borrow();
+                            let taskbar_settings = &settings.taskbar;
+                            let taskbar_settings_changed =
+                                presented_settings.as_ref() != Some(taskbar_settings);
+                            let reduce_motion = settings.accessibility.reduce_motion || force_reduce_motion;
                             let local_windows = taskbar_settings.all_monitors
                                 && taskbar_settings.windows_on_current_monitor;
                             if layout_changed && local_windows {
@@ -7445,12 +7447,25 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 && !flyout_due
                                 && !tasks_changed
                                 && refreshed_geometries.is_empty()
-                                && presented_settings.as_ref() == Some(&taskbar_settings)
+                                && !taskbar_settings_changed
                                 && presented_fullscreen == fullscreen_monitor
                                 && presented_reduce_motion == Some(reduce_motion)
                             {
                                 continue;
                             }
+                            let taskbar_settings = match presented_settings.as_ref() {
+                                Some(presented) if !taskbar_settings_changed => {
+                                    Cow::Borrowed(presented)
+                                }
+                                _ => {
+                                    if trace_presentations {
+                                        trace_action("taskbar:settings-snapshot-copied");
+                                    }
+                                    Cow::Owned(taskbar_settings.clone())
+                                }
+                            };
+                            // Work inside the application update can save new settings.
+                            drop(settings);
                             presentation_pending = false;
                             active_animations = false;
                             next_flyout_refresh = now + Duration::from_millis(500);
@@ -7907,7 +7922,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 presentation_pending = true;
                                 report_error("taskbar:refresh-update", error);
                             } else {
-                                presented_settings = Some(taskbar_settings);
+                                if let Cow::Owned(taskbar_settings) = taskbar_settings {
+                                    presented_settings = Some(taskbar_settings);
+                                }
                                 presented_fullscreen = fullscreen_monitor;
                                 presented_reduce_motion = Some(reduce_motion);
                                 presented_system_status = current_system_snapshot;

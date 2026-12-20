@@ -21,6 +21,7 @@ $environment = [Collections.Generic.Dictionary[string,string]]::new()
 $environment.Add('LOCALAPPDATA', $runDirectory)
 $environment.Add('SUPERDESKTOP_VERIFICATION_SURFACE', $null)
 $environment.Add('SUPERDESKTOP_VERIFICATION_STATE_MATRIX', $null)
+$environment.Add('SUPERDESKTOP_VERIFICATION_TRACE_PRESENTATION', '1')
 $environment.Add('SUPERDESKTOP_ACTION_TRACE', $trace)
 $preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), 7000, $environment)
 try {
@@ -48,7 +49,12 @@ $changes = @(
     }
 )
 $clockUpdates = @($events | Where-Object { $_ -match ' clock:updated$' })
+$presentationCount = @($events -match ' taskbar:presentation$').Count
+$settingsCopyCount = @($events -match ' taskbar:settings-snapshot-copied$').Count
 if ($changes.Count -lt 2 -or $changes[0] -ge $start + 1500 -or $clockUpdates.Count -lt 3) {
     throw "Expected the task to appear, disappear and leave the clock running. See $trace."
 }
-Write-Output "Taskbar window changes and clock verified. See $trace."
+if ($presentationCount -lt 3 -or $settingsCopyCount -ne 1) {
+    throw "Expected unchanged settings to reuse one snapshot across the $presentationCount presentations. Saw $settingsCopyCount copies. See $trace."
+}
+Write-Output "Taskbar window changes and clock verified with $settingsCopyCount copy across $presentationCount presentations. See $trace."
