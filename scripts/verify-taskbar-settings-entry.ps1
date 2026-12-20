@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$Executable,
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-taskbar-settings-entry-' + [Guid]::NewGuid().ToString('N'))),
-    [switch]$VerifyAppearance
+    [switch]$VerifyAppearance,
+    [switch]$VerifyDocking
 )
 
 Set-StrictMode -Version Latest
@@ -87,7 +88,11 @@ function Show-SettingsControl([string]$Label) {
     $preview.ScrollOwnedWindowAt($scrollbar.Window, $x, $y, 18000)
     Start-Sleep -Milliseconds 80
     for ($step = 0; $step -lt 14; $step++) {
-        if (Find-VisibleControl $Label $scrollbar.Window) { return }
+        $control = Find-VisibleControl $Label $scrollbar.Window
+        if ($control) {
+            $centerY = $control.Bounds.Top + $control.Bounds.Height / 2
+            if ($centerY -gt $scrollbar.Bounds.Top -and $centerY -lt $scrollbar.Bounds.Bottom) { return }
+        }
         $preview.ScrollOwnedWindowAt($scrollbar.Window, $x, $y, -120)
         Start-Sleep -Milliseconds 80
     }
@@ -96,17 +101,25 @@ function Show-SettingsControl([string]$Label) {
 
 $initialTrace = Join-Path $root 'settings.log'
 $reopenTrace = Join-Path $root 'reopen.log'
+$originalBar = $null
+$dockedBar = $null
+$startBelowTaskbar = @()
+$bottomRestored = $false
 foreach ($reopen in @($false, $true)) {
     $trace = if ($reopen) { $reopenTrace } else { $initialTrace }
     $environment['SUPERDESKTOP_ACTION_TRACE'] = $trace
-    $captureMs = if ($VerifyAppearance) { 18000 } else { 14000 }
+    $captureMs = if ($VerifyAppearance -or $VerifyDocking) { 18000 } else { 14000 }
     $preview = [SuperDesktopPrivatePreview]::Start($exe, (Split-Path -Parent $exe), $captureMs, $environment)
     try {
         $null = Wait-For { Test-Trace ' taskbar:owned-surfaces:1$' } 'The taskbar did not start.'
         if (!$reopen) {
+            $originalBar = $preview.TaskbarClientBounds()
             [void]$preview.ClickStart()
             $null = Wait-For { Test-Trace ' start:catalog-ready-us:[0-9]+$' } 'The Start catalog did not load.'
             $null = Wait-For { Find-VisibleControl '開發工具' ($preview.StartMenuHandle()) } 'The initial Start category was missing.'
+            if ($VerifyDocking -and $preview.StartMenuClientBounds().Bottom -gt $originalBar.Top) {
+                throw "Start did not open above the bottom taskbar. See $trace."
+            }
             [void]$preview.ClickStart()
             $null = Wait-For { Test-Trace ' start:closed$' } 'The first Start menu did not close.'
         }
@@ -148,13 +161,65 @@ foreach ($reopen in @($false, $true)) {
                 throw "The appearance settings did not persist. See $settingsFile."
             }
         }
+        if ($VerifyDocking) {
+            if (!$reopen) {
+                Show-SettingsControl '工作列位置, 底部'
+                Click-Control '工作列位置, 底部'
+                $expectedSaves = if ($VerifyAppearance) { 5 } else { 3 }
+                $null = Wait-For { Test-Trace ' taskbar:settings-saved$' $expectedSaves } 'The taskbar position was not saved.'
+            }
+            Show-SettingsControl '工作列位置, 頂端'
+            $persisted = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
+            if ($persisted.taskbar.edge -ne 'top') {
+                throw "The top position did not persist. See $settingsFile."
+            }
+            $topBar = Wait-For {
+                $bar = $preview.TaskbarClientBounds()
+                if ($bar.Bottom -lt $originalBar.Top) { $bar }
+            } 'The taskbar did not move from the bottom to the top.'
+            if (!$reopen) {
+                $dockedBar = $topBar
+            } elseif ([Math]::Abs($topBar.Top - $dockedBar.Top) -gt 2) {
+                throw "The restarted taskbar did not retain the top position. See $trace."
+            }
+        }
         Click-Control '關閉工作列設定'
         [void]$preview.ClickSearch()
         $opens = if ($reopen) { 1 } else { 2 }
         $null = Wait-For { Test-Trace ' start:owned-opened$' $opens } 'The enabled taskbar Search button did not open the launcher.'
         $null = Wait-For { Test-Trace ' start:catalog-ready-us:[0-9]+$' $opens } 'The Start catalog did not load after changing settings.'
+        if ($VerifyDocking) {
+            $launcherBounds = $preview.StartMenuClientBounds()
+            $barBounds = $preview.TaskbarClientBounds()
+            if ($launcherBounds.Top -lt $barBounds.Bottom) {
+                throw "The launcher did not open below the top taskbar. See $trace."
+            }
+            $startBelowTaskbar += $launcherBounds.Top - $barBounds.Bottom
+        }
         if (Find-VisibleControl '開發工具' ($preview.StartMenuHandle())) {
             throw "The disabled Start category was still visible. See $trace."
+        }
+        if ($VerifyDocking -and $reopen) {
+            [void]$preview.ClickStart()
+            $null = Wait-For { Test-Trace ' start:closed$' } 'Start did not close before restoring the bottom position.'
+            $preview.OpenTaskbarContext()
+            Click-Control '工作列設定'
+            $null = Wait-For { Test-Trace ' taskbar:settings-opened$' 2 } 'Settings did not reopen from the top taskbar.'
+            Show-SettingsControl '工作列位置, 頂端'
+            Click-Control '工作列位置, 頂端'
+            $null = Wait-For { Test-Trace ' taskbar:settings-saved$' } 'The bottom position was not saved.'
+            $null = Wait-For {
+                [Math]::Abs($preview.TaskbarClientBounds().Top - $originalBar.Top) -le 2
+            } 'The taskbar did not restore its original bottom position.'
+            $persisted = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
+            if ($persisted.taskbar.edge -ne 'bottom') { throw "The settings did not restore the bottom edge. See $settingsFile." }
+            Click-Control '關閉工作列設定'
+            [void]$preview.ClickStart()
+            $null = Wait-For { Test-Trace ' start:owned-opened$' 2 } 'Start did not reopen from the restored bottom taskbar.'
+            if ($preview.StartMenuClientBounds().Bottom -gt $preview.TaskbarClientBounds().Top) {
+                throw "Start did not open above the restored bottom taskbar. See $trace."
+            }
+            $bottomRestored = $true
         }
         if (!$preview.WaitForExit($captureMs + 2000) -or $preview.ExitCode -ne 0) {
             throw "The private preview did not exit normally. See $trace."
@@ -173,6 +238,9 @@ foreach ($reopen in @($false, $true)) {
     startCategoryHiddenInBothRuns = $true
     highContrastVerifiedAfterRestart = [bool]$VerifyAppearance
     reducedMotionVerifiedAfterRestart = [bool]$VerifyAppearance
+    topTaskbarVerifiedAfterRestart = [bool]$VerifyDocking
+    bottomTaskbarRestored = $bottomRestored
+    launcherGapBelowTopTaskbarPixels = $startBelowTaskbar
     trace = $initialTrace
     restartTrace = $reopenTrace
 } | ConvertTo-Json | Tee-Object -FilePath (Join-Path $root 'results.json')

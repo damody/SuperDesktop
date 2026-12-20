@@ -432,7 +432,16 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
 
     public Rect StartMenuClientBounds()
     {
-        IntPtr window = StartMenuHandle();
+        return WindowClientBounds(StartMenuHandle());
+    }
+
+    public Rect TaskbarClientBounds()
+    {
+        return WindowClientBounds(TaskbarHandle());
+    }
+
+    private static Rect WindowClientBounds(IntPtr window)
+    {
         IntPtr previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
         try
         {
