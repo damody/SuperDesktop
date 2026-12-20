@@ -220,6 +220,7 @@ pub struct TaskbarStateReconciler {
 }
 
 impl TaskbarStateReconciler {
+    /// Accept a newer snapshot and report whether the displayed window state changed.
     pub fn apply(&mut self, update: TaskbarStateUpdate) -> bool {
         let TaskbarStateUpdate {
             connection_id,
@@ -238,7 +239,7 @@ impl TaskbarStateReconciler {
         self.connection_id = connection_id;
         self.host_generation = snapshot.host_generation;
         self.snapshot_generation = snapshot.snapshot_generation;
-        self.windows = snapshot
+        let windows = snapshot
             .windows
             .into_iter()
             .map(|state| {
@@ -251,6 +252,10 @@ impl TaskbarStateReconciler {
                 )
             })
             .collect();
+        if self.windows == windows {
+            return false;
+        }
+        self.windows = windows;
         true
     }
 
@@ -269,7 +274,7 @@ impl TaskbarStateReconciler {
 mod tests {
     use super::*;
     use shell_provider_protocol::{
-        TaskbarAttentionState, TaskbarProgressState, TaskbarWindowIdentity,
+        TaskbarAttentionState, TaskbarProgressKind, TaskbarProgressState, TaskbarWindowIdentity,
     };
 
     fn update(connection_id: u64, host: u64, generation: u64) -> TaskbarStateUpdate {
@@ -308,6 +313,28 @@ mod tests {
         assert!(reconciler.windows().contains_key(&(12, 4)));
         assert!(reconciler.provider_unavailable());
         assert!(!reconciler.provider_unavailable());
+    }
+
+    #[test]
+    fn reconciler_skips_identical_windows_and_still_advances_generation() {
+        let mut reconciler = TaskbarStateReconciler::default();
+        let mut empty = update(1, 10, 1);
+        empty.snapshot.windows.clear();
+        assert!(!reconciler.apply(empty));
+        assert!(!reconciler.provider_unavailable());
+        assert!(reconciler.apply(update(1, 10, 2)));
+        assert!(!reconciler.apply(update(1, 10, 4)));
+        let mut stale = update(1, 10, 3);
+        stale.snapshot.windows.clear();
+        assert!(!reconciler.apply(stale));
+        assert_eq!(reconciler.windows().len(), 1);
+        let mut progress = update(1, 10, 5);
+        progress.snapshot.windows[0].progress.kind = TaskbarProgressKind::Indeterminate;
+        assert!(reconciler.apply(progress));
+        assert_eq!(reconciler.windows()[&(8, 4)].progress.kind, TaskbarProgressKind::Indeterminate);
+        assert!(reconciler.provider_unavailable());
+        assert!(!reconciler.provider_unavailable());
+        assert!(reconciler.apply(update(2, 9, 1)));
     }
 
     #[test]
@@ -387,14 +414,17 @@ mod tests {
 
         let mut reconciler = TaskbarStateReconciler::default();
         let initial_connection = initial.connection_id;
-        assert!(reconciler.apply(initial));
+        reconciler.apply(initial);
+        assert_eq!(reconciler.connection_id, initial_connection);
         reconciler.provider_unavailable();
         let disconnected = Instant::now();
         assert_eq!(client.take_update(), None);
         let next = wait_for_update(&mut client).expect("snapshot from replacement host");
         assert_ne!(client.child.as_ref().unwrap().id(), initial_pid);
         assert!(next.connection_id > initial_connection);
-        assert!(reconciler.apply(next));
+        let next_connection = next.connection_id;
+        reconciler.apply(next);
+        assert_eq!(reconciler.connection_id, next_connection);
         println!(
             "Replacement subscription delivered in {} ms after disconnect",
             disconnected.elapsed().as_millis()

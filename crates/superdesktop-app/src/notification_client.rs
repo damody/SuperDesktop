@@ -2,7 +2,11 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
     time::{Duration, Instant},
 };
 
@@ -19,6 +23,7 @@ pub struct NotificationClient {
     child: Option<Child>,
     input: Option<ChildStdin>,
     responses: Option<Receiver<NotificationHostResponse>>,
+    disconnected: Option<Arc<AtomicBool>>,
     wake: Option<async_channel::Sender<()>>,
     compatibility_enabled: bool,
     consecutive_failures: u8,
@@ -63,7 +68,9 @@ impl NotificationPresentation {
             return None;
         }
         let Some(snapshot) = snapshot else {
-            return self.generation.take().map(|_| NotificationRefresh::Unavailable);
+            let had_generation = self.generation.take().is_some();
+            let had_snapshot = latest.take().is_some();
+            return (had_generation || had_snapshot).then_some(NotificationRefresh::Unavailable);
         };
         if snapshot.validate().is_err() {
             return None;
@@ -95,6 +102,7 @@ impl NotificationClient {
             child: None,
             input: None,
             responses: None,
+            disconnected: None,
             wake: None,
             compatibility_enabled,
             consecutive_failures: 0,
@@ -155,6 +163,13 @@ impl NotificationClient {
         refresh_due: bool,
         known_generation: Option<u64>,
     ) -> Option<Result<NotificationHostResponse, &'static str>> {
+        if self
+            .disconnected
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Some(self.finish(Err("notification-response-unavailable")));
+        }
         if let Some(pending) = self.pending_snapshot {
             let result = match self.responses.as_ref().map(Receiver::try_recv) {
                 Some(Ok(response)) => Ok(response),
@@ -357,13 +372,21 @@ impl NotificationClient {
             return Err("notification-stdout");
         };
         let (sender, receiver) = mpsc::channel();
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let reader_disconnected = Arc::clone(&disconnected);
         let wake = self.wake.clone();
         std::thread::spawn(move || {
-            read_responses(BufReader::new(output), sender, wake.as_ref());
+            read_responses(
+                BufReader::new(output),
+                sender,
+                &reader_disconnected,
+                wake.as_ref(),
+            );
         });
         self.child = Some(child);
         self.input = Some(input);
         self.responses = Some(receiver);
+        self.disconnected = Some(disconnected);
         self.conditional_snapshots = true;
         self.connection_generation = self.connection_generation.saturating_add(1);
         Ok(())
@@ -372,6 +395,7 @@ impl NotificationClient {
     fn reset(&mut self) {
         self.input.take();
         self.responses.take();
+        self.disconnected = None;
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -382,6 +406,7 @@ impl NotificationClient {
 fn read_responses(
     output: impl BufRead,
     responses: mpsc::Sender<NotificationHostResponse>,
+    disconnected: &AtomicBool,
     wake: Option<&async_channel::Sender<()>>,
 ) {
     for line in output.lines() {
@@ -398,6 +423,7 @@ fn read_responses(
     }
     // Publish the disconnect before waking so a pending snapshot can observe it.
     drop(responses);
+    disconnected.store(true, Ordering::Release);
     if let Some(wake) = wake {
         let _ = wake.try_send(());
     }
@@ -422,12 +448,49 @@ mod tests {
         let bytes = serde_json::to_vec(&response).unwrap();
         let (send_response, responses) = mpsc::channel();
         let (send_wake, wakes) = async_channel::unbounded();
-        read_responses(bytes.as_slice(), send_response, Some(&send_wake));
+        let disconnected = AtomicBool::new(false);
+        read_responses(bytes.as_slice(), send_response, &disconnected, Some(&send_wake));
         assert_eq!(wakes.try_recv(), Ok(()));
         assert_eq!(responses.try_recv(), Ok(response));
         assert_eq!(wakes.try_recv(), Ok(()));
         assert_eq!(responses.try_recv(), Err(TryRecvError::Disconnected));
+        assert!(disconnected.load(Ordering::Acquire));
         assert!(wakes.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_disconnect_is_reported_once_even_when_no_snapshot_is_due() {
+        let mut client = NotificationClient::adjacent(false).unwrap();
+        let disconnected = Arc::new(AtomicBool::new(false));
+        client.disconnected = Some(Arc::clone(&disconnected));
+        assert!(client.poll_snapshot(false, Some(2)).is_none());
+        disconnected.store(true, Ordering::Release);
+        assert_eq!(
+            client.poll_snapshot(false, Some(2)),
+            Some(Err("notification-response-unavailable"))
+        );
+        assert!(client.poll_snapshot(false, Some(2)).is_none());
+        assert_eq!(client.consecutive_failures, 1);
+    }
+
+    #[test]
+    fn a_closed_connection_does_not_present_its_buffered_reply() {
+        let mut client = NotificationClient::adjacent(false).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(NotificationHostResponse::Rejected("buffered-reply".into()))
+            .unwrap();
+        client.responses = Some(receiver);
+        client.disconnected = Some(Arc::new(AtomicBool::new(true)));
+        client.pending_snapshot = Some(PendingSnapshot {
+            deadline: Instant::now() + SNAPSHOT_TIMEOUT,
+            known_generation: None,
+        });
+        assert_eq!(
+            client.poll_snapshot(false, None),
+            Some(Err("notification-response-unavailable"))
+        );
+        assert!(client.pending_snapshot.is_none());
     }
 
     #[test]
@@ -453,6 +516,7 @@ mod tests {
             presentation.reconcile(&mut latest, 3, None),
             Some(NotificationRefresh::Unavailable)
         ));
+        assert!(latest.is_none());
         assert!(presentation.reconcile(&mut latest, 3, None).is_none());
         assert!(matches!(
             presentation.reconcile(&mut latest, 4, Some(snapshot(0))),

@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$Executable,
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('superdesktop-notification-reconnect-' + [Guid]::NewGuid().ToString('N'))),
     [switch]$RequireConditionalSnapshots,
-    [switch]$VerifyOwnerCleanup
+    [switch]$VerifyOwnerCleanup,
+    [switch]$VerifySnapshotLoss
 )
 
 Set-StrictMode -Version Latest
@@ -97,6 +98,14 @@ try {
         Select-Object -Last 1
     $reconnectMs = [long]$reconnect.Matches[0].Groups[1].Value - $stoppedAt
     if ($reconnectMs -lt 0) { throw "The reconnection trace predates the host stop. See $trace." }
+    $snapshotLostMs = $null
+    if ($VerifySnapshotLoss) {
+        $lost = Select-String -LiteralPath $trace -Pattern '^(\d+) notification:snapshot-lost$' |
+            Where-Object { [long]$_.Matches[0].Groups[1].Value -ge $stoppedAt } | Select-Object -First 1
+        if (!$lost) { throw "The taskbar did not clear its notification snapshot. See $trace." }
+        $snapshotLostMs = [long]$lost.Matches[0].Groups[1].Value - $stoppedAt
+        if ($snapshotLostMs -ge $reconnectMs) { throw "The taskbar retained the old snapshot until reconnection. See $trace." }
+    }
     Set-TestIcon $restarted.ProcessId $true
     Set-TestIcon $restarted.ProcessId $false
     $ownerCleanupMs = $null
@@ -141,6 +150,7 @@ try {
         originalHostPid = $original.ProcessId
         restartedHostPid = $restarted.ProcessId
         reconnectMs = $reconnectMs
+        snapshotLostMs = $snapshotLostMs
         trayReconciliations = Count-Trace ' notification:snapshot-reconciled$'
         idleFullSnapshots = $idleFull
         idleUnchangedReplies = $idleUnchanged
