@@ -24,12 +24,14 @@ try {
     }
     $events = Get-Content -LiteralPath $trace
     $added = @($events | Where-Object { $_ -match '^\d+ taskbar:monitor-discovered$' })
-    if ($added.Count -ne 1 -or !($events -match '^\d+ taskbar:monitor-discovery-verification-complete$')) {
+    if ($added.Count -ne 1 -or !($events -match '^\d+ taskbar:monitor-discovery-verification-complete$') -or
+        !($events -match '^\d+ taskbar:detached-launcher-verification-complete$')) {
         throw "Monitor discovery verification failed. See $trace."
     }
     [ordered]@{
         discoveredTaskbars = $added.Count
         secondaryLauncherReused = $true
+        secondaryLauncherClosedOnDetachAndReopenedAfterReconnect = $true
         scenario = 'Private Windows desktop with a synthetic secondary display'
         trace = $trace
     } | ConvertTo-Json

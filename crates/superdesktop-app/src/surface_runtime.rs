@@ -2837,11 +2837,40 @@ struct LiveTaskbar {
     start: Rc<RefCell<Option<gpui::WindowHandle<StartView>>>>,
     show_desktop: Rc<RefCell<ShowDesktopSession>>,
     system_flyout: Rc<RefCell<Option<(SystemFlyoutKind, gpui::WindowHandle<SystemFlyoutView>)>>>,
+    dismiss_popups: Box<dyn Fn(&mut App)>,
 }
 
 impl LiveTaskbar {
     fn is_attached(&self) -> bool {
         self.monitor.lock().is_ok_and(|monitor| monitor.is_some())
+    }
+
+    fn update_monitor(
+        &self,
+        app: &mut App,
+        attached: Option<&AttachedTaskbarMonitor>,
+        applied: &mut Option<TaskbarPhysicalGeometry>,
+        leases: &mut [ControlledShellCapability],
+        settings: &TaskbarSettings,
+    ) -> Result<(), String> {
+        let Some(runtime) = &self.auto_hide else {
+            return Ok(());
+        };
+        if attached.is_none() && self.is_attached() {
+            (self.dismiss_popups)(app);
+        }
+        self.handle
+            .update(app, |_, window, _| {
+                apply_taskbar_monitor_update(
+                    runtime,
+                    hwnd(window)?,
+                    attached,
+                    applied,
+                    leases,
+                    settings,
+                )
+            })
+            .map_err(|error| error.to_string())?
     }
 }
 
@@ -2913,6 +2942,8 @@ fn verify_discovered_taskbar(
     primary: &MonitorRecord,
     tasks: &TaskbarTasks,
     open: &OpenTaskbar,
+    leases: &RefCell<Vec<ControlledShellCapability>>,
+    settings: &TaskbarSettings,
 ) -> Result<(), &'static str> {
     let first = taskbars
         .borrow()
@@ -2971,6 +3002,39 @@ fn verify_discovered_taskbar(
     if new_start.borrow().is_some() {
         return Err("new taskbar could not close Start");
     }
+    open_start(LauncherInvocation::FocusSearch, app);
+    let before_detach = new_start.borrow().ok_or("secondary Start did not reopen")?;
+    let mut applied = None;
+    let live = taskbars.borrow();
+    let surface = &live[1];
+    surface.update_monitor(app, None, &mut applied, &mut leases.borrow_mut(), settings)
+        .map_err(|_| "detaching the secondary taskbar failed")?;
+    if surface.is_attached()
+        || new_start.borrow().is_some()
+        || before_detach.update(app, |_, _, _| ()).is_ok()
+    {
+        return Err("secondary Start survived after its taskbar detached");
+    }
+    if !invoke_taskbar_launcher(app, &live, LauncherInvocation::FocusSearch)
+        || live[0].start.borrow().is_none()
+    {
+        return Err("launcher could not move to the remaining display after detach");
+    }
+    invoke_taskbar_launcher(app, &live, LauncherInvocation::ToggleStart);
+    let monitor = &monitors[1];
+    let update = AttachedTaskbarMonitor {
+        monitor: monitor.clone(),
+        placement: Some(taskbar_physical_geometry_at(monitor, false, settings.rows, settings.edge)),
+        edge: settings.edge,
+    };
+    surface.update_monitor(app, Some(&update), &mut applied, &mut leases.borrow_mut(), settings)
+        .map_err(|_| "reattaching the secondary taskbar failed")?;
+    open_start(LauncherInvocation::FocusSearch, app);
+    if !surface.is_attached() || new_start.borrow().is_none() {
+        return Err("the reattached taskbar could not open Start again");
+    }
+    open_start(LauncherInvocation::ToggleStart, app);
+    trace_action("taskbar:detached-launcher-verification-complete");
     trace_action("taskbar:monitor-discovery-verification-complete");
     Ok(())
 }
@@ -5198,8 +5262,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     Rc::new(RefCell::new(HoverPreviewController::default()));
                 let hover_preview_for_click = Rc::clone(&hover_preview_controller);
                 let hover_preview_for_task = Rc::clone(&hover_preview_controller);
+                let detached_hover_preview = Rc::clone(&hover_preview_controller);
                 let taskbar_hwnd_identity = Rc::new(Cell::new(0_isize));
                 let active_preview_hwnd = Rc::new(Cell::new(0_isize));
+                let detached_preview_hwnd = Rc::clone(&active_preview_hwnd);
                 let jump_list_window =
                     Rc::new(RefCell::new(None::<gpui::WindowHandle<JumpListView>>));
                 let jump_list_window_for_taskbar = Rc::clone(&jump_list_window);
@@ -6789,7 +6855,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         || hold_system_flyout.borrow().is_some()
                         || auto_hide_resize_settle.borrow().is_some()
                 });
-                let auto_hide = (!hidden_start_verification).then(|| TaskbarAutoHideRuntime {
+                let auto_hide = (!hidden_start_verification || monitor_discovery_verification).then(|| TaskbarAutoHideRuntime {
                     monitor: Arc::clone(&auto_hide_monitor),
                     state: auto_hide_state,
                     enabled: auto_hide_enabled,
@@ -6802,6 +6868,31 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     reveal_worker: auto_hide_worker_handle,
                     restore_appbar: Rc::new(Cell::new(false)),
                 });
+                let detached_start = Rc::clone(&start_window);
+                let detached_system_flyout = Rc::clone(&system_flyout_window);
+                let dismiss_popups = Box::new(move |app: &mut App| {
+                    let start = detached_start.borrow_mut().take();
+                    if let Some(start) = start {
+                        let _ = start.update(app, |view, window, _| {
+                            view.flush_window_size(window);
+                            window.remove_window();
+                        });
+                        trace_action("start:closed-on-monitor-detach");
+                    }
+                    detached_hover_preview.borrow_mut().cancel();
+                    detached_preview_hwnd.set(0);
+                    let other_popups: [Option<gpui::AnyWindowHandle>; 6] = [
+                        flyout_window.borrow_mut().take().map(Into::into),
+                        jump_list_window.borrow_mut().take().map(Into::into),
+                        task_view_window.borrow_mut().take().map(Into::into),
+                        notification_overflow_window.borrow_mut().take().map(Into::into),
+                        detached_system_flyout.borrow_mut().take().map(|(_, window)| window.into()),
+                        system_context_window.borrow_mut().take().map(|(_, _, window)| window.into()),
+                    ];
+                    for popup in other_popups.into_iter().flatten() {
+                        let _ = popup.update(app, |_, window, _| window.remove_window());
+                    }
+                });
                 Ok(LiveTaskbar {
                     monitor_name: taskbar_monitor_name,
                     monitor: auto_hide_monitor,
@@ -6810,6 +6901,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     start: start_window,
                     show_desktop: show_desktop_session,
                     system_flyout: system_flyout_window,
+                    dismiss_popups,
                 })
             };
             if verification_surface.as_deref() != Some("desktop") && !idle_desktop_verification {
@@ -6995,11 +7087,14 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             }
             if monitor_discovery_verification
                 && let Some(primary) = snapshot.monitors.iter().find(|monitor| monitor.primary)
-                && let Err(error) = verify_discovered_taskbar(
-                    cx, &live_taskbars, primary, &initial_tasks, &open_taskbar,
-                )
             {
-                report_error("taskbar:monitor-discovery-verification", error);
+                let taskbar_settings = persisted_settings.borrow().taskbar.clone();
+                if let Err(error) = verify_discovered_taskbar(
+                    cx, &live_taskbars, primary, &initial_tasks, &open_taskbar,
+                    &leases, &taskbar_settings,
+                ) {
+                    report_error("taskbar:monitor-discovery-verification", error);
+                }
             }
 
             let transfer_handles = desktop_handles.clone();
@@ -7677,26 +7772,25 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let mut alive = false;
                                 for (index, surface) in taskbars.iter().enumerate() {
                                     let monitor_update = refreshed_geometries.get(index);
+                                    if let Some(update) = monitor_update
+                                        && let Err(error) = surface.update_monitor(
+                                            app,
+                                            update.as_ref(),
+                                            &mut last_monitor_geometries[index],
+                                            &mut refresh_taskbar_leases.borrow_mut(),
+                                            &taskbar_settings,
+                                        )
+                                    {
+                                        next_monitor_refresh = next_monitor_refresh
+                                            .min(now + TASKBAR_MONITOR_RETRY_INTERVAL);
+                                        report_error("taskbar:monitor-geometry", error);
+                                    }
                                     if surface.handle
                                         .update(app, |view, window, cx| {
                                             alive = true;
                                             if let Some(runtime) = &surface.auto_hide
                                                 && let Ok(raw) = hwnd(window)
                                             {
-                                                if let Some(update) = monitor_update
-                                                    && let Err(error) = apply_taskbar_monitor_update(
-                                                        runtime,
-                                                        raw,
-                                                        update.as_ref(),
-                                                        &mut last_monitor_geometries[index],
-                                                        &mut refresh_taskbar_leases.borrow_mut(),
-                                                        &taskbar_settings,
-                                                    )
-                                                {
-                                                    next_monitor_refresh = next_monitor_refresh
-                                                        .min(now + TASKBAR_MONITOR_RETRY_INTERVAL);
-                                                    report_error("taskbar:monitor-geometry", error);
-                                                }
                                                 let attached = runtime.monitor.lock()
                                                     .is_ok_and(|monitor| monitor.is_some());
                                                 let visibility = (attached, fullscreen_monitor);
