@@ -7,6 +7,8 @@ Pass the PIDs for the same enabled features in each desktop being compared.
 Use RootOnly when measuring the Windows Explorer process by itself, since it
 also starts unrelated desktop applications. ChildProcessName limits which
 descendants are measured while still traversing the whole process tree.
+CPU includes processes first observed after starting during a sample interval.
+Processes that exit between samples have no final CPU reading.
 #>
 param(
     [Parameter(Mandatory)]
@@ -107,12 +109,14 @@ $clock = [Diagnostics.Stopwatch]::StartNew()
 $previous = Get-TreeSample $roots
 $previousMs = $clock.Elapsed.TotalMilliseconds
 $startedUtc = [DateTime]::UtcNow
+$previousSampleUtcTicks = $startedUtc.Ticks
 $series = [Collections.Generic.List[object]]::new()
 $observedNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 for ($iteration = 0; $iteration -lt $Samples; $iteration++) {
     Start-Sleep -Milliseconds $IntervalMs
     $current = Get-TreeSample $roots
     $nowMs = $clock.Elapsed.TotalMilliseconds
+    $sampleUtcTicks = [DateTime]::UtcNow.Ticks
     $elapsedMs = $nowMs - $previousMs
     $cpuMs = 0.0
     $privateBytes = 0L
@@ -126,11 +130,14 @@ for ($iteration = 0; $iteration -lt $Samples; $iteration++) {
         }
         $usage = $processesByName[$row.name]
         $usage.processCount += 1
+        $deltaCpuMs = 0.0
         if ($previous.ContainsKey($id) -and $previous[$id].startTicks -eq $row.startTicks) {
             $deltaCpuMs = [Math]::Max(0, $row.cpuMs - $previous[$id].cpuMs)
-            $cpuMs += $deltaCpuMs
-            $usage.cpuMs += $deltaCpuMs
+        } elseif ($row.startTicks -ge $previousSampleUtcTicks) {
+            $deltaCpuMs = $row.cpuMs
         }
+        $cpuMs += $deltaCpuMs
+        $usage.cpuMs += $deltaCpuMs
         $privateBytes += $row.privateBytes
         $workingSetBytes += $row.workingSetBytes
         $usage.privateBytes += $row.privateBytes
@@ -147,6 +154,7 @@ for ($iteration = 0; $iteration -lt $Samples; $iteration++) {
     })
     $previous = $current
     $previousMs = $nowMs
+    $previousSampleUtcTicks = $sampleUtcTicks
 }
 
 $durationMs = ($series.intervalMs | Measure-Object -Sum).Sum
