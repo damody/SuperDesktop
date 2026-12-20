@@ -1617,6 +1617,7 @@ impl StartView {
             if !pending.is_empty() {
                 self.icon_load_active = true;
                 let executor = cx.background_executor().clone();
+                let search = self.search.clone();
                 cx.spawn(async move |this, cx| {
                     let icons = executor
                         .spawn(async move {
@@ -1626,15 +1627,25 @@ impl StartView {
                                 .collect::<Vec<_>>()
                         })
                         .await;
+                    // Let a finished application batch warm the next menu even if this one closed.
+                    let mut applications = Vec::new();
+                    let mut local = Vec::new();
+                    for (id, application, icon) in icons {
+                        if let Some(application) = application {
+                            applications.push((id, application, icon.as_ref().and_then(icon_render_image)));
+                        } else {
+                            local.push((id, icon));
+                        }
+                    }
+                    search.cache_application_icons(applications.iter().map(|(_, application, icon)| {
+                        (application.clone(), icon.clone())
+                    }));
                     this.update(cx, |this, cx| {
                         this.icon_load_active = false;
-                        let icons = icons.into_iter().map(|(id, application, icon)| {
-                            (id, application, icon.as_ref().and_then(icon_render_image))
-                        }).collect::<Vec<_>>();
-                        this.search.cache_application_icons(icons.iter().filter_map(|(_, application, icon)| {
-                            Some((application.as_ref()?.clone(), icon.clone()))
+                        this.icon_cache.extend(applications.into_iter().map(|(id, _, icon)| (id, icon)));
+                        this.icon_cache.extend(local.into_iter().map(|(id, icon)| {
+                            (id, icon.as_ref().and_then(icon_render_image))
                         }));
-                        this.icon_cache.extend(icons.into_iter().map(|(id, _, icon)| (id, icon)));
                         cx.notify();
                     })
                     .ok();
