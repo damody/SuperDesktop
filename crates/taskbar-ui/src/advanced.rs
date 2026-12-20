@@ -514,6 +514,15 @@ pub struct HoverPreviewController {
 }
 
 impl HoverPreviewController {
+    pub fn reconcile_tasks(&mut self, contains: impl FnOnce(&str) -> bool, popup_removed: bool) {
+        if self.task.as_deref().is_some_and(|task| !contains(task)) {
+            self.cancel();
+        }
+        if popup_removed {
+            self.popup_hovered = false;
+        }
+    }
+
     pub fn cancel(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1);
         self.task = None;
@@ -1144,6 +1153,21 @@ mod tests {
         assert!(!controller.can_close(leave));
         assert!(controller.can_open("two", second));
         assert!(!controller.can_open("one", first));
+    }
+
+    #[test]
+    fn retiring_a_preview_preserves_a_pending_hover_on_a_visible_task() {
+        let mut controller = HoverPreviewController::default();
+        controller.enter_popup();
+        let valid = controller.enter_task("visible");
+        controller.reconcile_tasks(|task| task == "visible", true);
+        assert!(controller.can_open("visible", valid));
+        let left = controller.leave_task("visible");
+        assert!(controller.can_close(left));
+
+        let stale = controller.enter_task("removed");
+        controller.reconcile_tasks(|task| task == "visible", false);
+        assert!(!controller.can_open("removed", stale));
     }
 
     #[test]

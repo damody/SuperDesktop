@@ -1962,7 +1962,12 @@ fn group_window_ids(stable_id: &str) -> Vec<isize> {
         .collect()
 }
 
-type TaskFlyoutSlot = Rc<RefCell<Option<gpui::WindowHandle<TaskFlyoutView>>>>;
+struct OpenTaskPreview {
+    stable_id: String,
+    handle: gpui::WindowHandle<TaskFlyoutView>,
+}
+
+type TaskFlyoutSlot = Rc<RefCell<Option<OpenTaskPreview>>>;
 type AltTabSlot = Rc<RefCell<Option<gpui::WindowHandle<AltTabView>>>>;
 
 fn preview_card_width_for_size(width: i32, height: i32, maximum_width: f32) -> u16 {
@@ -2191,9 +2196,9 @@ fn schedule_preview_close(
                 .await;
             if let Err(error) = async_app.try_update(|app| {
                 if controller.borrow().can_close(token)
-                    && let Some(handle) = slot.borrow_mut().take()
+                    && let Some(preview) = slot.borrow_mut().take()
                 {
-                    let _ = handle.update(app, |_, window, _| window.remove_window());
+                    let _ = preview.handle.update(app, |_, window, _| window.remove_window());
                     active_popup.set(0);
                     trace_action("task-preview:hover-closed");
                 }
@@ -2233,8 +2238,8 @@ fn schedule_preview_pointer_monitor(
                 }
                 if let Err(error) = async_app.try_update(|app| {
                     if active_popup.get() == popup_hwnd {
-                        if let Some(handle) = slot.borrow_mut().take() {
-                            let _ = handle.update(app, |_, window, _| window.remove_window());
+                        if let Some(preview) = slot.borrow_mut().take() {
+                            let _ = preview.handle.update(app, |_, window, _| window.remove_window());
                         }
                         active_popup.set(0);
                         trace_action("task-preview:hover-closed");
@@ -2267,7 +2272,7 @@ fn open_task_preview(
         return;
     }
     if let Some(existing) = slot.borrow_mut().take() {
-        let _ = existing.update(app, |_, window, _| window.remove_window());
+        let _ = existing.handle.update(app, |_, window, _| window.remove_window());
     }
     let dismiss_slot = Rc::clone(slot);
     let hover_slot = Rc::clone(slot);
@@ -2350,7 +2355,10 @@ fn open_task_preview(
     );
     if let Ok(handle) = opened {
         if topmost_established.get() {
-            *slot.borrow_mut() = Some(handle);
+            *slot.borrow_mut() = Some(OpenTaskPreview {
+                stable_id: stable_id.to_owned(),
+                handle,
+            });
             trace_action("task-preview:hover-opened");
         } else {
             let _ = handle.update(app, |_, window, _| window.remove_window());
@@ -2859,11 +2867,29 @@ struct LiveTaskbar {
     auto_hide: Option<TaskbarAutoHideRuntime>,
     start: Rc<RefCell<Option<gpui::WindowHandle<StartView>>>>,
     show_desktop: Rc<RefCell<ShowDesktopSession>>,
+    task_preview: TaskFlyoutSlot,
+    hover_preview: Rc<RefCell<HoverPreviewController>>,
+    active_preview_hwnd: Rc<Cell<isize>>,
     system_flyout: Rc<RefCell<Option<(SystemFlyoutKind, gpui::WindowHandle<SystemFlyoutView>)>>>,
     dismiss_popups: Box<dyn Fn(&mut App)>,
 }
 
 impl LiveTaskbar {
+    fn reconcile_task_preview(&self, app: &mut App, tasks: &[AccessibleTask]) {
+        let contains = |stable_id: &str| tasks.iter().any(|task| task.stable_id == stable_id);
+        let removed = self.task_preview.borrow().as_ref()
+            .is_some_and(|preview| !contains(&preview.stable_id));
+        self.hover_preview.borrow_mut().reconcile_tasks(contains, removed);
+        if removed {
+            let preview = self.task_preview.borrow_mut().take();
+            self.active_preview_hwnd.set(0);
+            if let Some(preview) = preview {
+                let _ = preview.handle.update(app, |_, window, _| window.remove_window());
+                trace_action("task-preview:anchor-removed");
+            }
+        }
+    }
+
     fn is_attached(&self) -> bool {
         self.monitor.lock().is_ok_and(|monitor| monitor.is_some())
     }
@@ -5293,8 +5319,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let start_settings_target = Rc::clone(&settings_target);
                 let start_persisted_settings = Rc::clone(&persisted_settings);
                 let start_monitor = Arc::clone(&auto_hide_monitor);
-                let flyout_window =
-                    Rc::new(RefCell::new(None::<gpui::WindowHandle<TaskFlyoutView>>));
+                let flyout_window = TaskFlyoutSlot::default();
                 let flyout_window_for_taskbar = Rc::clone(&flyout_window);
                 let flyout_window_for_hover = Rc::clone(&flyout_window);
                 let flyout_monitor = Arc::clone(&auto_hide_monitor);
@@ -5304,9 +5329,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let hover_preview_for_click = Rc::clone(&hover_preview_controller);
                 let hover_preview_for_task = Rc::clone(&hover_preview_controller);
                 let detached_hover_preview = Rc::clone(&hover_preview_controller);
+                let live_hover_preview = Rc::clone(&hover_preview_controller);
                 let taskbar_hwnd_identity = Rc::new(Cell::new(0_isize));
                 let active_preview_hwnd = Rc::new(Cell::new(0_isize));
                 let detached_preview_hwnd = Rc::clone(&active_preview_hwnd);
+                let live_preview_hwnd = Rc::clone(&active_preview_hwnd);
                 let jump_list_window =
                     Rc::new(RefCell::new(None::<gpui::WindowHandle<JumpListView>>));
                 let jump_list_window_for_taskbar = Rc::clone(&jump_list_window);
@@ -6019,7 +6046,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 trace_action("taskbar:jump-list-requested");
                                 hover_preview_for_context.borrow_mut().cancel();
                                 if let Some(preview) = flyout_window_for_context.borrow_mut().take() {
-                                    let _ = preview.update(app, |_, window, _| window.remove_window());
+                                    let _ = preview.handle.update(app, |_, window, _| window.remove_window());
                                 }
                                 active_preview_for_context.set(0);
                                 trace_action("task-preview:context-cancelled");
@@ -6918,6 +6945,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 });
                 let detached_start = Rc::clone(&start_window);
                 let detached_system_flyout = Rc::clone(&system_flyout_window);
+                let detached_task_preview = Rc::clone(&flyout_window);
                 let dismiss_popups = Box::new(move |app: &mut App| {
                     let start = detached_start.borrow_mut().take();
                     if let Some(start) = start {
@@ -6930,7 +6958,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     detached_hover_preview.borrow_mut().cancel();
                     detached_preview_hwnd.set(0);
                     let other_popups: [Option<gpui::AnyWindowHandle>; 6] = [
-                        flyout_window.borrow_mut().take().map(Into::into),
+                        detached_task_preview.borrow_mut().take().map(|preview| preview.handle.into()),
                         jump_list_window.borrow_mut().take().map(Into::into),
                         task_view_window.borrow_mut().take().map(Into::into),
                         notification_overflow_window.borrow_mut().take().map(Into::into),
@@ -6948,6 +6976,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     auto_hide,
                     start: start_window,
                     show_desktop: show_desktop_session,
+                    task_preview: flyout_window,
+                    hover_preview: live_hover_preview,
+                    active_preview_hwnd: live_preview_hwnd,
                     system_flyout: system_flyout_window,
                     dismiss_popups,
                 })
@@ -7918,6 +7949,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                             .min(now + TASKBAR_MONITOR_RETRY_INTERVAL);
                                         report_error("taskbar:monitor-geometry", error);
                                     }
+                                    let surface_tasks = tasks.for_monitor(&surface.monitor_name);
+                                    surface.reconcile_task_preview(app, surface_tasks);
                                     if surface.handle
                                         .update(app, |view, window, cx| {
                                             alive = true;
@@ -8027,7 +8060,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 presentation_pending |= !row_geometry_ready;
                                                 settings_changed |= row_geometry_ready;
                                             }
-                                            let surface_tasks = tasks.for_monitor(&surface.monitor_name);
                                             if settings_changed || view.tasks.as_slice() != surface_tasks {
                                                 let running = surface_tasks
                                                     .iter()

@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)]
     [string]$Executable,
-    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ("superdesktop-taskbar-presentation-" + [Guid]::NewGuid().ToString('N')))
+    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ("superdesktop-taskbar-presentation-" + [Guid]::NewGuid().ToString('N'))),
+    [switch]$VerifyPreviewRetirement
 )
 
 Set-StrictMode -Version Latest
@@ -15,7 +16,15 @@ if (-not ('SuperDesktopPrivatePreview' -as [type])) {
 }
 
 $settingsDirectory = New-Item -ItemType Directory -Path (Join-Path $runDirectory 'SuperDesktop')
-@{ schema_version = 1; taskbar = @{ keep_windows_desktop_in_preview = $true; all_monitors = $false; pins = @() } } |
+$taskbarSettings = @{ keep_windows_desktop_in_preview = $true; all_monitors = $false; pins = @() }
+if ($VerifyPreviewRetirement) {
+    $taskbarSettings.alignment = 'left'
+    $taskbarSettings.search_mode = 'hidden'
+    $taskbarSettings.show_task_view = $false
+    $taskbarSettings.combine_groups = $true
+    $taskbarSettings.previews_enabled = $false
+}
+@{ schema_version = 1; taskbar = $taskbarSettings } |
     ConvertTo-Json | Set-Content -LiteralPath (Join-Path $settingsDirectory.FullName 'settings.json')
 $environment = [Collections.Generic.Dictionary[string,string]]::new()
 $environment.Add('LOCALAPPDATA', $runDirectory)
@@ -73,6 +82,43 @@ try {
         $fixture.Dispose()
     }
     Wait-ForPresentedTasks 'destroyed' $baselineCount $start
+    if ($VerifyPreviewRetirement) {
+        $first = $preview.CreateTaskWindow()
+        try {
+            $second = $preview.CreateTaskWindow()
+            try {
+                Start-Sleep -Milliseconds 300
+                $popup = $null
+                $deadline = [Diagnostics.Stopwatch]::StartNew()
+                do {
+                    [void]$preview.ClickFirstTask()
+                    Start-Sleep -Milliseconds 80
+                    $popup = Select-String -LiteralPath $trace -Pattern ' task-preview:surface:([0-9A-F]+)$' |
+                        Select-Object -Last 1
+                } until ($popup -or $deadline.ElapsedMilliseconds -gt 2000)
+                if (!$popup) { throw "Could not open the grouped task preview. See $trace." }
+                $popupHandle = [IntPtr]::new([Convert]::ToInt64($popup.Matches[0].Groups[1].Value, 16))
+                if ($popupHandle -notin $preview.VisibleOwnedWindows()) {
+                    throw "The grouped task preview was not visible. See $trace."
+                }
+                $second.Dispose()
+                $second = $null
+                $deadline.Restart()
+                do {
+                    $retired = Select-String -LiteralPath $trace -Pattern ' task-preview:anchor-removed$' -Quiet
+                    if ($retired -and $popupHandle -notin $preview.VisibleOwnedWindows()) { break }
+                    Start-Sleep -Milliseconds 15
+                } until ($deadline.ElapsedMilliseconds -gt 1500)
+                if (!$retired -or $popupHandle -in $preview.VisibleOwnedWindows()) {
+                    throw "The obsolete grouped task preview remained open. See $trace."
+                }
+            } finally {
+                if ($second) { $second.Dispose() }
+            }
+        } finally {
+            $first.Dispose()
+        }
+    }
     if (!$preview.WaitForExit(10000) -or $preview.ExitCode -ne 0) {
         throw "Private taskbar did not exit normally. See $trace."
     }
