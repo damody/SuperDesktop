@@ -433,29 +433,21 @@ impl StartSearch {
                         Vec::new()
                     }
                 }
-                SearchProvider::Files => {
-                    let explicit = if explicit_launcher_path(&query.text).is_some() {
-                        // Resolve a typed path independently of an older directory scan.
-                        let _lookup = explicit_paths.lock().await;
-                        if state() == SearchProviderState::Complete {
-                            resolve_launcher_path(&query.text)
-                        } else {
-                            None
-                        }
+                SearchProvider::Files if explicit_launcher_path(&query.text).is_some() => {
+                    // A directory scan only matches item names, never a full path.
+                    let _lookup = explicit_paths.lock().await;
+                    if state() == SearchProviderState::Complete {
+                        resolve_launcher_path(&query.text).into_iter().collect()
                     } else {
-                        None
-                    };
-                    match explicit {
-                        Some(path) => vec![path],
-                        None if state() == SearchProviderState::Complete => {
-                            let _scan = files.lock().await;
-                            if state() == SearchProviderState::Complete {
-                                scan()
-                            } else {
-                                Vec::new()
-                            }
-                        }
-                        None => Vec::new(),
+                        Vec::new()
+                    }
+                }
+                SearchProvider::Files => {
+                    let _scan = files.lock().await;
+                    if state() == SearchProviderState::Complete {
+                        scan()
+                    } else {
+                        Vec::new()
                     }
                 }
                 SearchProvider::Settings => {
@@ -785,6 +777,30 @@ mod tests {
         ));
         assert_eq!(batch.state, SearchProviderState::Complete);
         assert!(published.get());
+    }
+
+    #[test]
+    fn missing_explicit_path_does_not_wait_for_a_directory_scan() {
+        let platform = gpui_windows::WindowsPlatform::new(true).unwrap();
+        let background = platform.background_executor();
+        let search = StartSearch::default();
+        let _blocked_scan = search.files.try_lock().unwrap();
+        let missing_path = std::env::current_exe().unwrap().join("不存在的檔案.txt");
+        let query = Arc::new(SearchQuery {
+            generation: 10,
+            text: format!("\"{}\"", missing_path.display()),
+            max_results: 10,
+            providers: vec![SearchProvider::Files],
+        });
+        let batch = block_on(search.run_files(
+            query,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + SEARCH_TIMEOUT,
+            &background,
+            |_| panic!("a missing path must not publish a result"),
+        ));
+        assert_eq!(batch.state, SearchProviderState::Complete);
+        assert!(batch.results.is_empty());
     }
 
     #[test]
