@@ -9,17 +9,17 @@ $ErrorActionPreference = 'Stop'
 $app = (Get-Item -LiteralPath $Executable).FullName
 $directory = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
 $trace = Join-Path $directory 'taskbar.log'
-$child = Start-Process -FilePath $app -ArgumentList '--verification-capture-ms', '3500' `
-    -WorkingDirectory (Split-Path -Parent $app) -WindowStyle Hidden -PassThru `
-    -Environment @{
-        LOCALAPPDATA = $directory
-        SUPERDESKTOP_VERIFICATION_SURFACE = 'taskbar-hotplug'
-        SUPERDESKTOP_VERIFICATION_STATE_MATRIX = $null
-        SUPERDESKTOP_ACTION_TRACE = $trace
-    } -RedirectStandardOutput (Join-Path $directory 'stdout.log') `
-    -RedirectStandardError (Join-Path $directory 'stderr.log')
+if (-not ('SuperDesktopPrivatePreview' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot 'PrivateDesktopFixture.cs')
+}
+$environment = [Collections.Generic.Dictionary[string,string]]::new()
+$environment.Add('LOCALAPPDATA', $directory)
+$environment.Add('SUPERDESKTOP_VERIFICATION_SURFACE', 'taskbar-hotplug')
+$environment.Add('SUPERDESKTOP_VERIFICATION_STATE_MATRIX', $null)
+$environment.Add('SUPERDESKTOP_ACTION_TRACE', $trace)
+$preview = [SuperDesktopPrivatePreview]::Start($app, (Split-Path -Parent $app), 3500, $environment)
 try {
-    if (!$child.WaitForExit(12000) -or $child.ExitCode -ne 0) {
+    if (!$preview.WaitForExit(12000) -or $preview.ExitCode -ne 0) {
         throw "Monitor discovery preview did not exit normally. See $directory."
     }
     $events = Get-Content -LiteralPath $trace
@@ -29,13 +29,10 @@ try {
     }
     [ordered]@{
         discoveredTaskbars = $added.Count
-        scenario = 'Hidden Windows preview with a synthetic secondary display'
+        secondaryLauncherReused = $true
+        scenario = 'Private Windows desktop with a synthetic secondary display'
         trace = $trace
     } | ConvertTo-Json
 } finally {
-    if (!$child.HasExited) {
-        $child.Kill()
-        $child.WaitForExit()
-    }
-    $child.Dispose()
+    $preview.Dispose()
 }

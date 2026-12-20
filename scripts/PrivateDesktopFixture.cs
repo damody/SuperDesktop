@@ -351,6 +351,9 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
 
     public long ClickStart() { return ClickTaskbar(22); }
 
+    // The launcher fixture uses a left-aligned taskbar with the Search icon shown.
+    public long ClickSearch() { return ClickTaskbar(66); }
+
     // The task fixture hides Search and Task View, leaving the first task at x=44.
     public long ClickFirstTask() { return ClickTaskbar(66); }
 
@@ -379,6 +382,17 @@ public sealed class SuperDesktopPrivatePreview : IDisposable
         IntPtr start = StartMenuHandle();
         ScreenPoint position = ClientPoint(start, screenX, screenY);
         PostMouseClick(start, position.X, position.Y, right);
+    }
+
+    public void TypeStartText(string text)
+    {
+        const uint Char = 0x0102;
+        IntPtr window = StartMenuHandle();
+        foreach (char unit in text)
+        {
+            if (!PostMessage(window, Char, new IntPtr(unit), new IntPtr(1)))
+                throw new Win32Exception();
+        }
     }
 
     public Rect StartMenuClientBounds()

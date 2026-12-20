@@ -2831,6 +2831,7 @@ struct TaskbarAutoHideRuntime {
 
 struct LiveTaskbar {
     monitor_name: String,
+    monitor: Arc<Mutex<Option<MonitorRecord>>>,
     handle: gpui::WindowHandle<TaskbarView>,
     auto_hide: Option<TaskbarAutoHideRuntime>,
     start: Rc<RefCell<Option<gpui::WindowHandle<StartView>>>>,
@@ -2840,9 +2841,34 @@ struct LiveTaskbar {
 
 impl LiveTaskbar {
     fn is_attached(&self) -> bool {
-        self.auto_hide.as_ref().is_some_and(|runtime| {
-            runtime.monitor.lock().is_ok_and(|monitor| monitor.is_some())
-        })
+        self.monitor.lock().is_ok_and(|monitor| monitor.is_some())
+    }
+}
+
+fn invoke_taskbar_launcher(
+    app: &mut App,
+    taskbars: &[LiveTaskbar],
+    invocation: LauncherInvocation,
+) -> bool {
+    // A global shortcut should act on the launcher already open on any live display.
+    let attached = || taskbars.iter().filter(|surface| surface.is_attached());
+    let callback = attached()
+        .filter(|surface| surface.start.borrow().is_some())
+        .chain(attached().filter(|surface| surface.start.borrow().is_none()))
+        .find_map(|surface| {
+            surface
+                .handle
+                .update(app, |view, _, _| {
+                    view.callbacks.as_ref().map(|callbacks| Rc::clone(&callbacks.start))
+                })
+                .ok()
+                .flatten()
+        });
+    if let Some(callback) = callback {
+        callback(invocation, app);
+        true
+    } else {
+        false
     }
 }
 
@@ -2932,10 +2958,16 @@ fn verify_discovered_taskbar(
         .flatten()
         .ok_or("new taskbar is missing Start callback")?;
     open_start(LauncherInvocation::FocusSearch, app);
-    if new_start.borrow().is_none() {
-        return Err("new taskbar could not open Start");
+    let opened = new_start.borrow().ok_or("new taskbar could not open Start")?;
+    if !invoke_taskbar_launcher(app, &taskbars.borrow(), LauncherInvocation::FocusSearch)
+        || new_start.borrow().as_ref().map(|handle| handle.window_id()) != Some(opened.window_id())
+        || taskbars.borrow()[0].start.borrow().is_some()
+    {
+        return Err("launcher shortcut did not reuse Start on the secondary display");
     }
-    open_start(LauncherInvocation::ToggleStart, app);
+    if !invoke_taskbar_launcher(app, &taskbars.borrow(), LauncherInvocation::ToggleStart) {
+        return Err("launcher shortcut could not toggle Start on the secondary display");
+    }
     if new_start.borrow().is_some() {
         return Err("new taskbar could not close Start");
     }
@@ -6758,7 +6790,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         || auto_hide_resize_settle.borrow().is_some()
                 });
                 let auto_hide = (!hidden_start_verification).then(|| TaskbarAutoHideRuntime {
-                    monitor: auto_hide_monitor,
+                    monitor: Arc::clone(&auto_hide_monitor),
                     state: auto_hide_state,
                     enabled: auto_hide_enabled,
                     visibility_hold,
@@ -6772,6 +6804,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 });
                 Ok(LiveTaskbar {
                     monitor_name: taskbar_monitor_name,
+                    monitor: auto_hide_monitor,
                     handle: taskbar,
                     auto_hide,
                     start: start_window,
@@ -7544,18 +7577,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 } else {
                                                     (LauncherInvocation::ToggleStart, "shell-hotkey:start-toggle")
                                                 };
-                                            let callback = taskbars.iter().filter(|surface| surface.is_attached()).find_map(|surface| {
-                                                surface.handle
-                                                    .update(app, |view, _, _| {
-                                                        view.callbacks.as_ref().map(|callbacks| {
-                                                            Rc::clone(&callbacks.start)
-                                                        })
-                                                    })
-                                                    .ok()
-                                                    .flatten()
-                                            });
-                                            if let Some(callback) = callback {
-                                                callback(invocation, app);
+                                            if invoke_taskbar_launcher(app, &taskbars, invocation) {
                                                 trace_action(trace);
                                             } else {
                                                 report_error(
