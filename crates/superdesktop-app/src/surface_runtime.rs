@@ -2084,6 +2084,10 @@ fn alt_tab_cards() -> (Vec<PreviewCard>, bool) {
     (cards, has_foreground)
 }
 
+fn alt_tab_monitor(monitors: &[MonitorRecord]) -> Option<&MonitorRecord> {
+    monitors.iter().find(|monitor| monitor.primary).or_else(|| monitors.first())
+}
+
 fn alt_tab_options(monitor: &MonitorRecord, card_count: usize) -> WindowOptions {
     let scale = monitor.dpi_x as f32 / 96.0;
     let work_left = monitor.work_area.left as f32 / scale;
@@ -4839,12 +4843,6 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 );
             }
             let alt_tab_window = Rc::new(RefCell::new(None::<gpui::WindowHandle<AltTabView>>));
-            let alt_tab_monitor = snapshot
-                .monitors
-                .iter()
-                .find(|monitor| monitor.primary)
-                .or_else(|| snapshot.monitors.first())
-                .cloned();
             let provider_refresh_batch = Arc::new(Mutex::new(ProviderRefreshBatch::default()));
             let provider_taskbar_wake = taskbar_wake.clone();
             let provider_batch_for_worker = Arc::clone(&provider_refresh_batch);
@@ -7354,9 +7352,11 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let refresh_attention = Rc::clone(&attention_runtime);
                 let refresh_shell_hotkeys = Rc::clone(&shell_hotkeys);
                 let refresh_taskbar_leases = Rc::clone(&leases);
-                let mut task_monitors = snapshot.monitors.clone();
+                let mut task_monitors = admitted_taskbar_monitors(
+                    snapshot.monitors.clone(),
+                    persisted_settings.borrow().taskbar.all_monitors,
+                );
                 let refresh_alt_tab_window = Rc::clone(&alt_tab_window);
-                let refresh_alt_tab_monitor = alt_tab_monitor.clone();
                 refresh_foreground
                     .spawn(async move {
                         let notification_interval = Duration::from_millis(500);
@@ -7542,6 +7542,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                             ));
                                         }
                                         let monitors = admitted_taskbar_monitors(snapshot.monitors, all_monitors);
+                                        let alt_tab_display_changed =
+                                            alt_tab_monitor(&task_monitors) != alt_tab_monitor(&monitors);
                                         layout_changed = task_monitors != monitors;
                                         if layout_changed {
                                             task_monitors.clone_from(&monitors);
@@ -7550,6 +7552,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                             trace_action("taskbar:resume-monitors-enumerated");
                                         }
                                         if let Err(error) = refresh_app.try_update(|app| {
+                                            if alt_tab_display_changed {
+                                                close_alt_tab(app, &refresh_alt_tab_window, false);
+                                            }
                                             open_discovered_taskbars(
                                                 app,
                                                 &refresh_taskbars,
@@ -7938,7 +7943,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         }
                                         ShellHotkeyAction::AltTabForward
                                         | ShellHotkeyAction::AltTabBackward => {
-                                            if let Some(monitor) = &refresh_alt_tab_monitor {
+                                            if let Some(monitor) = alt_tab_monitor(&task_monitors) {
                                                 open_or_cycle_alt_tab(
                                                     app,
                                                     &refresh_alt_tab_window,
@@ -10830,6 +10835,42 @@ mod live_parity_tests {
         let view = include_str!("../../taskbar-ui/src/advanced.rs");
         assert!(view.contains("if self.keyboard_focus"));
         assert!(view.contains("window.focus(&self.focus, cx)"));
+    }
+
+    #[test]
+    fn alt_tab_uses_the_latest_primary_display_and_its_work_area() {
+        use super::{alt_tab_monitor, alt_tab_options};
+
+        let bounds = ScreenRect { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let first = MonitorRecord {
+            device_name: "original".into(),
+            primary: true,
+            bounds: bounds.clone(),
+            work_area: bounds,
+            dpi_x: 96,
+            dpi_y: 96,
+        };
+        let replacement_bounds = ScreenRect { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let second = MonitorRecord {
+            device_name: "replacement".into(),
+            primary: true,
+            bounds: replacement_bounds.clone(),
+            work_area: replacement_bounds,
+            dpi_x: 144,
+            dpi_y: 144,
+        };
+        assert_eq!(alt_tab_monitor(std::slice::from_ref(&first)), Some(&first));
+        let mut old_secondary = first;
+        old_secondary.primary = false;
+        let monitors = [old_secondary, second.clone()];
+        let selected = alt_tab_monitor(&monitors).unwrap();
+        assert_eq!(selected, &second);
+        let Some(WindowBounds::Windowed(rect)) = alt_tab_options(selected, 4).window_bounds else {
+            panic!("expected a bounded Alt+Tab window");
+        };
+        assert!(rect.origin.x >= px(-1920.0 / 1.5));
+        assert!(rect.origin.x + rect.size.width <= px(0.0));
+        assert!(alt_tab_monitor(&[]).is_none());
     }
 
     #[test]
