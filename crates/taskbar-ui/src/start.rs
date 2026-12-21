@@ -1688,6 +1688,13 @@ impl StartView {
             Some(cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
                     this.flush_window_size(window);
+                    // Nothing on Linux closes the pop-up when another window
+                    // takes focus, so it closes itself like the system flyouts.
+                    if cfg!(target_os = "linux") {
+                        let dismiss = this.dismiss.clone();
+                        dismiss(window, cx);
+                        return;
+                    }
                 }
                 cx.notify();
             }));

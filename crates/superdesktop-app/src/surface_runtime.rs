@@ -5882,6 +5882,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     {
                                         if invocation == LauncherInvocation::ToggleStart {
                                             *start_window_for_taskbar.borrow_mut() = None;
+                                            #[cfg(target_os = "linux")]
+                                            platform_win::common::popup_focus::restore();
                                             trace_action("start:closed");
                                         } else {
                                             trace_action("start:search-focused");
@@ -5889,6 +5891,15 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                         return;
                                     }
                                     *start_window_for_taskbar.borrow_mut() = None;
+                                }
+                                // The click or Super press that took the focus from Start
+                                // and closed it must not open it again.
+                                #[cfg(target_os = "linux")]
+                                if invocation == LauncherInvocation::ToggleStart
+                                    && platform_win::common::popup_focus::closed_on_focus_loss_recently()
+                                {
+                                    trace_action("start:toggle-after-focus-loss");
+                                    return;
                                 }
                                 let Some(start_monitor) = current_taskbar_monitor(&start_monitor) else {
                                     return;
@@ -5954,6 +5965,12 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     options.show = start_placement_verification;
                                     options.focus = false;
                                 }
+                                #[cfg(target_os = "linux")]
+                                if !hidden_start_verification {
+                                    platform_win::common::popup_focus::begin();
+                                }
+                                #[cfg(target_os = "linux")]
+                                let start_opened_at = Instant::now();
                                 let opened = app.open_window(options, move |window, cx| {
                                     if !hidden_start_verification {
                                         window.activate_window();
@@ -5967,9 +5984,27 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                             StartActions {
                                                 search,
                                                 activate: Rc::new(move |command| {
+                                                    #[cfg(target_os = "linux")]
+                                                    platform_win::common::popup_focus::forget();
                                                     activate_start_command(command, &activation_executor);
                                                 }),
                                                 dismiss: Rc::new(move |window, _| {
+                                                    // The window manager may still be settling the focus
+                                                    // from the key or click that opened Start.
+                                                    #[cfg(target_os = "linux")]
+                                                    if !window.is_window_active()
+                                                        && start_opened_at.elapsed() < Duration::from_millis(600)
+                                                    {
+                                                        window.activate_window();
+                                                        trace_action("start:focus-reclaimed");
+                                                        return;
+                                                    }
+                                                    #[cfg(target_os = "linux")]
+                                                    if window.is_window_active() {
+                                                        platform_win::common::popup_focus::restore();
+                                                    } else {
+                                                        platform_win::common::popup_focus::note_closed_on_focus_loss();
+                                                    }
                                                     window.remove_window();
                                                     *dismiss_slot.borrow_mut() = None;
                                                     trace_action("start:closed");

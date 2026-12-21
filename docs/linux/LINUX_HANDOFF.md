@@ -92,6 +92,7 @@ SUPEREXPLORER_DIR=/home/damody/work/SuperExplorer/target/release scripts/linux/p
 | 工作列 dock，保留工作區 | ✅ | X11 EWMH dock＋strut；GNOME Wayland 走 XWayland（P1） |
 | 開始選單、應用程式搜尋、啟動 | ✅ | XDG `.desktop`；啟動的程式取回原本的 `WAYLAND_DISPLAY`（P2）。有 GNOME 擴充時附上 Shell 產生的啟動權杖（`XDG_ACTIVATION_TOKEN`／`DESKTOP_STARTUP_ID`），已開著的程式（例如 VS Code）再啟動一次也能到前景 |
 | Super 鍵開開始選單 | ✅ | GNOME 擴充攔截 `overlay-key`，透過 shell.sock 送 `toggle-start`；SuperDesktop 沒在跑時照舊開概覽；停用擴充即恢復 GNOME 原本行為 |
+| 開始選單失去焦點就關閉 | ✅ | 開啟前請視窗管理員把焦點交給自己的工作列，開始選單再取得 X 焦點（Wayland 的鍵盤焦點因此也在 XWayland）；點其他視窗即關閉，Esc／Super 關閉時把焦點還給原本的視窗（`popup_focus`） |
 | 釘選、已知資料夾、設定搜尋 | 🧪 | `gnome-control-center` 面板對應 |
 | 電源（登出、重新開機、關機） | 🧪 | GNOME SessionManager；會真的執行，所以沒有實機測試 |
 | 檔案搜尋 | 🧪 | SuperExplorer helper → plocate／locate → XDG 目錄 |
