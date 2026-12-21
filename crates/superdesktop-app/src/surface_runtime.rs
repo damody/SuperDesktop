@@ -69,7 +69,7 @@ use taskbar_ui::{
     SystemPerformanceView, SystemStatusAction, TaskAction, TaskFlyoutView, TaskViewEffect, TaskViewModel, TaskViewSurface,
     TaskbarCallbacks, TaskbarContextCommand, TaskbarContextView, TaskbarLayout, TaskbarSettingId,
     TaskbarSettingsEffect, TaskbarSettingsView, TaskbarView, TestClock, WindowsGuiMetrics,
-    auto_hide_endpoints_for_edge, live_desktop_catalog, reduce_auto_hide, resolve_desktop_locale,
+    auto_hide_endpoints_for_edge, live_desktop_catalog, reduce_auto_hide, reset_live_desktop_catalog, resolve_desktop_locale,
 };
 
 use crate::{
@@ -4953,7 +4953,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             ));
         }
         paths
-    }).with_settings_locale(active_catalog);
+    }).with_settings_locale(active_catalog).with_live_settings_locale();
     let verification_notifyicon_compatibility = verification_surface.as_deref() == Some("taskbar")
         && std::env::var("SUPERDESKTOP_VERIFICATION_NOTIFYICON_COMPAT")
             .is_ok_and(|value| value == "1");
@@ -6175,7 +6175,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let Some(task_view_monitor) = current_taskbar_monitor(&task_view_monitor) else {
                                     return;
                                 };
-                                let model = observed_task_view_model(active_catalog);
+                                let model = observed_task_view_model(live_desktop_catalog());
                                 let dismiss_slot = Rc::clone(&task_view_window_for_taskbar);
                                 let opened = app.open_window(
                                     task_view_options(&task_view_monitor),
@@ -6191,7 +6191,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                     *dismiss_slot.borrow_mut() = None;
                                                     trace_action("task-view:closed");
                                                 }),
-                                                active_catalog,
+                                                live_desktop_catalog(),
                                                 cx,
                                             )
                                         })
@@ -6604,7 +6604,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                         if let Some(monitor) =
                                                             current_taskbar_monitor(&monitor_for_action)
                                                         {
-                                                            open_system_performance(app, &performance_slot, &monitor, active_catalog, true);
+                                                            open_system_performance(app, &performance_slot, &monitor, live_desktop_catalog(), true);
                                                         }
                                                     }
                                                     TaskbarContextCommand::OpenTaskbarSettings => {
@@ -6636,13 +6636,19 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                                         match effect {
                                                                             effect @ (TaskbarSettingsEffect::Save { .. }
                                                                                 | TaskbarSettingsEffect::SaveAppearance { .. }
-                                                                                | TaskbarSettingsEffect::SaveReduceMotion { .. }) => {
+                                                                                | TaskbarSettingsEffect::SaveReduceMotion { .. }
+                                                                                | TaskbarSettingsEffect::SaveLocale { .. }) => {
                                                                                 let mut updated = save_live.borrow().clone();
                                                                                 effect.apply_to(&mut updated)?;
                                                                                 match save_store.borrow_mut().save(&save_target, &updated) {
                                                                                     Ok(saved) => {
                                                                                         if platform_win::common::appearance::set_desktop_appearance_preferences(saved.theme, saved.accessibility.high_contrast) {
                                                                                             app.refresh_windows();
+                                                                                        }
+                                                                                        if saved.locale != save_live.borrow().locale {
+                                                                                            reset_live_desktop_catalog();
+                                                                                            app.refresh_windows();
+                                                                                            trace_action("taskbar:settings-locale-changed");
                                                                                         }
                                                                                         *save_live.borrow_mut() = saved.clone();
                                                                                         platform_win::common::taskbar::request_taskbar_refresh();
@@ -6690,7 +6696,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                                     }),
                                                                     cx,
                                                                 )
-                                                                .with_catalog(active_catalog))
+                                                                .with_catalog(live_desktop_catalog()))
                                                             },
                                                         );
                                                         if let Ok(handle) = settings_opened {
@@ -6725,7 +6731,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 cx,
                                             )
                                             .with_shell_mode(owns_shell)
-                                            .with_catalog(active_catalog)
+                                            .with_catalog(live_desktop_catalog())
                                         })
                                     },
                                 );
@@ -6954,7 +6960,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let center_snapshot = Rc::clone(&notification_snapshot_for_center);
                                 let dismiss_slot =
                                     Rc::clone(&system_flyout_window_for_taskbar);
-                                let presentation = system_flyout_presentation(active_catalog, app.window_appearance());
+                                let presentation = system_flyout_presentation(live_desktop_catalog(), app.window_appearance());
                                 let taskbar_rows =
                                     system_flyout_settings.borrow().taskbar.rows;
                                 let popup_edge = system_flyout_settings.borrow().taskbar.edge;
@@ -7342,9 +7348,9 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             if performance_verification
                 && let Some(monitor) = snapshot.monitors.iter().find(|monitor| monitor.primary)
             {
-                open_system_performance(cx, &system_performance_window, monitor, active_catalog, false);
+                open_system_performance(cx, &system_performance_window, monitor, live_desktop_catalog(), false);
                 let first = *system_performance_window.borrow();
-                open_system_performance(cx, &system_performance_window, monitor, active_catalog, false);
+                open_system_performance(cx, &system_performance_window, monitor, live_desktop_catalog(), false);
                 let reused = *system_performance_window.borrow();
                 if let (Some(first), Some(reused)) = (first, reused)
                     && first.window_id() == reused.window_id()
@@ -8473,7 +8479,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                             let current_notifications =
                                                 refresh_notification_snapshot.borrow().clone();
                                             let updated_theme = appearance_changed && view.update_theme(
-                                                system_flyout_presentation(active_catalog, window.appearance()).theme,
+                                                system_flyout_presentation(live_desktop_catalog(), window.appearance()).theme,
                                             );
                                             let updated_status = view.reconcile(
                                                 current_system_snapshot.clone(),
@@ -10931,7 +10937,7 @@ mod live_parity_tests {
         let source = include_str!("surface_runtime.rs");
         let production = source.split("#[cfg(test)]").next().unwrap_or(source);
         for required in [
-            "system_flyout_presentation(active_catalog, app.window_appearance())",
+            "system_flyout_presentation(live_desktop_catalog(), app.window_appearance())",
             "SystemFlyoutPresentation::new",
             "resolve_desktop_locale(",
             "system_flyout_geometry(",

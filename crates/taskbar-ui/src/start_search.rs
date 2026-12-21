@@ -83,6 +83,7 @@ pub struct StartSearch {
     explicit_paths: Arc<Mutex<()>>,
     known_folders: Arc<Mutex<()>>,
     settings_locale: Option<Catalog>,
+    live_settings_locale: bool,
     indexed_paths: Option<Arc<IndexedPaths>>,
     index_gate: Arc<Mutex<()>>,
 }
@@ -105,8 +106,21 @@ impl StartSearch {
         self
     }
 
+    /// Follows the language chosen in SuperDesktop settings as it changes.
+    pub fn with_live_settings_locale(mut self) -> Self {
+        self.live_settings_locale = true;
+        self
+    }
+
+    fn current_settings_locale(&self) -> Catalog {
+        if self.live_settings_locale {
+            return crate::taskbar_settings::live_desktop_catalog();
+        }
+        self.settings_locale.unwrap_or(Catalog::new(AppLocale::En))
+    }
+
     pub fn settings_catalog(&self) -> Vec<SearchResult> {
-        localized_settings("", self.settings_locale.unwrap_or(Catalog::new(AppLocale::En)))
+        localized_settings("", self.current_settings_locale())
     }
 
     pub(crate) fn cached_application_icon(&self, id: &str) -> Option<ApplicationIcon> {
@@ -286,7 +300,7 @@ impl StartSearch {
         deadline: Instant,
         background: &BackgroundExecutor,
     ) -> Option<SearchBatch> {
-        let catalog = self.settings_locale.unwrap_or(Catalog::new(AppLocale::En));
+        let catalog = self.current_settings_locale();
         let (name, title) = known_folder_title(&query.text, catalog)?;
         if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
             return None;
@@ -407,7 +421,7 @@ impl StartSearch {
         let files = Arc::clone(&self.files);
         let explicit_paths = Arc::clone(&self.explicit_paths);
         let generation = query.generation;
-        let settings_locale = self.settings_locale.unwrap_or(Catalog::new(AppLocale::En));
+        let settings_locale = self.current_settings_locale();
         let state = move || {
             if cancelled.load(Ordering::Relaxed) {
                 SearchProviderState::Cancelled

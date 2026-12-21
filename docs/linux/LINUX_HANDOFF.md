@@ -105,7 +105,8 @@ SUPEREXPLORER_DIR=/home/damody/work/SuperExplorer/target/release scripts/linux/p
 | 網路、電源、輸入法 | ✅ | nmcli、`/sys`、fcitx5／IBus（P4） |
 | 音量 | ⚠️ | wpctl／pactl。本機讀取正確；隔離會話沒有 PipeWire，所以沒有截圖 |
 | 工作列進度／提醒 | ✅ | Unity LauncherEntry（P4） |
-| 時鐘與日曆 | ⚠️ | zh-TW 正常；英文等語系的日曆有共用 bug（見下方） |
+| 時鐘與日曆 | ✅ | 各語系都正常（日曆改用時鐘的年月日，不再解析顯示字串） |
+| 介面語言切換 | ✅ | 工作列設定 › 外觀 › 語言：自動（跟隨系統）→ 繁體中文 → 简体中文 → English；切換後工作列、開始選單、彈出視窗立即換語言，開始選單的程式名稱也改讀對應的 `Name[zh_TW]`／`Name[zh_CN]`。zh-CN 語系檔還缺 50 個 `desktop-*` 字串，翻譯已備好但尚未加入 SuperExplorer（見下方） |
 | 桌面圖示、右鍵選單、重新命名、刪除到垃圾桶 | ✅ | freedesktop Trash（P5） |
 | 雙擊資料夾 → SuperExplorer | ✅ | explorer-bridge（P5） |
 | 系統效能、處理程序記憶體、磁碟用量 | ✅ | `/proc`、`statvfs`（P5） |
@@ -187,7 +188,7 @@ SUPEREXPLORER_DIR=/home/damody/work/SuperExplorer/target/release scripts/linux/p
 
 ### 共用程式的 bug（Windows 很可能也有，沒有修改）
 
-1. **英文語系的日曆顯示「Calendar unavailable」，通知清單也消失**：`system_flyout.rs` 的 `calendar_month` 把顯示用的日期字串當成「年/月/日」來解析（P4）。
+1. ~~**英文語系的日曆顯示「Calendar unavailable」，通知清單也消失**~~：已修正，`calendar_month` 改用 `StatusRegion::calendar_date`（Windows 同樣受益）。
 2. **通知時間以 UTC 顯示**：`notification_time_label`（P4）。
 3. **點選桌面圖示後按 F2／Delete 沒反應；右鍵選單項目底下沒有其他圖示時，點了沒反應**：原因是 GPUI 冒泡的順序。Linux 已用 cfg 修正，Windows 若確認有同樣問題，拿掉 `cfg!(windows)` 即可（P5）。
 4. **重新命名欄位不支援 Ctrl+A**（P5）。
@@ -212,7 +213,8 @@ SD_FAKE_SYSTEMD=../SuperDesktop-host/tools-target/release/fake-systemd scripts/l
 ## 後續建議
 
 - 在 Windows 上建置並跑測試，確認上面列出的共用程式改動。
-- 修正日曆與通知時間這兩個共用 bug。
+- 修正通知時間的共用 bug（日曆已修）。
+- SuperExplorer 的 `explorer-i18n/locales/zh-CN/desktop.ftl` 缺 50 個 SuperDesktop 字串（設定頁、開始選單分類、工作檢視），缺的會顯示英文。
 - GNOME Wayland 沒裝擴充時，在 UI 上提示。
 - 在設定頁加一個「註冊 GNOME 快捷鍵」按鈕。
 - 補應用程式圖示：目前 `.desktop` 用的是主題圖示 `user-desktop`。

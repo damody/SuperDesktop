@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::util;
@@ -126,16 +126,37 @@ pub(crate) fn locale_candidates(locale: &str) -> Vec<String> {
     out
 }
 
-fn current_locales() -> &'static [String] {
-    static LOCALES: OnceLock<Vec<String>> = OnceLock::new();
-    LOCALES.get_or_init(|| {
-        ["LC_ALL", "LC_MESSAGES", "LANG"]
-            .into_iter()
-            .filter_map(|name| std::env::var(name).ok())
-            .find(|value| !value.is_empty())
-            .map(|value| locale_candidates(&value))
-            .unwrap_or_default()
-    })
+/// Locales for `Name[...]` and friends: the interface language chosen in
+/// SuperDesktop settings, otherwise the session locale.
+fn current_locales() -> Vec<String> {
+    static CACHE: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
+    if let Ok(cache) = CACHE.lock()
+        && let Some((stamp, locales)) = cache.as_ref()
+        && stamp.elapsed() < Duration::from_secs(1)
+    {
+        return locales.clone();
+    }
+    let configured = std::env::var("SUPERDESKTOP_LOCALE")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            let (mut store, target) = crate::common::settings_file::production_settings_store().ok()?;
+            Some(store.load(&target).ok()?.settings.locale?.bcp47().to_owned())
+        })
+        .map(|tag| tag.trim().replace('-', "_"));
+    let locales = configured
+        .or_else(|| {
+            ["LC_ALL", "LC_MESSAGES", "LANG"]
+                .into_iter()
+                .filter_map(|name| std::env::var(name).ok())
+                .find(|value| !value.is_empty())
+        })
+        .map(|value| locale_candidates(&value))
+        .unwrap_or_default();
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = Some((Instant::now(), locales.clone()));
+    }
+    locales
 }
 
 fn localized(keys: &HashMap<String, String>, key: &str, locales: &[String]) -> Option<String> {
@@ -164,7 +185,7 @@ impl DesktopEntry {
     pub fn load(path: &Path) -> Option<Self> {
         let text = std::fs::read_to_string(path).ok()?;
         let id = path.file_name()?.to_string_lossy().into_owned();
-        Self::parse(&text, id, path, current_locales())
+        Self::parse(&text, id, path, &current_locales())
     }
 
     pub fn parse(text: &str, id: String, path: &Path, locales: &[String]) -> Option<Self> {
@@ -415,6 +436,7 @@ pub fn application_directories() -> Vec<PathBuf> {
 /// All entries with unique desktop IDs (earlier directories win), including
 /// hidden ones so overrides with `Hidden=true` mask system entries.
 pub fn scan(directories: &[PathBuf]) -> Vec<DesktopEntry> {
+    let locales = current_locales();
     let mut by_id = BTreeMap::<String, DesktopEntry>::new();
     for directory in directories {
         let mut stack = vec![directory.clone()];
@@ -439,7 +461,7 @@ pub fn scan(directories: &[PathBuf]) -> Vec<DesktopEntry> {
                     continue;
                 }
                 if let Ok(text) = std::fs::read_to_string(&path)
-                    && let Some(entry) = DesktopEntry::parse(&text, id.clone(), &path, current_locales())
+                    && let Some(entry) = DesktopEntry::parse(&text, id.clone(), &path, &locales)
                 {
                     by_id.insert(id, entry);
                 }
@@ -461,10 +483,12 @@ pub fn current_desktops() -> Vec<String> {
 /// Visible applications, cached for a few seconds so typing in Start does
 /// not rescan the disk for every keystroke.
 pub fn visible_applications() -> Vec<DesktopEntry> {
-    static CACHE: Mutex<Option<(Instant, Vec<DesktopEntry>)>> = Mutex::new(None);
+    static CACHE: Mutex<Option<(Instant, Vec<String>, Vec<DesktopEntry>)>> = Mutex::new(None);
+    let locales = current_locales();
     if let Ok(cache) = CACHE.lock()
-        && let Some((stamp, entries)) = cache.as_ref()
+        && let Some((stamp, cached_locales, entries)) = cache.as_ref()
         && stamp.elapsed() < Duration::from_secs(10)
+        && *cached_locales == locales
     {
         return entries.clone();
     }
@@ -474,7 +498,7 @@ pub fn visible_applications() -> Vec<DesktopEntry> {
         .filter(|entry| entry.should_show(&desktops))
         .collect::<Vec<_>>();
     if let Ok(mut cache) = CACHE.lock() {
-        *cache = Some((Instant::now(), entries.clone()));
+        *cache = Some((Instant::now(), locales, entries.clone()));
     }
     entries
 }

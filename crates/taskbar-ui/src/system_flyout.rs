@@ -475,12 +475,8 @@ struct CalendarMonth {
     cells: Vec<Option<u8>>,
 }
 
-fn calendar_month(date: &str) -> Option<CalendarMonth> {
-    let mut parts = date.split('/');
-    let year = parts.next()?.parse::<i32>().ok()?;
-    let month = parts.next()?.parse::<u8>().ok()?;
-    let selected_day = parts.next()?.parse::<u8>().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&month) {
+fn calendar_month((year, month, selected_day): (i32, u8, u8)) -> Option<CalendarMonth> {
+    if !(1..=12).contains(&month) {
         return None;
     }
     let days = days_in_month(year, month);
@@ -531,7 +527,7 @@ impl Render for SystemFlyoutView {
         let presentation = self.presentation;
         let tokens = SystemFlyoutChromeTokens::new(presentation.theme);
         let volume = self.volume();
-        let calendar = calendar_month(&self.status.date);
+        let calendar = calendar_month(self.status.calendar_date);
         let (network_name, network_detail, network_available) =
             network_summary(snapshot.as_ref(), presentation);
         let wifi = snapshot
@@ -1675,11 +1671,11 @@ mod tests {
 
     #[test]
     fn windows_style_calendar_grid_handles_leap_year_and_selected_day() {
-        let month = super::calendar_month("2028/02/29").unwrap();
+        let month = super::calendar_month((2028, 2, 29)).unwrap();
         assert_eq!(month.cells.iter().flatten().count(), 29);
         assert!(month.cells.contains(&Some(29)));
         assert_eq!(month.selected_day, 29);
-        assert!(super::calendar_month("2026/13/01").is_none());
+        assert!(super::calendar_month((2026, 13, 1)).is_none());
         assert_eq!(
             strip_isolates(&super::calendar_month_heading(
                 &month,

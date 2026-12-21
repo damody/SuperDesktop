@@ -77,6 +77,11 @@ fn catalog_at(
     catalog
 }
 
+/// Makes the next `live_desktop_catalog` call read the settings again.
+pub fn reset_live_desktop_catalog() {
+    LIVE_CATALOG.with(|cache| cache.set(None));
+}
+
 /// Env override, then persisted SuperDesktop settings, then Windows, then En.
 #[must_use]
 pub fn live_desktop_catalog() -> Catalog {
@@ -304,6 +309,7 @@ const fn setting_glyph(id: TaskbarSettingId) -> &'static str {
         TaskbarSettingId::TaskView => "▣",
         TaskbarSettingId::StartCategories => "▦",
         TaskbarSettingId::LauncherShortcut => "⌨",
+        TaskbarSettingId::Language => "文",
         TaskbarSettingId::Theme => "◐",
         TaskbarSettingId::HighContrast => "◩",
         TaskbarSettingId::ReduceMotion => "◌",
@@ -607,6 +613,7 @@ pub enum TaskbarSettingId {
     Search,
     LauncherShortcut,
     KeepWindowsDesktopInPreview,
+    Language,
     Theme,
     HighContrast,
     ReduceMotion,
@@ -679,6 +686,10 @@ pub enum TaskbarSettingsEffect {
         value: bool,
         base_revision: u64,
     },
+    SaveLocale {
+        locale: Option<AppLocale>,
+        base_revision: u64,
+    },
     OpenOtherTrayIcons,
     OpenRelated(TaskbarSettingId),
 }
@@ -688,7 +699,8 @@ impl TaskbarSettingsEffect {
         let base_revision = match &self {
             Self::Save { base_revision, .. }
             | Self::SaveAppearance { base_revision, .. }
-            | Self::SaveReduceMotion { base_revision, .. } => *base_revision,
+            | Self::SaveReduceMotion { base_revision, .. }
+            | Self::SaveLocale { base_revision, .. } => *base_revision,
             _ => return Err("Expected a settings change"),
         };
         if settings.revision != base_revision {
@@ -708,6 +720,7 @@ impl TaskbarSettingsEffect {
             Self::SaveReduceMotion { value, .. } => {
                 settings.accessibility.reduce_motion = value;
             }
+            Self::SaveLocale { locale, .. } => settings.locale = locale,
             _ => return Err("Expected a settings change"),
         }
         Ok(())
@@ -720,6 +733,7 @@ pub struct TaskbarSettingsModel {
     theme: ThemePreference,
     high_contrast: bool,
     reduce_motion: bool,
+    locale: Option<AppLocale>,
     revision: u64,
     expanded: BTreeSet<TaskbarSettingsSection>,
     error: Option<String>,
@@ -732,6 +746,7 @@ impl TaskbarSettingsModel {
             theme: ThemePreference::System,
             high_contrast: false,
             reduce_motion: false,
+            locale: None,
             revision,
             expanded: [
                 TaskbarSettingsSection::Items,
@@ -815,6 +830,15 @@ impl TaskbarSettingsModel {
                 "Launcher shortcut",
                 "Press Ctrl+Alt+Space to focus Start search while SuperDesktop is the Windows shell",
                 on_off(s.launcher_shortcut_enabled),
+                true,
+                None,
+            ),
+            row(
+                TaskbarSettingId::Language,
+                TaskbarSettingsSection::Appearance,
+                "Language",
+                "Language preferences",
+                self.locale.map_or("Auto", AppLocale::native_name),
                 true,
                 None,
             ),
@@ -1023,6 +1047,12 @@ impl TaskbarSettingsModel {
         ) {
             return Some(TaskbarSettingsEffect::OpenRelated(id));
         }
+        if id == TaskbarSettingId::Language {
+            return Some(TaskbarSettingsEffect::SaveLocale {
+                locale: next_locale(self.locale),
+                base_revision: self.revision,
+            });
+        }
         if id == TaskbarSettingId::ReduceMotion {
             return Some(TaskbarSettingsEffect::SaveReduceMotion {
                 value: !self.reduce_motion,
@@ -1108,11 +1138,26 @@ impl TaskbarSettingsModel {
         self.theme = settings.theme;
         self.high_contrast = settings.accessibility.high_contrast;
         self.reduce_motion = settings.accessibility.reduce_motion;
+        self.locale = settings.locale;
         self.apply_saved(settings.taskbar, settings.revision);
     }
 
     pub fn reject(&mut self, error: impl Into<String>) {
         self.error = Some(error.into());
+    }
+}
+
+/// Built-in interface languages, in the order the Language setting cycles
+/// through; `None` follows the system language.
+const INTERFACE_LOCALES: [AppLocale; 3] = [AppLocale::ZhTw, AppLocale::ZhCn, AppLocale::En];
+
+fn next_locale(current: Option<AppLocale>) -> Option<AppLocale> {
+    match current {
+        None => Some(INTERFACE_LOCALES[0]),
+        Some(locale) => INTERFACE_LOCALES
+            .iter()
+            .position(|candidate| *candidate == locale)
+            .and_then(|index| INTERFACE_LOCALES.get(index + 1).copied()),
     }
 }
 
@@ -1147,6 +1192,7 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
         TaskbarSettingId::StartCategories => catalog.t("desktop-setting-start-categories"),
         TaskbarSettingId::LauncherShortcut => catalog.t("desktop-setting-launcher-shortcut"),
         TaskbarSettingId::KeepWindowsDesktopInPreview => catalog.t("desktop-setting-keep-windows-desktop-preview"),
+        TaskbarSettingId::Language => catalog.t("settings-language"),
         TaskbarSettingId::Theme => catalog.t("desktop-setting-theme"),
         TaskbarSettingId::HighContrast => catalog.t("desktop-setting-high-contrast"),
         TaskbarSettingId::ReduceMotion => catalog.t("desktop-setting-reduce-motion"),
@@ -1173,6 +1219,7 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
         TaskbarSettingId::StartCategories => catalog.t("desktop-setting-start-categories-help"),
         TaskbarSettingId::LauncherShortcut => catalog.t("desktop-setting-launcher-shortcut-help"),
         TaskbarSettingId::KeepWindowsDesktopInPreview => catalog.t("desktop-setting-keep-windows-desktop-preview-help"),
+        TaskbarSettingId::Language => catalog.t("desktop-language-preferences"),
         TaskbarSettingId::Theme => catalog.t("desktop-setting-theme-help"),
         TaskbarSettingId::HighContrast => catalog.t("desktop-setting-high-contrast-help"),
         TaskbarSettingId::ReduceMotion => catalog.t("desktop-setting-reduce-motion-help"),
@@ -1194,6 +1241,16 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
         TaskbarSettingId::Notifications => catalog.t("desktop-setting-notifications-help"),
     };
     let value = match row.value.as_str() {
+        "Auto" if row.id == TaskbarSettingId::Language => {
+            let system = resolve_desktop_locale(
+                None,
+                None,
+                platform_win::common::taskbar_status::user_locale_name().as_deref(),
+            );
+            let mut args = FluentArgs::new();
+            args.set("name", system.native_name());
+            catalog.t_args("language-auto", &args)
+        }
         "On" => catalog.t("desktop-value-on"),
         "Off" => catalog.t("desktop-value-off"),
         "Follow Windows" => catalog.t("desktop-value-follow-windows"),
@@ -1258,7 +1315,12 @@ impl TaskbarSettingsView {
 
     fn apply(&mut self, effect: TaskbarSettingsEffect, cx: &mut Context<Self>) {
         match (self.action)(effect, cx) {
-            Ok(settings) => self.model.apply_document(settings),
+            Ok(settings) => {
+                if self.model.locale != settings.locale {
+                    self.catalog = active_catalog(settings.locale);
+                }
+                self.model.apply_document(settings);
+            }
             Err(error) => self.model.reject(error),
         }
     }
@@ -1708,6 +1770,29 @@ mod tests {
             taskbar_context_checked(TaskbarContextCommand::ShowDesktop, false, true),
             None
         );
+    }
+
+    #[test]
+    fn language_setting_cycles_built_in_locales_and_saves() {
+        assert_eq!(super::next_locale(None), Some(AppLocale::ZhTw));
+        assert_eq!(super::next_locale(Some(AppLocale::ZhTw)), Some(AppLocale::ZhCn));
+        assert_eq!(super::next_locale(Some(AppLocale::ZhCn)), Some(AppLocale::En));
+        assert_eq!(super::next_locale(Some(AppLocale::En)), None);
+        assert_eq!(super::next_locale(Some(AppLocale::Ja)), None);
+
+        let mut settings = SettingsV1::default();
+        let mut model = TaskbarSettingsModel::new(TaskbarSettings::default(), settings.revision);
+        let effect = model.activate(TaskbarSettingId::Language).unwrap();
+        effect.apply_to(&mut settings).unwrap();
+        assert_eq!(settings.locale, Some(AppLocale::ZhTw));
+        model.apply_document(settings);
+        let row = model
+            .rows()
+            .into_iter()
+            .find(|row| row.id == TaskbarSettingId::Language)
+            .unwrap();
+        assert_eq!(localized_row(&row, Catalog::new(AppLocale::ZhTw)).2, "繁體中文");
+        assert_eq!(localized_row(&row, Catalog::new(AppLocale::ZhCn)).0, "语言");
     }
 
     #[test]

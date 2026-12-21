@@ -133,6 +133,8 @@ pub struct StatusRegion {
     pub time: String,
     pub weekday: String,
     pub date: String,
+    /// Local (year, month, day) for the calendar; `date` is display text.
+    pub calendar_date: (i32, u8, u8),
     pub core: CoreStatus,
     pub fake_tray_icons: Vec<String>,
 }
@@ -143,6 +145,7 @@ impl StatusRegion {
             time,
             weekday: clock.weekday(catalog),
             date,
+            calendar_date: (clock.year, clock.month, clock.day),
             core,
             fake_tray_icons: Vec::new(),
         }
