@@ -5973,6 +5973,12 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 let start_opened_at = Instant::now();
                                 let opened = app.open_window(options, move |window, cx| {
                                     if !hidden_start_verification {
+                                        #[cfg(target_os = "linux")]
+                                        if let Err(error) = hwnd(window).map_err(str::to_owned)
+                                            .and_then(platform_win::common::popup_focus::manage)
+                                        {
+                                            report_error("start:manage", error);
+                                        }
                                         window.activate_window();
                                     }
                                     let dismiss_slot = Rc::clone(&dismiss_slot);

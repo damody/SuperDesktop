@@ -405,6 +405,47 @@ impl X11 {
         self.conn.flush().map_err(|value| error("flush", value))
     }
 
+    /// Turns an override-redirect GPUI pop-up into a managed, undecorated,
+    /// always-on-top window at the same place. Under XWayland the compositor
+    /// only gives keyboard focus to windows it manages.
+    pub(crate) fn make_managed_popup(&self, window: Window) -> X11Result<()> {
+        let _guard = sequence_lock();
+        let attributes = self
+            .conn
+            .get_window_attributes(window)
+            .map_err(|value| error("attributes", value))?
+            .reply()
+            .map_err(|value| error("attributes", value))?;
+        if !attributes.override_redirect {
+            return Ok(());
+        }
+        let rect = self.geometry(window)?;
+        let mapped = attributes.map_state != x11rb::protocol::xproto::MapState::UNMAPPED;
+        if mapped {
+            self.conn.unmap_window(window).map_err(|value| error("unmap", value))?;
+        }
+        self.conn
+            .change_window_attributes(window, &ChangeWindowAttributesAux::new().override_redirect(0))
+            .map_err(|value| error("attributes", value))?;
+        self.set_atoms(window, "_NET_WM_WINDOW_TYPE", &["_NET_WM_WINDOW_TYPE_UTILITY"])?;
+        self.set_atoms(
+            window,
+            "_NET_WM_STATE",
+            &["_NET_WM_STATE_ABOVE", "_NET_WM_STATE_SKIP_TASKBAR", "_NET_WM_STATE_SKIP_PAGER"],
+        )?;
+        // _MOTIF_WM_HINTS: flags = decorations, decorations = none.
+        let motif = self.atom("_MOTIF_WM_HINTS")?;
+        self.conn
+            .change_property32(PropMode::REPLACE, window, motif, motif, &[2, 0, 0, 0, 0])
+            .map_err(|value| error("change-property", value))?;
+        self.place(window, rect)?;
+        if mapped {
+            self.conn.map_window(window).map_err(|value| error("map", value))?;
+            self.place(window, rect)?;
+        }
+        self.conn.flush().map_err(|value| error("flush", value))
+    }
+
     /// `_NET_WM_STRUT_PARTIAL` relative to the whole X screen, as required.
     pub(crate) fn set_struts(&self, window: Window, rect: Rect, edge: Strut, thickness: i32, screen: Rect) -> X11Result<()> {
         let thickness = thickness.max(0) as u32;

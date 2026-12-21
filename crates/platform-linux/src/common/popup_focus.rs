@@ -4,9 +4,9 @@
 //! Start leaves the manager's focus on the previous window: on GNOME Wayland
 //! the keyboard stays with that window, and clicking it again changes nothing,
 //! so Start never learns that it lost focus. Before Start opens, the manager is
-//! asked to focus SuperDesktop's own taskbar (a managed dock); Start then takes
-//! the X input focus from it, and a click on any other window moves the focus
-//! away, which closes Start. Closing Start with Escape or the Start toggle
+//! asked to focus SuperDesktop's own taskbar (a managed dock); Start is then
+//! handed to the manager (see `manage`) and activated, and a click on any other
+//! window moves the focus away, which closes Start. Closing Start with Escape or the Start toggle
 //! hands the focus back to the previous window.
 
 use std::sync::Mutex;
@@ -57,6 +57,13 @@ pub fn begin() {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+/// Hands the opened pop-up to the window manager. An override-redirect window
+/// can take the X input focus, but GNOME on Wayland then drops the keyboard
+/// focus altogether, so typing would reach no window.
+pub fn manage(hwnd_identity: isize) -> Result<(), String> {
+    x11::connection()?.make_managed_popup(x11::window_id(hwnd_identity)?)
 }
 
 /// Gives the focus back to the window that had it before Start opened.
