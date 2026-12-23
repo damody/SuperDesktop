@@ -100,3 +100,92 @@ impl Drop for ExplorerHook {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DispatchMessageW, GetMessageW, MSG, WINDOW_EX_STYLE, WM_QUIT,
+            WS_POPUP,
+        },
+        core::w,
+    };
+
+    /// A window on its own thread, like the taskbar of one Explorer process.
+    fn band_thread() -> (HWND, std::thread::JoinHandle<()>) {
+        let (sender, receiver) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: the window and its messages belong to this thread.
+            unsafe {
+                let window = CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    None,
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                sender.send(window.0 as isize).unwrap();
+                let mut message = MSG::default();
+                while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                    DispatchMessageW(&message);
+                }
+            }
+        });
+        (HWND(receiver.recv().unwrap() as *mut _), thread)
+    }
+
+    #[test]
+    fn hook_moves_to_the_taskbar_thread_of_a_restarted_explorer() {
+        // Tests run in `target/<profile>/deps`; the library is one level higher.
+        let library = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .and_then(|path| path.parent())
+            .unwrap()
+            .join(LIBRARY);
+        if !library.is_file() {
+            eprintln!("skipped: {} is not built", library.display());
+            return;
+        }
+        let mut hook = ExplorerHook {
+            // SAFETY: the library of this workspace; released by the hook.
+            library: Some(unsafe {
+                LoadLibraryExW(
+                    &HSTRING::from(library.as_os_str()),
+                    None,
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+                .unwrap()
+            }),
+            installed: None,
+        };
+        let installed = |hook: &ExplorerHook| hook.installed.map(|(_, _, band)| band);
+        let (first, first_thread) = band_thread();
+        let (second, second_thread) = band_thread();
+        hook.follow(Some(first));
+        let original = hook.installed;
+        assert_eq!(installed(&hook), Some(first));
+        hook.follow(Some(first));
+        assert_eq!(hook.installed, original);
+        hook.follow(None);
+        assert_eq!(hook.installed, None);
+        hook.follow(Some(second));
+        assert_eq!(installed(&hook), Some(second));
+        drop(hook);
+        for (window, thread) in [(first, first_thread), (second, second_thread)] {
+            // SAFETY: ends the message loop of a test window.
+            unsafe { PostMessageW(Some(window), WM_QUIT, WPARAM(0), LPARAM(0)) }.unwrap();
+            thread.join().unwrap();
+        }
+    }
+}
