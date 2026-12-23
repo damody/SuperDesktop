@@ -18,14 +18,19 @@ pub use lifecycle::{
     LeaseRegistry, LifecycleError, Mutation, Phase, ShutdownStep, TakeoverCoordinator,
 };
 
+use taskbar_ui::TaskbarSessionMode;
+
 fn admit_shell(
     request: &ExecutionRequest,
 ) -> Result<Option<platform_win::common::owner_lease::SessionOwnerMutex>, &'static str> {
     platform_win::common::monitor_dpi_start::enable_per_monitor_v2()?;
-    if request.shell {
+    if request.shell || request.taskbar {
         let probe = platform_win::common::admission::probe_current_session()?;
         Admission::evaluate(
-            request,
+            &ExecutionRequest {
+                shell: true,
+                ..*request
+            },
             &EnvironmentFacts {
                 safe_mode: probe.safe_mode,
                 interactive: probe.interactive,
@@ -46,7 +51,7 @@ fn admit_shell(
 pub fn run_preflight(request: ExecutionRequest) -> Result<(), &'static str> {
     let owner = admit_shell(&request)?;
     let mut root = CompositionRoot::new(request);
-    if !request.shell {
+    if !request.shell && !request.taskbar {
         root.start()?;
     }
     if let Some(owner) = owner {
@@ -75,6 +80,13 @@ pub fn run_product_for(
         }
     }
     let owner = admit_shell(&request)?;
+    if request.taskbar {
+        run_taskbar_mode(duration)?;
+        if let Some(owner) = owner {
+            owner.release()?;
+        }
+        return Ok(());
+    }
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut shell_active = request.shell;
     // On Linux the session's desktop shell is never replaced: "shell" mode
@@ -102,16 +114,46 @@ pub fn run_product_for(
     }
     let effective_request = ExecutionRequest {
         shell: shell_active,
+        taskbar: false,
     };
     let mut root = CompositionRoot::new(effective_request);
     if !shell_active {
         root.start()?;
     }
-    surface_runtime::run(shell_active, duration)?;
+    let mode = if shell_active {
+        TaskbarSessionMode::Shell
+    } else {
+        TaskbarSessionMode::Preview
+    };
+    surface_runtime::run(mode, duration)?;
     if let Some(owner) = owner {
         owner.release()?;
     }
     Ok(())
+}
+
+/// Replaces only the Windows taskbar. Explorer stays the Shell, and the guardian
+/// brings its taskbar back when this process ends for any reason.
+#[cfg(windows)]
+fn run_taskbar_mode(duration: Option<std::time::Duration>) -> Result<(), &'static str> {
+    use platform_win::common::native_taskbar::{register_taskbar_startup, wait_for_explorer_taskbar};
+
+    if !wait_for_explorer_taskbar(std::time::Duration::from_secs(45)) {
+        return Err("taskbar-mode-explorer-unavailable");
+    }
+    arm_recovery_guardian()?;
+    // A bounded verification run must not change what happens at sign-in.
+    if duration.is_none()
+        && let Err(error) = register_taskbar_startup()
+    {
+        eprintln!("SuperDesktop error [taskbar-startup]: {error}");
+    }
+    surface_runtime::run(TaskbarSessionMode::Taskbar, duration)
+}
+
+#[cfg(not(windows))]
+fn run_taskbar_mode(_duration: Option<std::time::Duration>) -> Result<(), &'static str> {
+    Err("taskbar-mode-requires-windows")
 }
 
 /// Runs the real owned-shell surfaces and hotkey hook for a bounded headful
@@ -120,9 +162,12 @@ pub fn run_product_for(
 pub fn run_owned_hotkey_verification_for(
     duration: std::time::Duration,
 ) -> Result<(), &'static str> {
-    let request = ExecutionRequest { shell: true };
+    let request = ExecutionRequest {
+        shell: true,
+        taskbar: false,
+    };
     let owner = admit_shell(&request)?.ok_or("verification-owner-missing")?;
-    surface_runtime::run(true, Some(duration))?;
+    surface_runtime::run(TaskbarSessionMode::Shell, Some(duration))?;
     owner.release()?;
     Ok(())
 }
@@ -450,6 +495,22 @@ mod shell_registration_tests {
     }
 
     #[test]
+    fn taskbar_mode_arms_recovery_first_and_never_touches_the_shell() {
+        let source = include_str!("lib.rs");
+        let body = source
+            .split("fn run_taskbar_mode")
+            .nth(1)
+            .and_then(|tail| tail.split("#[cfg(not(windows))]").next())
+            .expect("taskbar mode body");
+        let guardian = body.find("arm_recovery_guardian()").expect("guardian");
+        let surfaces = body.find("surface_runtime::run(").expect("surfaces");
+        assert!(guardian < surfaces);
+        for forbidden in ["ensure_current_user_shell_registration", "close_explorer_with_uac"] {
+            assert!(!body.contains(forbidden), "{forbidden}");
+        }
+    }
+
+    #[test]
     fn owned_hotkey_verification_keeps_admission_but_skips_shell_mutation() {
         let source = include_str!("lib.rs");
         let body = source
@@ -459,7 +520,7 @@ mod shell_registration_tests {
             .expect("owned hotkey verification body");
         for required in [
             "admit_shell(&request)",
-            "surface_runtime::run(true",
+            "surface_runtime::run(TaskbarSessionMode::Shell",
             "owner.release()",
         ] {
             assert!(

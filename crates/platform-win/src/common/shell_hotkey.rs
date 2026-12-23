@@ -23,7 +23,8 @@ use windows::Win32::{
     },
     UI::{
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LSHIFT, VK_LWIN, VK_MENU,
+            GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+            KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LSHIFT, VK_LWIN, VK_MENU,
             VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
         },
         Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, ShellExecuteExW},
@@ -152,6 +153,7 @@ pub enum ShellHotkeyAction {
     AltTabCancel = 1 << 11,
     OpenScreenSnip = 1 << 12,
     ToggleStart = 1 << 13,
+    ActivateTaskbarItem = 1 << 14,
 }
 
 impl ShellHotkeyAction {
@@ -171,6 +173,7 @@ impl ShellHotkeyAction {
             2048 => Some(Self::AltTabCancel),
             4096 => Some(Self::OpenScreenSnip),
             8192 => Some(Self::ToggleStart),
+            16384 => Some(Self::ActivateTaskbarItem),
             _ => None,
         }
     }
@@ -183,6 +186,10 @@ static TRACKED_MODIFIERS: AtomicU32 = AtomicU32::new(0);
 static REQUESTED: AtomicU32 = AtomicU32::new(0);
 static ALT_TAB_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ALT_TAB_DELTA: AtomicI32 = AtomicI32::new(0);
+/// Zero-based taskbar position of the latest Windows+number request.
+static TASKBAR_ITEM: AtomicU32 = AtomicU32::new(0);
+/// Explorer handles its own shortcuts. Only taskbar replacements are routed here.
+static BESIDE_EXPLORER: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     // Windows invokes the low-level callback on the thread that installed the hook.
@@ -255,6 +262,218 @@ fn action_for_key(
         VK_TAB if !shift => Some(ShellHotkeyAction::OpenTaskView),
         VK_A if !shift => Some(ShellHotkeyAction::OpenNetworkPower),
         VK_N if !shift => Some(ShellHotkeyAction::OpenNotifications),
+        _ if !shift && taskbar_item_for_key(vk_code).is_some() => {
+            Some(ShellHotkeyAction::ActivateTaskbarItem)
+        }
+        _ => None,
+    }
+}
+
+/// Shortcuts whose Windows surface belongs to the replaced taskbar. Everything
+/// else, including Task View, Alt+Tab and snapping, stays with Windows.
+fn beside_explorer_action(
+    vk_code: u32,
+    control: bool,
+    alt: bool,
+    shift: bool,
+) -> Option<ShellHotkeyAction> {
+    action_for_key(vk_code, control, alt, shift).filter(|action| {
+        matches!(
+            action,
+            ShellHotkeyAction::OpenSearch
+                | ShellHotkeyAction::OpenNetworkPower
+                | ShellHotkeyAction::OpenNotifications
+                | ShellHotkeyAction::ActivateTaskbarItem
+        )
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct BesideExplorerState {
+    /// Windows key of the current gesture, or zero.
+    windows_key: u32,
+    /// The key was pressed alone so far.
+    standalone: bool,
+    /// Explorer did not see the other key of a routed shortcut.
+    hidden_chord: bool,
+    /// Routed key whose release must also be consumed.
+    active_key: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BesideExplorerResult {
+    Pass,
+    Consume,
+    /// Release the Windows key after an unassigned key, so that Explorer does
+    /// not open its own Start menu.
+    MaskedRelease,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct KeyModifiers {
+    windows: bool,
+    control: bool,
+    alt: bool,
+    shift: bool,
+}
+
+/// The Windows key itself always reaches Windows, so unrouted shortcuts such as
+/// Windows+R, Windows+L and Windows+arrow keep working.
+fn reduce_beside_explorer(
+    vk_code: u32,
+    key_down: bool,
+    held: KeyModifiers,
+    launcher_shortcut_enabled: bool,
+    state: BesideExplorerState,
+) -> (
+    BesideExplorerResult,
+    Option<ShellHotkeyAction>,
+    BesideExplorerState,
+) {
+    use BesideExplorerResult::{Consume, MaskedRelease, Pass};
+    let mut next = state;
+    if is_windows_key(vk_code) {
+        if key_down {
+            // The release can be missed on the secure desktop. A key that was not
+            // held before this event always starts a new gesture.
+            if !held.windows || state.windows_key == 0 {
+                next = BesideExplorerState {
+                    windows_key: vk_code,
+                    standalone: !(held.control || held.alt || held.shift),
+                    ..Default::default()
+                };
+            } else if state.windows_key != vk_code {
+                next.standalone = false;
+            }
+            return (Pass, None, next);
+        }
+        if state.windows_key != vk_code {
+            return (Pass, None, state);
+        }
+        next = BesideExplorerState {
+            active_key: state.active_key,
+            ..Default::default()
+        };
+        return if state.standalone {
+            (MaskedRelease, Some(ShellHotkeyAction::ToggleStart), next)
+        } else if state.hidden_chord {
+            (MaskedRelease, None, next)
+        } else {
+            (Pass, None, next)
+        };
+    }
+    if state.active_key == vk_code {
+        if !key_down {
+            next.active_key = 0;
+        }
+        return (Consume, None, next);
+    }
+    if !key_down {
+        return (Pass, None, state);
+    }
+    next.standalone = false;
+    let action = if held.windows {
+        beside_explorer_action(vk_code, held.control, held.alt, held.shift)
+    } else if vk_code == u32::from(VK_ESCAPE.0) && held.control && !held.alt && !held.shift {
+        Some(ShellHotkeyAction::ToggleStart)
+    } else if launcher_shortcut_enabled
+        && vk_code == VK_SPACE
+        && held.control
+        && held.alt
+        && !held.shift
+    {
+        Some(ShellHotkeyAction::OpenSearch)
+    } else {
+        None
+    };
+    if action.is_some() {
+        next.active_key = vk_code;
+        next.hidden_chord |= held.windows;
+        return (Consume, action, next);
+    }
+    (Pass, None, next)
+}
+
+const UNASSIGNED_KEY: u16 = 0xe8;
+const OWN_INPUT_TAG: usize = 0x5344_4b31;
+
+fn send_masked_release(vk_code: u32) -> bool {
+    let key = |vk: u16, flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: OWN_INPUT_TAG,
+            },
+        },
+    };
+    let inputs = [
+        key(UNASSIGNED_KEY, Default::default()),
+        key(UNASSIGNED_KEY, KEYEVENTF_KEYUP),
+        key(vk_code as u16, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY),
+    ];
+    // SAFETY: the array holds initialized keyboard input of the declared size.
+    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) == inputs.len() as u32 }
+}
+
+thread_local! {
+    static BESIDE_EXPLORER_STATE: std::cell::Cell<BesideExplorerState> =
+        const { std::cell::Cell::new(BesideExplorerState {
+            windows_key: 0,
+            standalone: false,
+            hidden_chord: false,
+            active_key: 0,
+        }) };
+}
+
+/// Returns whether the hook must consume this event.
+fn handle_beside_explorer(event: &KBDLLHOOKSTRUCT, key_down: bool) -> bool {
+    if event.dwExtraInfo == OWN_INPUT_TAG {
+        return false;
+    }
+    // SAFETY: read-only key state queries. The state does not include this event yet.
+    let down = |key: u16| unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
+    let held = KeyModifiers {
+        windows: down(VK_LWIN.0) || down(VK_RWIN.0),
+        control: down(VK_CONTROL.0),
+        alt: down(VK_MENU.0),
+        shift: down(VK_SHIFT.0),
+    };
+    let (result, action, next) = reduce_beside_explorer(
+        event.vkCode,
+        key_down,
+        held,
+        LAUNCHER_SHORTCUT_ENABLED.load(Ordering::Acquire) && !down(VK_RMENU.0),
+        BESIDE_EXPLORER_STATE.get(),
+    );
+    BESIDE_EXPLORER_STATE.set(next);
+    if let Some(action) = action {
+        store_taskbar_item(action, event.vkCode);
+        request(action);
+    }
+    match result {
+        BesideExplorerResult::Pass => false,
+        BesideExplorerResult::Consume => true,
+        BesideExplorerResult::MaskedRelease => send_masked_release(event.vkCode),
+    }
+}
+
+fn store_taskbar_item(action: ShellHotkeyAction, vk_code: u32) {
+    if action == ShellHotkeyAction::ActivateTaskbarItem
+        && let Some(item) = taskbar_item_for_key(vk_code)
+    {
+        TASKBAR_ITEM.store(item, Ordering::Release);
+    }
+}
+
+/// Windows+1 selects the first taskbar item and Windows+0 the tenth.
+fn taskbar_item_for_key(vk_code: u32) -> Option<u32> {
+    match vk_code {
+        0x31..=0x39 => Some(vk_code - 0x31),
+        0x30 => Some(9),
         _ => None,
     }
 }
@@ -507,6 +726,12 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         let message = wparam.0 as u32;
         let key_down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
         let key_up = message == WM_KEYUP || message == WM_SYSKEYUP;
+        if BESIDE_EXPLORER.load(Ordering::Acquire) {
+            if (key_down || key_up) && handle_beside_explorer(event, key_down) {
+                return LRESULT(1);
+            }
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        }
         let tracked = update_tracked_modifiers(
             TRACKED_MODIFIERS.load(Ordering::Acquire),
             event.vkCode,
@@ -571,6 +796,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         );
         ACTIVE_KEY.store(next_key, Ordering::Release);
         if let Some(request) = windows_request.or(chord_request) {
+            store_taskbar_item(request, event.vkCode);
             self::request(request);
         }
         if windows_consume || chord_consume {
@@ -591,8 +817,21 @@ impl ShellHotkeys {
         Self::start_with_wake(|| {})
     }
 
+    /// Handles only the shortcuts of the taskbar that this product replaced.
+    pub fn start_beside_explorer(wake: impl Fn() + Send + 'static) -> Result<Self, String> {
+        Self::start_hook(wake, true)
+    }
+
     /// `wake` runs in the native hook. It must return promptly without blocking.
     pub fn start_with_wake(wake: impl Fn() + Send + 'static) -> Result<Self, String> {
+        Self::start_hook(wake, false)
+    }
+
+    fn start_hook(
+        wake: impl Fn() + Send + 'static,
+        beside_explorer: bool,
+    ) -> Result<Self, String> {
+        BESIDE_EXPLORER.store(beside_explorer, Ordering::Release);
         REQUESTED.store(0, Ordering::Release);
         ACTIVE_KEY.store(0, Ordering::Release);
         LAUNCHER_SHORTCUT_ENABLED.store(false, Ordering::Release);
@@ -651,6 +890,11 @@ impl ShellHotkeys {
 
     pub fn set_launcher_shortcut_enabled(&self, enabled: bool) {
         LAUNCHER_SHORTCUT_ENABLED.store(enabled, Ordering::Release);
+    }
+
+    /// Zero-based position for the latest `ActivateTaskbarItem` request.
+    pub fn taskbar_item(&self) -> usize {
+        TASKBAR_ITEM.load(Ordering::Acquire) as usize
     }
 
     pub fn take_requested(&self) -> Option<ShellHotkeyAction> {
@@ -918,6 +1162,86 @@ mod tests {
             reduce_standalone_windows_key(0x70, false, true, false, WINDOWS_GESTURE_CANDIDATE_LWIN),
             (false, None, WINDOWS_GESTURE_CANDIDATE_LWIN)
         );
+    }
+
+    fn press(
+        vk: u32,
+        down: bool,
+        windows: bool,
+        state: BesideExplorerState,
+    ) -> (BesideExplorerResult, Option<ShellHotkeyAction>, BesideExplorerState) {
+        let held = KeyModifiers { windows, ..Default::default() };
+        reduce_beside_explorer(vk, down, held, false, state)
+    }
+
+    #[test]
+    fn windows_key_beside_explorer_opens_only_the_owned_start() {
+        let win = u32::from(VK_LWIN.0);
+        let (result, action, state) = press(win, true, false, Default::default());
+        assert_eq!((result, action), (BesideExplorerResult::Pass, None));
+        let (_, _, state) = press(win, true, true, state);
+        let (result, action, state) = press(win, false, true, state);
+        assert_eq!(result, BesideExplorerResult::MaskedRelease);
+        assert_eq!(action, Some(ShellHotkeyAction::ToggleStart));
+        assert_eq!(state, BesideExplorerState::default());
+    }
+
+    #[test]
+    fn windows_shortcuts_stay_with_explorer_unless_they_belong_to_the_taskbar() {
+        let win = u32::from(VK_LWIN.0);
+        let down = press(win, true, false, Default::default()).2;
+        // R, E, D, L, Tab and Left keep their Windows behavior.
+        for key in [0x52, VK_E, VK_D, 0x4c, VK_TAB, 0x25] {
+            let (result, action, state) = press(key, true, true, down);
+            assert_eq!((result, action), (BesideExplorerResult::Pass, None), "{key:x}");
+            let (result, action, _) = press(win, false, true, state);
+            assert_eq!((result, action), (BesideExplorerResult::Pass, None), "{key:x}");
+        }
+        for (key, expected) in [
+            (VK_S, ShellHotkeyAction::OpenSearch),
+            (VK_A, ShellHotkeyAction::OpenNetworkPower),
+            (VK_N, ShellHotkeyAction::OpenNotifications),
+            (0x31, ShellHotkeyAction::ActivateTaskbarItem),
+        ] {
+            let (result, action, state) = press(key, true, true, down);
+            assert_eq!((result, action), (BesideExplorerResult::Consume, Some(expected)));
+            let (result, action, state) = press(key, true, true, state);
+            assert_eq!((result, action), (BesideExplorerResult::Consume, None));
+            let (result, _, state) = press(key, false, true, state);
+            assert_eq!(result, BesideExplorerResult::Consume);
+            let (result, action, _) = press(win, false, true, state);
+            assert_eq!((result, action), (BesideExplorerResult::MaskedRelease, None));
+        }
+    }
+
+    #[test]
+    fn missed_release_on_the_secure_desktop_starts_a_new_gesture() {
+        let win = u32::from(VK_LWIN.0);
+        let down = press(win, true, false, Default::default()).2;
+        let locked = press(0x4c, true, true, down).2;
+        let again = press(win, true, false, locked).2;
+        assert_eq!(
+            press(win, false, true, again).1,
+            Some(ShellHotkeyAction::ToggleStart)
+        );
+    }
+
+    #[test]
+    fn control_escape_opens_the_owned_start_and_number_keys_map_to_positions() {
+        let held = KeyModifiers { control: true, ..Default::default() };
+        let (result, action, _) = reduce_beside_explorer(
+            u32::from(VK_ESCAPE.0),
+            true,
+            held,
+            false,
+            Default::default(),
+        );
+        assert_eq!(result, BesideExplorerResult::Consume);
+        assert_eq!(action, Some(ShellHotkeyAction::ToggleStart));
+        assert_eq!(taskbar_item_for_key(0x31), Some(0));
+        assert_eq!(taskbar_item_for_key(0x39), Some(8));
+        assert_eq!(taskbar_item_for_key(0x30), Some(9));
+        assert_eq!(taskbar_item_for_key(0x41), None);
     }
 
     #[test]

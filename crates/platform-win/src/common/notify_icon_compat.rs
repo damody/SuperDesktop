@@ -19,16 +19,24 @@ use std::{
 };
 
 use shell_provider_protocol::{
-    NotificationEventKind, NotificationSeverity, NotifyIconCallbackRoute, NotifyIconClientIdentity,
+    IconData, NotificationEventKind, NotificationSeverity, NotifyIconCallbackRoute, NotifyIconClientIdentity,
     NotifyIconIdentity, NotifyIconLayoutVersion, OwnedNotificationContent, OwnedNotifyIcon,
     Validate,
 };
 use windows::Win32::{
-    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
-    System::DataExchange::COPYDATASTRUCT,
+    Foundation::{
+        CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
+    },
+    System::{
+        DataExchange::COPYDATASTRUCT,
+        Threading::{
+            GetCurrentThreadId, OpenProcess, PROCESS_SYNCHRONIZE,
+        },
+    },
     UI::{
+        Input::KeyboardAndMouse::GetDoubleClickTime,
         Shell::{
-            NIF_GUID, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_REALTIME, NIF_SHOWTIP, NIF_STATE,
+            ABE_BOTTOM, ABE_TOP, ABM_GETTASKBARPOS, NIF_GUID, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_REALTIME, NIF_SHOWTIP, NIF_STATE,
             NIF_TIP, NOTIFYICONDATAW,
         },
         WindowsAndMessaging::{
@@ -37,12 +45,16 @@ use windows::Win32::{
             GetWindowLongPtrW, GetWindowThreadProcessId, HWND_BROADCAST, IsWindow, MSG,
             PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
             SetForegroundWindow, SetWindowLongPtrW, TranslateMessage, UnregisterClassW,
-            WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY,
-            WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_RBUTTONUP, WNDCLASSW,
+            GetPropW, HWND_TOPMOST, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
+            PostThreadMessageW, QS_ALLINPUT, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SendMessageTimeoutW, SetPropW, SetWindowPos, WINDOW_EX_STYLE,
+            WINDOW_STYLE, WM_CLOSE, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_LBUTTONDBLCLK,
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NULL, WM_RBUTTONDOWN,
+            WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         },
     },
 };
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
 
 const SUPPORTED_FLAGS: u32 = NIF_MESSAGE.0
     | NIF_ICON.0
@@ -95,6 +107,27 @@ const TASKBAR_CREATED: &[u16] = &[
 ];
 const NIN_SELECT: u32 = 0x0400;
 const NIN_KEYSELECT: u32 = 0x0401;
+const COMPATIBILITY_MARK: PCWSTR = w!("SuperDesktop.TrayHost");
+const TASK_BAND_PROPERTY: PCWSTR = w!("TaskbandHWND");
+/// Window class of the task band that receives `ITaskbarList` updates.
+pub const TASK_BAND_CLASS: PCWSTR = w!("SuperDesktop.TaskBand");
+const APPBAR_COPYDATA: usize = 0;
+const ICON_RECT_COPYDATA: usize = 3;
+const EXPLORER_REPLY_MS: u32 = 1_000;
+const EXPLORER_RECHECK_MS: u32 = 1_000;
+
+/// Volume, network and power icons that Explorer registers for its own taskbar.
+/// The owned taskbar already presents the same status.
+fn explorer_system_icon(guid: Option<[u8; 16]>) -> bool {
+    guid.is_some_and(|guid| {
+        matches!(guid[0], 0x73..=0x75)
+            && guid[1..]
+                == [
+                    0xae, 0x20, 0x78, 0xe3, 0x23, 0x29, 0x42, 0x82, 0xc1, 0xe4, 0x1c, 0xb6, 0x7d,
+                    0x5b, 0x9c,
+                ]
+    })
+}
 
 #[derive(Clone, Debug)]
 pub struct NotifyIconIngress {
@@ -105,6 +138,7 @@ pub struct NotifyIconIngress {
 struct WindowContext {
     queue: Arc<Mutex<NotifyIconIngressQueue>>,
     accepting: Arc<AtomicBool>,
+    beside_explorer: bool,
 }
 
 #[derive(Debug, Default)]
@@ -122,6 +156,8 @@ impl NotifyIconIngressQueue {
                     && existing.input.window_identity == event.input.window_identity
                     && existing.input.numeric_id == event.input.numeric_id
                     && existing.input.guid == event.input.guid
+                    // A partial update must not discard fields of an earlier one.
+                    && existing.input.flags & !event.input.flags == 0
             })
         {
             *existing = event;
@@ -160,6 +196,7 @@ impl NotifyIconIngressQueue {
 
 pub struct NotifyIconCompatibilityWindow {
     hwnd: isize,
+    thread_id: u32,
     accepting: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -185,6 +222,32 @@ impl NotifyIconCompatibilityWindow {
         Ok((
             Self {
                 hwnd,
+                thread_id: 0,
+                accepting,
+                thread: Some(thread),
+            },
+            queue,
+        ))
+    }
+
+    /// Runs in front of Explorer's own tray window. Requests meant for Explorer
+    /// are forwarded, and the window makes room whenever Explorer restarts.
+    pub fn start_beside_explorer()
+    -> Result<(Self, Arc<Mutex<NotifyIconIngressQueue>>), &'static str> {
+        let queue = Arc::new(Mutex::new(NotifyIconIngressQueue::default()));
+        let accepting = Arc::new(AtomicBool::new(true));
+        let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+        let thread = {
+            let (queue, accepting) = (Arc::clone(&queue), Arc::clone(&accepting));
+            thread::spawn(move || run_beside_explorer(&queue, &accepting, &ready_sender))
+        };
+        let (hwnd, thread_id) = ready_receiver
+            .recv()
+            .map_err(|_| "notify-icon-window-thread")??;
+        Ok((
+            Self {
+                hwnd,
+                thread_id,
                 accepting,
                 thread: Some(thread),
             },
@@ -200,7 +263,11 @@ impl NotifyIconCompatibilityWindow {
         if !self.accepting.swap(false, Ordering::AcqRel) {
             return;
         }
-        if self.hwnd != 0 {
+        if self.thread_id != 0 {
+            // The window can be replaced while Explorer restarts, so stop its thread.
+            let _ =
+                unsafe { PostThreadMessageW(self.thread_id, WM_NULL, WPARAM(0), LPARAM(0)) };
+        } else if self.hwnd != 0 {
             let _ = unsafe {
                 PostMessageW(
                     Some(HWND(self.hwnd as *mut _)),
@@ -240,7 +307,11 @@ fn run_compatibility_window(
         let _ = ready.send(Err("notify-icon-register-class"));
         return;
     }
-    let context = Box::new(WindowContext { queue, accepting });
+    let context = Box::new(WindowContext {
+        queue,
+        accepting,
+        beside_explorer: false,
+    });
     let context_ptr = Box::into_raw(context);
     let hwnd = match unsafe {
         CreateWindowExW(
@@ -281,6 +352,317 @@ fn run_compatibility_window(
     let _ = unsafe { UnregisterClassW(PCWSTR(COMPATIBILITY_CLASS.as_ptr()), Some(instance)) };
 }
 
+pub(super) fn is_compatibility_window(hwnd: HWND) -> bool {
+    // SAFETY: read-only property query of a live window.
+    !unsafe { GetPropW(hwnd, COMPATIBILITY_MARK) }.is_invalid()
+}
+
+/// Names the window that receives `ITaskbarList` calls. Applications read it
+/// from the first tray window, and `HrInit` fails when it is missing.
+fn publish_task_band(hwnd: HWND) {
+    let band = unsafe { FindWindowW(TASK_BAND_CLASS, PCWSTR::null()) }
+        .ok()
+        .filter(|band| !band.0.is_null())
+        .map(|band| HANDLE(band.0))
+        .or_else(|| {
+            super::native_taskbar::explorer_taskbar()
+                .map(|explorer| unsafe { GetPropW(explorer, TASK_BAND_PROPERTY) })
+                .filter(|band| !band.is_invalid())
+        });
+    if let Some(band) = band {
+        let _ = unsafe { SetPropW(hwnd, TASK_BAND_PROPERTY, Some(band)) };
+    }
+}
+
+fn create_beside_explorer(
+    queue: &Arc<Mutex<NotifyIconIngressQueue>>,
+    accepting: &Arc<AtomicBool>,
+) -> Result<HWND, &'static str> {
+    let context = Box::into_raw(Box::new(WindowContext {
+        queue: Arc::clone(queue),
+        accepting: Arc::clone(accepting),
+        beside_explorer: true,
+    }));
+    // SAFETY: the class is registered by this thread, and the window owns the
+    // context until WM_DESTROY.
+    unsafe {
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            PCWSTR(COMPATIBILITY_CLASS.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            None,
+            Some(context.cast()),
+        )
+        .map_err(|_| {
+            drop(Box::from_raw(context));
+            "notify-icon-create-window"
+        })?;
+        let _ = SetPropW(hwnd, COMPATIBILITY_MARK, Some(HANDLE(1 as _)));
+        publish_task_band(hwnd);
+        Ok(hwnd)
+    }
+}
+
+struct ExplorerProcess(HANDLE);
+
+impl ExplorerProcess {
+    fn open() -> Option<Self> {
+        let taskbar = super::native_taskbar::explorer_taskbar()?;
+        let mut process_id = 0;
+        // SAFETY: synchronize-only handle, closed on drop.
+        unsafe {
+            GetWindowThreadProcessId(taskbar, Some(&mut process_id));
+            OpenProcess(PROCESS_SYNCHRONIZE, false, process_id)
+                .ok()
+                .map(Self)
+        }
+    }
+}
+
+impl Drop for ExplorerProcess {
+    fn drop(&mut self) {
+        // SAFETY: this value owns the handle.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn run_beside_explorer(
+    queue: &Arc<Mutex<NotifyIconIngressQueue>>,
+    accepting: &Arc<AtomicBool>,
+    ready: &mpsc::SyncSender<Result<(isize, u32), &'static str>>,
+) {
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(notify_icon_window_proc),
+        lpszClassName: PCWSTR(COMPATIBILITY_CLASS.as_ptr()),
+        ..WNDCLASSW::default()
+    };
+    // SAFETY: the static class name and procedure outlive the class.
+    if unsafe { RegisterClassW(&class) } == 0 {
+        let _ = ready.send(Err("notify-icon-register-class"));
+        return;
+    }
+    let mut window = match create_beside_explorer(queue, accepting) {
+        Ok(window) => Some(window),
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    let mut explorer = ExplorerProcess::open();
+    let mut explorer_seen = false;
+    let _ = ready.send(Ok((
+        window.map_or(0, |window| window.0 as isize),
+        // SAFETY: read-only current thread identity.
+        unsafe { GetCurrentThreadId() },
+    )));
+    let mut next_check = std::time::Instant::now();
+    while accepting.load(Ordering::Acquire) {
+        let handles = explorer.as_ref().map(|process| process.0);
+        // SAFETY: the optional process handle stays owned during the wait, and
+        // every message belongs to this thread.
+        unsafe {
+            let result = MsgWaitForMultipleObjects(
+                handles.as_ref().map(std::slice::from_ref),
+                false,
+                EXPLORER_RECHECK_MS,
+                QS_ALLINPUT,
+            );
+            if handles.is_some() && result == WAIT_OBJECT_0 {
+                // A starting Explorer becomes the Shell only when it finds no
+                // other tray window.
+                explorer = None;
+                explorer_seen = false;
+                if let Some(window) = window.take() {
+                    let _ = DestroyWindow(window);
+                }
+            }
+            let mut message = MSG::default();
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        if std::time::Instant::now() < next_check {
+            continue;
+        }
+        next_check = std::time::Instant::now()
+            + std::time::Duration::from_millis(u64::from(EXPLORER_RECHECK_MS));
+        if let Some(window) = window {
+            // Explorer raises its own window from time to time. Applications must
+            // keep finding this one first.
+            let _ = unsafe {
+                SetWindowPos(
+                    window,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            };
+            publish_task_band(window);
+            continue;
+        }
+        let present = super::native_taskbar::explorer_taskbar_present();
+        if present && explorer_seen {
+            explorer = ExplorerProcess::open();
+            window = create_beside_explorer(queue, accepting).ok();
+            let _ = broadcast_taskbar_created();
+        }
+        explorer_seen = present;
+    }
+    if let Some(window) = window {
+        // SAFETY: the window belongs to this thread.
+        let _ = unsafe { DestroyWindow(window) };
+    }
+    let _ = unsafe { UnregisterClassW(PCWSTR(COMPATIBILITY_CLASS.as_ptr()), None) };
+}
+
+fn forward_to_explorer(message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let Some(explorer) = super::native_taskbar::explorer_taskbar() else {
+        return LRESULT(0);
+    };
+    let mut result = 0;
+    // SAFETY: the sender's payload stays valid during this synchronous relay, and
+    // the timeout keeps a busy Explorer from blocking the sender.
+    unsafe {
+        SendMessageTimeoutW(
+            explorer,
+            message,
+            wparam,
+            lparam,
+            SMTO_ABORTIFHUNG,
+            EXPLORER_REPLY_MS,
+            Some(&mut result),
+        );
+    }
+    LRESULT(result as isize)
+}
+
+/// Message, shared APPBARDATA handle and caller process of an AppBar request.
+fn appbar_request(bytes: &[u8]) -> Option<(u32, usize, u32)> {
+    let read = |offset: usize| {
+        bytes
+            .get(offset..offset + 4)
+            .and_then(|value| value.try_into().ok())
+            .map(u32::from_ne_bytes)
+    };
+    if bytes.len() >= 0x40 {
+        let handle = usize::try_from(u64::from_ne_bytes(bytes[0x30..0x38].try_into().ok()?)).ok()?;
+        Some((read(0x28)?, handle, read(0x38)?))
+    } else {
+        Some((read(0x28)?, read(0x2c)? as usize, read(0x30)?))
+    }
+}
+
+/// Replaces the hidden Explorer taskbar position with the visible taskbar.
+/// Many applications place their tray windows next to this rectangle.
+unsafe fn answer_taskbar_position(bytes: &[u8], rect: RECT) -> bool {
+    #[link(name = "shlwapi")]
+    unsafe extern "system" {
+        fn SHLockShared(data: *mut core::ffi::c_void, process_id: u32) -> *mut core::ffi::c_void;
+        fn SHUnlockShared(data: *mut core::ffi::c_void) -> i32;
+    }
+    let Some((ABM_GETTASKBARPOS, handle, process_id)) = appbar_request(bytes) else {
+        return false;
+    };
+    if handle == 0 || process_id == 0 {
+        return false;
+    }
+    let data = unsafe { SHLockShared(handle as *mut _, process_id) };
+    if data.is_null() {
+        return false;
+    }
+    let edge = if rect.top <= 0 { ABE_TOP } else { ABE_BOTTOM };
+    let base = data.cast::<u8>();
+    unsafe {
+        base.add(0x0c).cast::<u32>().write_unaligned(edge);
+        for (index, value) in [rect.left, rect.top, rect.right, rect.bottom]
+            .into_iter()
+            .enumerate()
+        {
+            base.add(0x10 + index * 4).cast::<i32>().write_unaligned(value);
+        }
+        SHUnlockShared(data);
+    }
+    true
+}
+
+static LAST_ICON_POINT: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+/// Answers `Shell_NotifyIconGetRect`: part 1 is the position and part 2 the
+/// size, both packed into one result.
+fn icon_rect_reply(bytes: &[u8], point: (i32, i32)) -> Option<LRESULT> {
+    const EDGE: i32 = 24;
+    let part = u32::from_ne_bytes(bytes.get(4..8)?.try_into().ok()?);
+    let (low, high) = match part {
+        1 => (point.0 - EDGE / 2, point.1 - EDGE / 2),
+        2 => (EDGE, EDGE),
+        _ => return None,
+    };
+    Some(LRESULT(
+        ((low as u32 & 0xffff) | ((high as u32 & 0xffff) << 16)) as i32 as isize,
+    ))
+}
+
+fn copydata_beside_explorer(
+    hwnd: HWND,
+    context: &WindowContext,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: WM_COPYDATA supplies a live structure for this synchronous call.
+    let copy = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
+    let bytes = if copy.lpData.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: Windows copied exactly cbData bytes into this process.
+        unsafe { std::slice::from_raw_parts(copy.lpData.cast::<u8>(), copy.cbData as usize) }
+    };
+    match copy.dwData {
+        COPYDATA_SIGNATURE => {
+            // SAFETY: decode copies all fields before this callback returns.
+            let accepted = unsafe { decode_copydata(copy, wparam.0 as isize) }.is_ok_and(|event| {
+                explorer_system_icon(event.input.guid)
+                    || context
+                        .queue
+                        .lock()
+                        .is_ok_and(|mut queue| queue.push(event))
+            });
+            // Explorer keeps its own copy, so its tray is complete when it returns
+            // and Windows still presents balloon notifications.
+            let explorer = forward_to_explorer(message, wparam, lparam);
+            if accepted { LRESULT(1) } else { explorer }
+        }
+        ICON_RECT_COPYDATA => LAST_ICON_POINT
+            .lock()
+            .ok()
+            .and_then(|point| *point)
+            .and_then(|point| icon_rect_reply(bytes, point))
+            .unwrap_or_else(|| forward_to_explorer(message, wparam, lparam)),
+        APPBAR_COPYDATA => {
+            let reply = forward_to_explorer(message, wparam, lparam);
+            if let Some(rect) = super::native_taskbar::rect_of(hwnd)
+                // SAFETY: the shared block belongs to the waiting sender.
+                && unsafe { answer_taskbar_position(bytes, rect) }
+            {
+                return LRESULT(1);
+            }
+            reply
+        }
+        _ => forward_to_explorer(message, wparam, lparam),
+    }
+}
+
 unsafe extern "system" fn notify_icon_window_proc(
     hwnd: HWND,
     message: u32,
@@ -302,6 +684,9 @@ unsafe extern "system" fn notify_icon_window_proc(
                 if !context.accepting.load(Ordering::Acquire) {
                     return LRESULT(0);
                 }
+                if context.beside_explorer {
+                    return copydata_beside_explorer(hwnd, context, message, wparam, lparam);
+                }
                 let copy = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
                 trace_copydata(copy);
                 if let Ok(event) = unsafe { decode_copydata(copy, wparam.0 as isize) }
@@ -320,14 +705,17 @@ unsafe extern "system" fn notify_icon_window_proc(
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let mut owns_message_loop = true;
                 if !context_ptr.is_null() {
                     unsafe {
                         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                        drop(Box::from_raw(context_ptr));
+                        owns_message_loop = !Box::from_raw(context_ptr).beside_explorer;
                     }
                 }
-                unsafe {
-                    PostQuitMessage(0);
+                if owns_message_loop {
+                    unsafe {
+                        PostQuitMessage(0);
+                    }
                 }
                 LRESULT(0)
             }
@@ -423,20 +811,26 @@ unsafe fn decode_copydata(
         let borrowed_hicon = read_u32(28)? as isize;
         let tip_units = if cb_size == PACKED_V1_SIZE { 64 } else { 128 };
         let mut tooltip_utf16 = Vec::with_capacity(tip_units);
+        // Text after the terminator is uninitialized memory of the sender.
         for offset in (32..32 + tip_units * 2).step_by(2) {
-            tooltip_utf16.push(u16::from_ne_bytes(
+            let unit = u16::from_ne_bytes(
                 bytes
                     .get(offset..offset + 2)
                     .ok_or("notify-icon-copydata-truncated")?
                     .try_into()
                     .map_err(|_| "notify-icon-copydata-truncated")?,
-            ));
+            );
+            if unit == 0 {
+                break;
+            }
+            tooltip_utf16.push(unit);
         }
-        let state = if cb_size >= PACKED_V2_SIZE {
-            read_u32(288)?
+        let (state, state_mask) = if cb_size >= PACKED_V2_SIZE {
+            (read_u32(288)?, read_u32(292)?)
         } else {
-            0
+            (0, 0)
         };
+        let (flags, visible) = visibility_fields(flags, state, state_mask);
         let read_utf16 = |start: usize, units: usize| -> Result<Vec<u16>, &'static str> {
             (start..start + units * 2)
                 .step_by(2)
@@ -500,8 +894,9 @@ unsafe fn decode_copydata(
                 info_flags,
                 info_timeout_ms,
                 realtime: flags & NIF_REALTIME.0 != 0,
-                visible: state & 1 == 0,
+                visible,
                 borrowed_hicon,
+                captured_pixels: capture_pixels(flags, borrowed_hicon),
             },
         });
     }
@@ -529,11 +924,13 @@ unsafe fn decode_copydata(
         2 => NotifyIconLayoutVersion::V2,
         _ => NotifyIconLayoutVersion::V1,
     });
+    let (flags, visible) =
+        visibility_fields(native.uFlags.0, native.dwState.0, native.dwStateMask.0);
     Ok(NotifyIconIngress {
         message,
         input: NotifyIconCopyInput {
             cb_size: native.cbSize,
-            flags: native.uFlags.0,
+            flags,
             process_id,
             session_id,
             window_identity: owner_window,
@@ -541,7 +938,12 @@ unsafe fn decode_copydata(
             guid,
             callback_message: native.uCallbackMessage,
             requested_version,
-            tooltip_utf16: native.szTip.to_vec(),
+            tooltip_utf16: native
+                .szTip
+                .iter()
+                .copied()
+                .take_while(|unit| *unit != 0)
+                .collect(),
             info_utf16: if native.uFlags.0 & NIF_INFO.0 != 0 {
                 native.szInfo.to_vec()
             } else {
@@ -563,10 +965,27 @@ unsafe fn decode_copydata(
                 0
             },
             realtime: native.uFlags.0 & NIF_REALTIME.0 != 0,
-            visible: native.dwState.0 & 1 == 0,
+            visible,
             borrowed_hicon: native.hIcon.0 as isize,
+            captured_pixels: capture_pixels(flags, native.hIcon.0 as isize),
         },
     })
+}
+
+/// `NIS_HIDDEN` applies only when both the flag and the mask select it.
+fn visibility_fields(flags: u32, state: u32, mask: u32) -> (u32, bool) {
+    if flags & NIF_STATE.0 != 0 && mask & 1 != 0 {
+        (flags, state & 1 == 0)
+    } else {
+        (flags & !NIF_STATE.0, true)
+    }
+}
+
+/// The sender may destroy its icon as soon as this call returns.
+fn capture_pixels(flags: u32, icon: isize) -> Option<IconData> {
+    (flags & NIF_ICON.0 != 0 && icon != 0)
+        .then(|| super::icon::borrowed_hicon_rgba(icon, ICON_EDGE))
+        .flatten()
 }
 
 fn owner_process_session(owner_window: isize) -> (u32, u32) {
@@ -646,6 +1065,33 @@ pub struct NotifyIconCopyInput {
     pub realtime: bool,
     pub visible: bool,
     pub borrowed_hicon: isize,
+    /// Pixels copied while the sender was still waiting for its reply.
+    pub captured_pixels: Option<IconData>,
+}
+
+/// Applies only the fields an `NIM_MODIFY` request selected. A repeated add
+/// also keeps the callback version chosen earlier.
+pub fn merge_notify_icon(
+    current: &OwnedNotifyIcon,
+    mut update: OwnedNotifyIcon,
+    input: &NotifyIconCopyInput,
+) -> OwnedNotifyIcon {
+    if input.flags & NIF_MESSAGE.0 == 0 {
+        update.callback.message_id = current.callback.message_id;
+    }
+    if input.requested_version.is_none() {
+        update.callback.negotiated_version = current.callback.negotiated_version;
+    }
+    if input.flags & NIF_TIP.0 == 0 {
+        update.tooltip.clone_from(&current.tooltip);
+    }
+    if input.flags & NIF_ICON.0 == 0 {
+        update.pixels.clone_from(&current.pixels);
+    }
+    if input.flags & NIF_STATE.0 == 0 {
+        update.visible = current.visible;
+    }
+    update
 }
 
 pub fn copy_notify_icon(
@@ -653,7 +1099,7 @@ pub fn copy_notify_icon(
     generation: u64,
     validate_live_window: bool,
 ) -> Result<OwnedNotifyIcon, &'static str> {
-    let layout = NotifyIconLayoutMatrix::current()
+    NotifyIconLayoutMatrix::current()
         .version_for_size(input.cb_size)
         .ok_or("notify-icon-unsupported-layout")?;
     if input.flags & !SUPPORTED_FLAGS != 0 {
@@ -676,18 +1122,22 @@ pub fn copy_notify_icon(
         .iter()
         .position(|unit| *unit == 0)
         .unwrap_or(input.tooltip_utf16.len());
-    let tooltip = String::from_utf16(&input.tooltip_utf16[..tooltip_length])
-        .map_err(|_| "notify-icon-tooltip-utf16")?;
-    let decode_info = |units: &[u16]| -> Result<String, &'static str> {
+    // A 128-unit tooltip can end in the middle of a surrogate pair.
+    let tooltip = if input.flags & NIF_TIP.0 != 0 {
+        String::from_utf16_lossy(&input.tooltip_utf16[..tooltip_length])
+    } else {
+        String::new()
+    };
+    let decode_info = |units: &[u16]| {
         let length = units
             .iter()
             .position(|unit| *unit == 0)
             .unwrap_or(units.len());
-        String::from_utf16(&units[..length]).map_err(|_| "notify-icon-info-utf16")
+        String::from_utf16_lossy(&units[..length])
     };
     let notification = if input.flags & NIF_INFO.0 != 0 {
-        let body = decode_info(&input.info_utf16)?;
-        let title = decode_info(&input.info_title_utf16)?;
+        let body = decode_info(&input.info_utf16);
+        let title = decode_info(&input.info_title_utf16);
         (!title.is_empty() || !body.is_empty()).then_some(OwnedNotificationContent {
             title,
             body,
@@ -703,11 +1153,13 @@ pub fn copy_notify_icon(
     } else {
         None
     };
-    let pixels = if input.flags & NIF_ICON.0 != 0 {
-        Some(
-            super::icon::borrowed_hicon_rgba(input.borrowed_hicon, ICON_EDGE)
+    // A null icon is the empty half of a blinking icon.
+    let pixels = if input.flags & NIF_ICON.0 != 0 && input.borrowed_hicon != 0 {
+        Some(match &input.captured_pixels {
+            Some(pixels) => pixels.clone(),
+            None => super::icon::borrowed_hicon_rgba(input.borrowed_hicon, ICON_EDGE)
                 .ok_or("notify-icon-copy-failed")?,
-        )
+        })
     } else {
         None
     };
@@ -725,7 +1177,11 @@ pub fn copy_notify_icon(
         },
         callback: NotifyIconCallbackRoute {
             message_id: input.callback_message,
-            negotiated_version: input.requested_version.unwrap_or(layout),
+            // The structure size does not select callback behavior. Icons keep the
+            // original messages until the application sends NIM_SETVERSION.
+            negotiated_version: input
+                .requested_version
+                .unwrap_or(NotifyIconLayoutVersion::V1),
         },
         tooltip,
         visible: input.visible,
@@ -784,7 +1240,12 @@ pub fn callback_payload_at(
     cursor_x: i32,
     cursor_y: i32,
 ) -> NotifyIconCallbackPayload {
-    let event = match (icon.callback.negotiated_version, kind) {
+    let event = primary_event(icon.callback.negotiated_version, kind);
+    payload_for_event(icon, event, cursor_x, cursor_y)
+}
+
+fn primary_event(version: NotifyIconLayoutVersion, kind: NotificationEventKind) -> u32 {
+    match (version, kind) {
         (NotifyIconLayoutVersion::V4, NotificationEventKind::Activate) => NIN_SELECT,
         (NotifyIconLayoutVersion::V4, NotificationEventKind::Focus) => NIN_KEYSELECT,
         (_, NotificationEventKind::Activate) => WM_LBUTTONUP,
@@ -792,13 +1253,60 @@ pub fn callback_payload_at(
         (_, NotificationEventKind::Context) => WM_RBUTTONUP,
         (_, NotificationEventKind::Hover) => WM_MOUSEMOVE,
         (_, NotificationEventKind::Focus) => NIN_KEYSELECT,
-    };
+    }
+}
+
+/// The complete message sequence Explorer sends. Many applications react only to
+/// the button messages, a double click, or `WM_CONTEXTMENU`.
+fn event_sequence(
+    version: NotifyIconLayoutVersion,
+    kind: NotificationEventKind,
+    double_click: bool,
+) -> Vec<u32> {
+    let modern = matches!(
+        version,
+        NotifyIconLayoutVersion::V3 | NotifyIconLayoutVersion::V4
+    );
+    match kind {
+        NotificationEventKind::Activate => {
+            let mut events = vec![
+                if double_click {
+                    WM_LBUTTONDBLCLK
+                } else {
+                    WM_LBUTTONDOWN
+                },
+                WM_LBUTTONUP,
+            ];
+            if modern {
+                events.push(NIN_SELECT);
+            }
+            events
+        }
+        NotificationEventKind::Context => {
+            let mut events = vec![WM_RBUTTONDOWN, WM_RBUTTONUP];
+            if modern {
+                events.push(WM_CONTEXTMENU);
+            }
+            events
+        }
+        NotificationEventKind::Hover | NotificationEventKind::Focus => {
+            vec![primary_event(version, kind)]
+        }
+    }
+}
+
+fn payload_for_event(
+    icon: &OwnedNotifyIcon,
+    event: u32,
+    cursor_x: i32,
+    cursor_y: i32,
+) -> NotifyIconCallbackPayload {
     let numeric_id = icon.identity.numeric_id;
     if icon.callback.negotiated_version == NotifyIconLayoutVersion::V4 {
         NotifyIconCallbackPayload {
             message: icon.callback.message_id,
             wparam: usize::from(cursor_x as u16) | (usize::from(cursor_y as u16) << 16),
-            lparam: isize::try_from((event & 0xffff) | (numeric_id << 16)).unwrap_or_default(),
+            lparam: ((event & 0xffff) | (numeric_id << 16)) as i32 as isize,
         }
     } else {
         NotifyIconCallbackPayload {
@@ -818,25 +1326,54 @@ pub fn deliver_callback(
         icon.client.process_id,
         icon.client.session_id,
     )?;
+    if icon.callback.message_id == 0 {
+        return Ok(());
+    }
     let mut cursor = POINT::default();
     // SAFETY: cursor is local writable storage; failure falls back to the documented zero point.
     let _ = unsafe { GetCursorPos(&mut cursor) };
-    let payload = callback_payload_at(icon, kind, cursor.x, cursor.y);
+    if kind != NotificationEventKind::Hover
+        && let Ok(mut point) = LAST_ICON_POINT.lock()
+    {
+        *point = Some((cursor.x, cursor.y));
+    }
     let owner = HWND(icon.client.window_identity as isize as *mut _);
     if kind == NotificationEventKind::Context {
         // Explorer gives the target foreground permission before the callback so the
         // application's TrackPopupMenu result is not immediately dismissed.
         let _ = unsafe { SetForegroundWindow(owner) };
     }
-    unsafe {
-        PostMessageW(
-            Some(owner),
-            payload.message,
-            WPARAM(payload.wparam),
-            LPARAM(payload.lparam),
-        )
+    let double_click = kind == NotificationEventKind::Activate && completes_double_click(icon);
+    for event in event_sequence(icon.callback.negotiated_version, kind, double_click) {
+        let payload = payload_for_event(icon, event, cursor.x, cursor.y);
+        unsafe {
+            PostMessageW(
+                Some(owner),
+                payload.message,
+                WPARAM(payload.wparam),
+                LPARAM(payload.lparam),
+            )
+        }
+        .map_err(|_| "notify-icon-callback-post")?;
     }
-    .map_err(|_| "notify-icon-callback-post")
+    Ok(())
+}
+
+fn completes_double_click(icon: &OwnedNotifyIcon) -> bool {
+    static LAST: Mutex<Option<(i64, u32, std::time::Instant)>> = Mutex::new(None);
+    let Ok(mut last) = LAST.lock() else {
+        return false;
+    };
+    let current = (icon.client.window_identity, icon.identity.numeric_id);
+    // SAFETY: read-only system timing query.
+    let limit = std::time::Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
+    let double_click = last
+        .take()
+        .is_some_and(|(window, id, at)| (window, id) == current && at.elapsed() <= limit);
+    if !double_click {
+        *last = Some((current.0, current.1, std::time::Instant::now()));
+    }
+    double_click
 }
 
 pub fn broadcast_taskbar_created() -> Result<u32, &'static str> {
@@ -895,6 +1432,7 @@ mod tests {
             realtime: false,
             visible: true,
             borrowed_hicon: 0,
+            captured_pixels: None,
         }
     }
 
@@ -934,6 +1472,7 @@ mod tests {
 
     #[test]
     fn malformed_layout_flags_tooltip_owner_and_icon_fail_closed() {
+        let _guard = super::super::icon::ICON_TEST_LOCK.lock().unwrap();
         let mut input = fixture();
         input.cb_size = 1;
         assert_eq!(
@@ -960,6 +1499,7 @@ mod tests {
         );
         let mut input = fixture();
         input.flags |= NIF_ICON.0;
+        input.borrowed_hicon = 1;
         assert_eq!(
             copy_notify_icon(&input, 1, false),
             Err("notify-icon-copy-failed")
@@ -968,8 +1508,8 @@ mod tests {
         input.flags |= NIF_INFO.0;
         input.info_utf16 = vec![0xd800];
         assert_eq!(
-            copy_notify_icon(&input, 1, false),
-            Err("notify-icon-info-utf16")
+            copy_notify_icon(&input, 1, false).unwrap().notification.unwrap().body,
+            "\u{fffd}"
         );
         let mut input = fixture();
         input.flags |= NIF_INFO.0;
@@ -1009,6 +1549,7 @@ mod tests {
 
     #[test]
     fn borrowed_system_hicon_copies_pixels_without_transferring_ownership() {
+        let _guard = super::super::icon::ICON_TEST_LOCK.lock().unwrap();
         let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap();
         let first = super::super::icon::borrowed_hicon_rgba(icon.0 as isize, ICON_EDGE).unwrap();
         let second = super::super::icon::borrowed_hicon_rgba(icon.0 as isize, ICON_EDGE).unwrap();
@@ -1112,6 +1653,7 @@ mod tests {
         assert_eq!(no_unwind(|| panic!("fixture callback panic")), LRESULT(0));
         let mut window = NotifyIconCompatibilityWindow {
             hwnd: 0,
+            thread_id: 0,
             accepting: Arc::new(AtomicBool::new(true)),
             thread: None,
         };
@@ -1150,5 +1692,106 @@ mod tests {
             Err("notify-icon-owner-window-dead")
         );
         assert!(taskbar_created_message().is_ok_and(|message| message >= 0xc000));
+    }
+
+    #[test]
+    fn partial_updates_keep_every_field_they_did_not_select() {
+        let mut input = fixture();
+        input.requested_version = None;
+        let mut current = copy_notify_icon(&input, 1, false).unwrap();
+        assert_eq!(current.callback.negotiated_version, NotifyIconLayoutVersion::V1);
+        current.callback.negotiated_version = NotifyIconLayoutVersion::V4;
+        current.visible = false;
+        current.pixels = Some(IconData { width: 1, height: 1, rgba: vec![1, 2, 3, 4] });
+        input.flags = NIF_TIP.0;
+        input.callback_message = 0;
+        input.tooltip_utf16 = "New".encode_utf16().collect();
+        let merged = merge_notify_icon(
+            &current,
+            copy_notify_icon(&input, 2, false).unwrap(),
+            &input,
+        );
+        assert_eq!(merged.tooltip, "New");
+        assert_eq!(merged.callback, current.callback);
+        assert_eq!(merged.pixels, current.pixels);
+        assert!(!merged.visible);
+        assert_eq!(merged.generation, 2);
+        input.flags = NIF_ICON.0;
+        let blank = merge_notify_icon(
+            &merged,
+            copy_notify_icon(&input, 3, false).unwrap(),
+            &input,
+        );
+        assert_eq!(blank.pixels, None);
+        assert_eq!(blank.tooltip, "New");
+    }
+
+    #[test]
+    fn hidden_state_requires_its_flag_and_mask() {
+        assert_eq!(visibility_fields(NIF_STATE.0, 1, 1), (NIF_STATE.0, false));
+        assert_eq!(visibility_fields(NIF_STATE.0, 0, 1), (NIF_STATE.0, true));
+        assert_eq!(visibility_fields(NIF_STATE.0, 1, 0), (0, true));
+        assert_eq!(visibility_fields(NIF_TIP.0, 1, 1), (NIF_TIP.0, true));
+    }
+
+    #[test]
+    fn clicks_follow_the_complete_explorer_sequence() {
+        use NotificationEventKind::{Activate, Context};
+        use NotifyIconLayoutVersion::{V1, V3, V4};
+        assert_eq!(event_sequence(V1, Activate, false), [WM_LBUTTONDOWN, WM_LBUTTONUP]);
+        assert_eq!(
+            event_sequence(V4, Activate, false),
+            [WM_LBUTTONDOWN, WM_LBUTTONUP, NIN_SELECT]
+        );
+        assert_eq!(event_sequence(V1, Activate, true), [WM_LBUTTONDBLCLK, WM_LBUTTONUP]);
+        assert_eq!(event_sequence(V1, Context, false), [WM_RBUTTONDOWN, WM_RBUTTONUP]);
+        assert_eq!(
+            event_sequence(V3, Context, false),
+            [WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU]
+        );
+    }
+
+    #[test]
+    fn partial_updates_are_not_coalesced_over_other_fields() {
+        let mut queue = NotifyIconIngressQueue::default();
+        let mut icon = ingress(1, 1);
+        icon.input.flags = NIF_ICON.0;
+        let mut tip = icon.clone();
+        tip.input.flags = NIF_TIP.0;
+        assert!(queue.push(icon));
+        assert!(queue.push(tip.clone()));
+        assert!(queue.push(tip));
+        assert_eq!(queue.len(), 2);
+    }
+
+    #[test]
+    fn appbar_and_icon_rect_requests_use_the_windows_wire_layout() {
+        let mut bytes = vec![0_u8; 0x40];
+        bytes[0x28..0x2c].copy_from_slice(&ABM_GETTASKBARPOS.to_ne_bytes());
+        bytes[0x30..0x38].copy_from_slice(&0x1234_u64.to_ne_bytes());
+        bytes[0x38..0x3c].copy_from_slice(&77_u32.to_ne_bytes());
+        assert_eq!(appbar_request(&bytes), Some((ABM_GETTASKBARPOS, 0x1234, 77)));
+        assert_eq!(appbar_request(&bytes[..0x20]), None);
+        let mut query = vec![0_u8; 40];
+        query[4] = 1;
+        assert_eq!(
+            icon_rect_reply(&query, (112, 212)),
+            Some(LRESULT((200_isize << 16) | 100))
+        );
+        query[4] = 2;
+        assert_eq!(icon_rect_reply(&query, (0, 0)), Some(LRESULT((24 << 16) | 24)));
+        query[4] = 9;
+        assert_eq!(icon_rect_reply(&query, (0, 0)), None);
+    }
+
+    #[test]
+    fn explorer_status_icons_are_recognized_by_guid() {
+        let volume = [
+            0x73, 0xae, 0x20, 0x78, 0xe3, 0x23, 0x29, 0x42, 0x82, 0xc1, 0xe4, 0x1c, 0xb6, 0x7d,
+            0x5b, 0x9c,
+        ];
+        assert!(explorer_system_icon(Some(volume)));
+        assert!(!explorer_system_icon(Some([0; 16])));
+        assert!(!explorer_system_icon(None));
     }
 }

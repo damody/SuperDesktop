@@ -6,19 +6,34 @@ use std::{
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ExecutionRequest {
+    /// Replace Explorer as the Windows Shell.
     pub shell: bool,
+    /// Replace only the Windows taskbar and keep Explorer running.
+    pub taskbar: bool,
 }
 
 impl ExecutionRequest {
     pub fn from_args(args: impl IntoIterator<Item = OsString>) -> Self {
-        Self {
-            shell: args.into_iter().any(|arg| arg == "--shell"),
+        let mut request = Self::default();
+        for arg in args {
+            request.shell |= arg == "--shell";
+            request.taskbar |= arg == "--taskbar";
         }
+        request.shell &= !request.taskbar;
+        request
     }
 
     pub fn from_product_args(args: impl IntoIterator<Item = OsString>) -> Self {
-        let preview = args.into_iter().any(|arg| arg == "--preview");
-        Self { shell: !preview }
+        let (mut preview, mut taskbar) = (false, false);
+        for arg in args {
+            preview |= arg == "--preview";
+            taskbar |= arg == "--taskbar";
+        }
+        let taskbar = taskbar && !preview;
+        Self {
+            shell: !preview && !taskbar,
+            taskbar,
+        }
     }
 }
 
@@ -371,7 +386,7 @@ mod tests {
     fn preview_is_default_and_rejections_are_zero_mutation() {
         assert_eq!(
             ExecutionRequest::default(),
-            ExecutionRequest { shell: false }
+            ExecutionRequest { shell: false, taskbar: false }
         );
         assert_eq!(
             Admission::evaluate(
@@ -394,27 +409,42 @@ mod tests {
                 ..EnvironmentFacts::supported_fixture()
             },
         ] {
-            assert!(Admission::evaluate(&ExecutionRequest { shell: true }, &facts).is_err());
+            assert!(Admission::evaluate(&ExecutionRequest { shell: true, taskbar: false }, &facts).is_err());
         }
+    }
+
+    #[test]
+    fn taskbar_mode_never_requests_a_shell_takeover() {
+        let expected = ExecutionRequest { shell: false, taskbar: true };
+        assert_eq!(ExecutionRequest::from_args(["--taskbar".into()]), expected);
+        assert_eq!(ExecutionRequest::from_product_args(["--taskbar".into()]), expected);
+        assert_eq!(
+            ExecutionRequest::from_args(["--shell".into(), "--taskbar".into()]),
+            expected
+        );
+        assert_eq!(
+            ExecutionRequest::from_product_args(["--taskbar".into(), "--preview".into()]),
+            ExecutionRequest::default()
+        );
     }
 
     #[test]
     fn normal_product_launch_is_shell_and_preview_requires_explicit_opt_out() {
         assert_eq!(
             ExecutionRequest::from_product_args(Vec::<OsString>::new()),
-            ExecutionRequest { shell: true }
+            ExecutionRequest { shell: true, taskbar: false }
         );
         assert_eq!(
             ExecutionRequest::from_product_args([OsString::from("--shell")]),
-            ExecutionRequest { shell: true }
+            ExecutionRequest { shell: true, taskbar: false }
         );
         assert_eq!(
             ExecutionRequest::from_product_args([OsString::from("--preview")]),
-            ExecutionRequest { shell: false }
+            ExecutionRequest { shell: false, taskbar: false }
         );
         assert_eq!(
             ExecutionRequest::from_args(Vec::<OsString>::new()),
-            ExecutionRequest { shell: false }
+            ExecutionRequest { shell: false, taskbar: false }
         );
     }
 

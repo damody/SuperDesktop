@@ -437,6 +437,10 @@ pub fn borrowed_hicon_rgba(icon_identity: isize, edge: u32) -> Option<IconData> 
     icon_to_rgba(HICON(icon_identity as *mut c_void), edge)
 }
 
+/// Serializes tests that create or count GDI objects of the whole process.
+#[cfg(test)]
+pub(super) static ICON_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,7 +451,6 @@ mod tests {
         UI::WindowsAndMessaging::{IDI_ERROR, IDI_INFORMATION, LoadIconW},
     };
 
-    static ICON_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn pixel_contract_rejects_malformed_buffers() {

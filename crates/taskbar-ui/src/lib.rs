@@ -4,6 +4,7 @@
 compile_error!("SuperDesktop is supported only on Windows and Linux targets.");
 
 mod advanced;
+mod assets;
 mod auto_hide;
 mod disk_usage_view;
 mod grouping;
@@ -33,6 +34,7 @@ pub use advanced::{
     JumpListGroup, JumpListModel, JumpListView, PreviewCard, ProgressState, TaskFlyoutView,
     TaskOverlay, TaskVisualState,
 };
+pub use assets::TaskbarAssets;
 pub use auto_hide::{
     AUTO_HIDE_DELAY_MS, AUTO_HIDE_REVEAL_PIXELS, AutoHideEffect, AutoHideEndpoints, AutoHideInput,
     AutoHideState, PhysicalPoint, PhysicalRect, auto_hide_endpoints, auto_hide_endpoints_for_edge,
@@ -81,7 +83,7 @@ pub use task_view::{
 };
 pub use taskbar_settings::{
     TaskbarContextAction, TaskbarContextCommand, TaskbarContextEffect, TaskbarContextModel,
-    TaskbarContextView, TaskbarSettingId, TaskbarSettingRow, TaskbarSettingsAction,
+    TaskbarContextView, TaskbarSessionMode, TaskbarSettingId, TaskbarSettingRow, TaskbarSettingsAction,
     TaskbarSettingsEffect, TaskbarSettingsModel, TaskbarSettingsSection, TaskbarSettingsView,
     TaskbarSurfaceDismiss, live_desktop_catalog, reset_live_desktop_catalog, resolve_desktop_locale,
 };

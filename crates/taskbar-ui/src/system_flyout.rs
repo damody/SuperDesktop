@@ -7,7 +7,7 @@ use explorer_i18n::{Catalog, FluentArgs};
 use gpui::{
     Context, FocusHandle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, ObjectFit, ParentElement, Render, StatefulInteractiveElement, Styled,
-    StyledImage, Subscription, Window, div, img, prelude::FluentBuilder as _, px, rgb, svg,
+    StyledImage, Subscription, Window, div, img, prelude::FluentBuilder as _, px, rgb,
 };
 use platform_win::common::desktop::SystemSettingsPage;
 use shell_provider_protocol::{
@@ -15,7 +15,9 @@ use shell_provider_protocol::{
     WifiNetwork, WindowsNotificationAccess,
 };
 
-use crate::{StatusRegion, SystemFlyoutKind, SystemStatusAction, view::icon_render_image};
+use crate::{
+    StatusRegion, SystemFlyoutKind, SystemStatusAction, assets::symbol, view::icon_render_image,
+};
 
 pub type SystemFlyoutAction = Rc<dyn Fn(SystemStatusAction, &mut gpui::App)>;
 pub type OpenSystemSettings = Rc<dyn Fn(SystemSettingsPage)>;
@@ -820,11 +822,7 @@ impl Render for SystemFlyoutView {
                             .gap_2()
                             .text_size(px(16.))
                             .child(
-                                svg()
-                                    .external_path(concat!(
-                                        env!("CARGO_MANIFEST_DIR"),
-                                        "/assets/volume-status.svg"
-                                    ))
+                                symbol("taskbar/volume-status.svg")
                                     .w(px(20.))
                                     .h(px(20.))
                                     .text_color(rgb(tokens.text)),
@@ -1090,11 +1088,7 @@ impl Render for SystemFlyoutView {
                                 .items_center()
                                 .justify_center()
                                 .child(
-                                    svg()
-                                        .external_path(concat!(
-                                            env!("CARGO_MANIFEST_DIR"),
-                                            "/assets/network-status.svg"
-                                        ))
+                                    symbol("taskbar/network-status.svg")
                                         .w(px(22.))
                                         .h(px(22.))
                                         .text_color(rgb(if network_available {
@@ -1181,11 +1175,7 @@ impl Render for SystemFlyoutView {
                                         .items_center()
                                         .gap_2()
                                         .child(
-                                            svg()
-                                                .external_path(concat!(
-                                                    env!("CARGO_MANIFEST_DIR"),
-                                                    "/assets/network-status.svg"
-                                                ))
+                                            symbol("taskbar/network-status.svg")
                                                 .w(px(24.))
                                                 .h(px(24.))
                                                 .text_color(rgb(if network.connected {

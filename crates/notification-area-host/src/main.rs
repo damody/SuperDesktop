@@ -10,10 +10,16 @@ use shell_provider_protocol::{
 
 fn main() -> io::Result<()> {
     let compatibility_admission = CompatibilityAdmission::from_process_args(std::env::args());
+    // Click positions and the taskbar rectangle are physical screen coordinates.
+    let _ = platform_win::common::monitor_dpi_start::enable_per_monitor_v2();
     let mut compatibility_window = if compatibility_admission.owns_shell_identity() {
         let window =
-            platform_win::common::notify_icon_compat::NotifyIconCompatibilityWindow::start()
-                .map_err(io::Error::other)?;
+            match compatibility_admission {
+                #[cfg(windows)]
+                CompatibilityAdmission::BesideExplorer => platform_win::common::notify_icon_compat::NotifyIconCompatibilityWindow::start_beside_explorer(),
+                _ => platform_win::common::notify_icon_compat::NotifyIconCompatibilityWindow::start(),
+            }
+            .map_err(io::Error::other)?;
         platform_win::common::notify_icon_compat::broadcast_taskbar_created()
             .map_err(io::Error::other)?;
         Some(window)
@@ -23,6 +29,9 @@ fn main() -> io::Result<()> {
     let mut registry = NativeCompatibilityRegistry::with_windows_notification_events(
         compatibility_admission.owns_shell_identity(),
     );
+    if compatibility_admission == CompatibilityAdmission::BesideExplorer {
+        registry.delegate_balloons_to_explorer();
+    }
     let input = io::stdin().lock();
     let mut output = io::stdout().lock();
     for frame in input.split(b'\n') {

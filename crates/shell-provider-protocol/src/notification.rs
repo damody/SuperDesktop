@@ -38,11 +38,8 @@ pub struct NotifyIconIdentity {
 
 impl Validate for NotifyIconIdentity {
     fn validate(&self) -> Result<(), ValidationError> {
-        if self.numeric_id == 0 && self.guid.is_none() {
-            Err(ValidationError::InvalidValue("notify_icon.icon_identity"))
-        } else {
-            Ok(())
-        }
+        // Windows identifies an icon by its window and id, and zero is a valid id.
+        Ok(())
     }
 }
 
@@ -54,11 +51,8 @@ pub struct NotifyIconCallbackRoute {
 
 impl Validate for NotifyIconCallbackRoute {
     fn validate(&self) -> Result<(), ValidationError> {
-        if self.message_id == 0 {
-            Err(ValidationError::OutOfRange("notify_icon.callback_message"))
-        } else {
-            Ok(())
-        }
+        // Zero means that the application did not ask for click messages.
+        Ok(())
     }
 }
 

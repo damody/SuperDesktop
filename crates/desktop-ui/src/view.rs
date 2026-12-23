@@ -1282,7 +1282,7 @@ mod tests {
         assert_eq!(view.context_anchor, Some((321.0, 654.0)));
         view.invoke_context(Some(0));
         assert_eq!(view.context_anchor, None);
-        let source = include_str!("view.rs");
+        let source = include_str!("view.rs").replace("\r\n", "\n");
         assert!(source.contains(".on_mouse_up(\n                MouseButton::Right"));
         assert!(source.contains(".left(px(context_left))"));
         assert!(!source.contains(".id(\"desktop-context-menu\")\n            .role(gpui::Role::Menu)\n            .absolute()\n            .right_4()"));

@@ -43,6 +43,7 @@ pub enum ShellHotkeyAction {
     AltTabCancel = 1 << 11,
     OpenScreenSnip = 1 << 12,
     ToggleStart = 1 << 13,
+    ActivateTaskbarItem = 1 << 14,
 }
 
 impl ShellHotkeyAction {
@@ -62,6 +63,7 @@ impl ShellHotkeyAction {
             2048 => Some(Self::AltTabCancel),
             4096 => Some(Self::OpenScreenSnip),
             8192 => Some(Self::ToggleStart),
+            16384 => Some(Self::ActivateTaskbarItem),
             _ => None,
         }
     }
@@ -83,11 +85,12 @@ impl ShellHotkeyAction {
             Self::AltTabCancel => "alt-tab-cancel",
             Self::OpenScreenSnip => "screen-snip",
             Self::ToggleStart => "toggle-start",
+            Self::ActivateTaskbarItem => "activate-taskbar-item",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        (0..14).filter_map(|bit| Self::from_code(1 << bit)).find(|action| action.name() == name)
+        (0..15).filter_map(|bit| Self::from_code(1 << bit)).find(|action| action.name() == name)
     }
 }
 
@@ -178,6 +181,15 @@ impl ShellHotkeys {
 
     pub fn set_launcher_shortcut_enabled(&self, enabled: bool) {
         LAUNCHER_SHORTCUT_ENABLED.store(enabled, Ordering::Release);
+    }
+
+    /// A forwarded action carries no position, so it selects the first item.
+    pub fn taskbar_item(&self) -> usize {
+        0
+    }
+
+    pub fn start_beside_explorer(wake: impl Fn() + Send + 'static) -> Result<Self, String> {
+        Self::start_with_wake(wake)
     }
 
     pub fn take_requested(&self) -> Option<ShellHotkeyAction> {

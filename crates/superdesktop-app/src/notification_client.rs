@@ -26,6 +26,7 @@ pub struct NotificationClient {
     disconnected: Option<Arc<AtomicBool>>,
     wake: Option<async_channel::Sender<()>>,
     compatibility_enabled: bool,
+    beside_explorer: bool,
     consecutive_failures: u8,
     retry_at: Option<Instant>,
     pending_snapshot: Option<PendingSnapshot>,
@@ -105,6 +106,7 @@ impl NotificationClient {
             disconnected: None,
             wake: None,
             compatibility_enabled,
+            beside_explorer: false,
             consecutive_failures: 0,
             retry_at: None,
             pending_snapshot: None,
@@ -116,6 +118,17 @@ impl NotificationClient {
     pub(crate) fn with_wake(mut self, wake: async_channel::Sender<()>) -> Self {
         self.wake = Some(wake);
         self
+    }
+
+    /// Collects tray icons while Explorer keeps its own tray window.
+    pub(crate) fn beside_explorer(mut self, enabled: bool) -> Self {
+        self.beside_explorer = enabled;
+        self
+    }
+
+    /// Ends the host before the Windows taskbar takes its tray icons back.
+    pub(crate) fn shutdown(&mut self) {
+        self.reset();
     }
 
     pub(crate) fn connection_generation(&self) -> u64 {
@@ -351,7 +364,9 @@ impl NotificationClient {
             return Err("notification-executable-missing");
         }
         let mut command = Command::new(&self.executable);
-        if self.compatibility_enabled {
+        if self.beside_explorer {
+            command.arg("--taskbar-notifyicon");
+        } else if self.compatibility_enabled {
             command.arg("--shell-notifyicon");
         }
         let mut child = command

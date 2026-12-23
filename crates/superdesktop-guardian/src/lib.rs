@@ -53,6 +53,9 @@ pub fn run_guardian(invocation: GuardianInvocation) -> Result<(), String> {
         .map_err(|error| format!("guardian-lease-validation:{error:?}"))?;
     let outcome = platform_win::common::explorer_recovery::recover_explorer_shell()
         .map_err(|_| "guardian-shell-recovery".to_owned())?;
+    // Taskbar mode leaves a record of the user's own taskbar settings.
+    #[cfg(windows)]
+    platform_win::common::native_taskbar::restore_native_taskbar();
     let (recovery_disposition, explorer_pid) = match outcome {
         platform_win::common::explorer_recovery::ShellRecoveryOutcome::ShownExisting {
             process_id,

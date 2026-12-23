@@ -33,6 +33,7 @@ pub struct NativeCompatibilityRegistry {
     windows_events: Option<WindowsNotificationEventSource>,
     last_windows_reconcile: Option<Instant>,
     windows_events_enabled: bool,
+    balloons_delegated: bool,
 }
 
 impl Default for NativeCompatibilityRegistry {
@@ -46,6 +47,7 @@ impl Default for NativeCompatibilityRegistry {
             completed_callbacks: VecDeque::new(),
             windows_events: None,
             last_windows_reconcile: None,
+            balloons_delegated: false,
             windows_events_enabled: false,
         }
     }
@@ -332,7 +334,34 @@ impl NativeCompatibilityRegistry {
         }
     }
 
-    pub fn apply_ingress(&mut self, ingress: NotifyIconIngress) -> NotifyIconCompatibilityTerminal {
+    /// Explorer still receives and presents balloon requests, and Windows then
+    /// reports them through the notification listener.
+    pub fn delegate_balloons_to_explorer(&mut self) {
+        self.balloons_delegated = true;
+    }
+
+    /// An update may identify its icon by GUID alone, without a window.
+    fn resolve_guid_owner(&self, ingress: &mut NotifyIconIngress) {
+        if ingress.input.window_identity != 0 || ingress.input.guid.is_none() {
+            return;
+        }
+        if let Some(icon) = self
+            .native
+            .values()
+            .find(|icon| icon.identity.guid == ingress.input.guid)
+        {
+            ingress.input.window_identity = icon.client.window_identity as isize;
+            ingress.input.process_id = icon.client.process_id;
+            ingress.input.session_id = icon.client.session_id;
+            ingress.input.numeric_id = icon.identity.numeric_id;
+        }
+    }
+
+    pub fn apply_ingress(
+        &mut self,
+        mut ingress: NotifyIconIngress,
+    ) -> NotifyIconCompatibilityTerminal {
+        self.resolve_guid_owner(&mut ingress);
         let generation = self.registry.generation.saturating_add(1).max(1);
         let identity = NotifyIconIdentity {
             numeric_id: ingress.input.numeric_id,
@@ -377,6 +406,14 @@ impl NativeCompatibilityRegistry {
                             message,
                         );
                     }
+                };
+                let icon = match self.native.get(&key) {
+                    Some(current) => platform_win::common::notify_icon_compat::merge_notify_icon(
+                        current,
+                        icon,
+                        &ingress.input,
+                    ),
+                    None => icon,
                 };
                 if ingress.message == 0 {
                     let _ = self
@@ -442,6 +479,9 @@ impl NativeCompatibilityRegistry {
         icon: &shell_provider_protocol::OwnedNotifyIcon,
         generation: u64,
     ) {
+        if self.balloons_delegated {
+            return;
+        }
         let Some(content) = icon.notification.as_ref() else {
             return;
         };
@@ -505,6 +545,10 @@ fn stable_icon_id(identity: &NotifyIconIdentity) -> u32 {
     if identity.numeric_id != 0 {
         return identity.numeric_id;
     }
+    if identity.guid.is_none() {
+        // Zero is a valid Windows icon id, but registry keys must not be zero.
+        return u32::MAX;
+    }
     identity
         .guid
         .unwrap_or([0; 16])
@@ -521,19 +565,23 @@ fn stable_icon_id(identity: &NotifyIconIdentity) -> u32 {
 pub enum CompatibilityAdmission {
     Preview,
     CommittedShell,
+    BesideExplorer,
 }
 
 impl CompatibilityAdmission {
     pub const fn owns_shell_identity(self) -> bool {
-        matches!(self, Self::CommittedShell)
+        matches!(self, Self::CommittedShell | Self::BesideExplorer)
     }
 
     pub fn from_process_args(args: impl IntoIterator<Item = String>) -> Self {
-        if args.into_iter().any(|arg| arg == "--shell-notifyicon") {
-            Self::CommittedShell
-        } else {
-            Self::Preview
+        for arg in args {
+            match arg.as_str() {
+                "--shell-notifyicon" => return Self::CommittedShell,
+                "--taskbar-notifyicon" => return Self::BesideExplorer,
+                _ => {}
+            }
         }
+        Self::Preview
     }
 }
 
@@ -1229,6 +1277,9 @@ mod tests {
             CompatibilityAdmission::from_process_args(["--shell-notifyicon".into()]),
             CompatibilityAdmission::CommittedShell
         );
+        let beside = CompatibilityAdmission::from_process_args(["--taskbar-notifyicon".into()]);
+        assert_eq!(beside, CompatibilityAdmission::BesideExplorer);
+        assert!(beside.owns_shell_identity());
     }
 
     #[test]
@@ -1256,6 +1307,7 @@ mod tests {
             realtime: true,
             visible: true,
             borrowed_hicon: 0,
+            captured_pixels: None,
         };
         let mut compatibility = NativeCompatibilityRegistry::default();
         assert_eq!(
@@ -1350,6 +1402,7 @@ mod tests {
             realtime: false,
             visible: true,
             borrowed_hicon: 0,
+            captured_pixels: None,
         };
         let mut compatibility = NativeCompatibilityRegistry::default();
         assert_eq!(

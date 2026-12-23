@@ -10,11 +10,12 @@ use gpui::{
     App, AppContext, Context, CursorStyle, FocusHandle, InteractiveElement, IntoElement,
     MouseButton, ObjectFit, ParentElement, Render, RenderImage, ResizeEdge,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, div, img,
-    prelude::FluentBuilder as _, px, rgb, svg,
+    prelude::FluentBuilder as _, px, rgb,
 };
 
 use explorer_i18n::{Catalog, FluentArgs};
 
+use crate::assets::symbol;
 use crate::{
     AccessibleTask, NotificationAccessibleNode, NotificationAreaModel, NotificationPlacement,
     StatusRegion, SystemControlContextKind, SystemFlyoutKind, SystemStatusAction, TaskOverlay,
@@ -105,11 +106,58 @@ fn uncached_icon_render_image(icon: &IconData) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
 
+/// Applications leave different transparent margins around their icons. Drawing
+/// only the visible square makes every taskbar icon the same size.
+fn visible_square(icon: &IconData) -> Option<IconData> {
+    const VISIBLE_ALPHA: u8 = 24;
+    let (width, height) = (icon.width as usize, icon.height as usize);
+    let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+    for (index, pixel) in icon.rgba.chunks_exact(4).enumerate() {
+        if pixel[3] >= VISIBLE_ALPHA {
+            let (x, y) = (index % width, index / width);
+            left = left.min(x);
+            right = right.max(x + 1);
+            top = top.min(y);
+            bottom = bottom.max(y + 1);
+        }
+    }
+    let longest = right.checked_sub(left)?.max(bottom.checked_sub(top)?);
+    // A tiny symbol would only become blurred when it is enlarged further.
+    let edge = longest.max(width.max(height) / 2);
+    if longest == 0 || (edge == width && edge == height) {
+        return None;
+    }
+    let (visible_width, visible_height) = (right - left, bottom - top);
+    let (offset_x, offset_y) = ((edge - visible_width) / 2, (edge - visible_height) / 2);
+    let mut rgba = vec![0_u8; edge * edge * 4];
+    for row in 0..visible_height {
+        let source = ((top + row) * width + left) * 4;
+        let target = ((offset_y + row) * edge + offset_x) * 4;
+        rgba[target..target + visible_width * 4]
+            .copy_from_slice(&icon.rgba[source..source + visible_width * 4]);
+    }
+    Some(IconData {
+        width: edge as u32,
+        height: edge as u32,
+        rgba,
+    })
+}
+
+/// Renders an icon at the uniform visible size of the taskbar.
+pub(crate) fn taskbar_icon_image(icon: &IconData) -> Option<Arc<RenderImage>> {
+    cached_icon_image(icon, true)
+}
+
 pub(crate) fn icon_render_image(icon: &IconData) -> Option<Arc<RenderImage>> {
+    cached_icon_image(icon, false)
+}
+
+fn cached_icon_image(icon: &IconData, uniform: bool) -> Option<Arc<RenderImage>> {
     if !platform_win::common::icon::valid_icon_data(icon) {
         return None;
     }
-    let key = icon_hash(icon);
+    // Both variants of the same source share one cache.
+    let key = icon_hash(icon) ^ if uniform { u64::MAX } else { 0 };
     ICON_RENDER_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some((_, _, image)) = cache
@@ -119,7 +167,8 @@ pub(crate) fn icon_render_image(icon: &IconData) -> Option<Arc<RenderImage>> {
         {
             return Some(Arc::clone(image));
         }
-        let image = uncached_icon_render_image(icon)?;
+        let visible = uniform.then(|| visible_square(icon)).flatten();
+        let image = uncached_icon_render_image(visible.as_ref().unwrap_or(icon))?;
         cache.insert(key, icon, &image);
         Some(image)
     })
@@ -611,7 +660,7 @@ impl Render for TaskbarView {
                         let key = node.key.clone();
                         let context_key = node.key.clone();
                         let tooltip = node.name.clone();
-                        let icon = node.icon.as_ref().and_then(icon_render_image);
+                        let icon = node.icon.as_ref().and_then(taskbar_icon_image);
                         let has_native_icon = icon.is_some();
                         div()
                             .id(node.stable_id)
@@ -682,13 +731,9 @@ impl Render for TaskbarView {
                                     cx.notify();
                                 }))
                                 .child(
-                                    svg()
-                                        .external_path(concat!(
-                                            env!("CARGO_MANIFEST_DIR"),
-                                            "/assets/chevron-up.svg"
-                                        ))
-                                        .w(px(16.))
-                                        .h(px(16.))
+                                    symbol("taskbar/chevron-up.svg")
+                                        .w(px(WindowsGuiMetrics::TASK_ICON_EDGE))
+                                        .h(px(WindowsGuiMetrics::TASK_ICON_EDGE))
                                         .text_color(rgb(tokens.text)),
                                 )
                                 .child("⌃"),
@@ -713,7 +758,7 @@ impl Render for TaskbarView {
                                 .children(overflow_notifications.map(|node| {
                                     let callback = notification_callback.clone();
                                     let key = node.key.clone();
-                                    let icon = node.icon.as_ref().and_then(icon_render_image);
+                                    let icon = node.icon.as_ref().and_then(taskbar_icon_image);
                                     let has_native_icon = icon.is_some();
                                     div()
                                         .id(node.stable_id)
@@ -768,13 +813,9 @@ impl Render for TaskbarView {
                         }
                     })
                     .child(
-                        svg()
-                            .external_path(concat!(
-                                env!("CARGO_MANIFEST_DIR"),
-                                "/assets/windows-start.svg"
-                            ))
-                            .w(px(16.))
-                            .h(px(16.))
+                        symbol("taskbar/windows-start.svg")
+                            .w(px(WindowsGuiMetrics::TASK_ICON_EDGE))
+                            .h(px(WindowsGuiMetrics::TASK_ICON_EDGE))
                             .text_color(start_color),
                     ),
             )
@@ -809,7 +850,13 @@ impl Render for TaskbarView {
                                 callback(LauncherInvocation::FocusSearch, cx);
                             }
                         })
-                        .child("⌕")
+                        .child(
+                            symbol("taskbar/search.svg")
+                                .w(px(WindowsGuiMetrics::TASK_ICON_EDGE))
+                                .h(px(WindowsGuiMetrics::TASK_ICON_EDGE))
+                                .flex_none()
+                                .text_color(rgb(tokens.text)),
+                        )
                         .when(search_mode == TaskbarSearchMode::Box, |element| element.child(search_label)),
                 )
             })
@@ -836,7 +883,12 @@ impl Render for TaskbarView {
                             callback(cx);
                         }
                     })
-                    .child("▣"),
+                    .child(
+                        symbol("taskbar/task-view.svg")
+                            .w(px(WindowsGuiMetrics::TASK_ICON_EDGE))
+                            .h(px(WindowsGuiMetrics::TASK_ICON_EDGE))
+                            .text_color(rgb(tokens.text)),
+                    ),
             ))
             .child(
                 div()
@@ -908,7 +960,7 @@ impl Render for TaskbarView {
                         } else {
                             format!("{} [{state}, {}]", task.name, visual.accessibility_suffix)
                         };
-                        let icon = task.icon.as_ref().and_then(icon_render_image);
+                        let icon = task.icon.as_ref().and_then(taskbar_icon_image);
                         let display_name = task_display_label(
                             &task.name,
                             task.group_size,
@@ -1164,13 +1216,9 @@ impl Render for TaskbarView {
                                 cx.notify();
                             }))
                             .child(
-                                svg()
-                                    .external_path(concat!(
-                                        env!("CARGO_MANIFEST_DIR"),
-                                        "/assets/network-status.svg"
-                                    ))
-                                    .w(px(18.))
-                                    .h(px(18.))
+                                symbol("taskbar/network-status.svg")
+                                    .w(px(WindowsGuiMetrics::TASK_ICON_EDGE))
+                                    .h(px(WindowsGuiMetrics::TASK_ICON_EDGE))
                                     .text_color(rgb(tokens.text)),
                             )
                             .child(match &self.status.core.network {
@@ -1232,13 +1280,9 @@ impl Render for TaskbarView {
                                 cx.stop_propagation();
                             })
                             .child(
-                                svg()
-                                    .external_path(concat!(
-                                        env!("CARGO_MANIFEST_DIR"),
-                                        "/assets/volume-status.svg"
-                                    ))
-                                    .w(px(18.))
-                                    .h(px(18.))
+                                symbol("taskbar/volume-status.svg")
+                                    .w(px(WindowsGuiMetrics::TASK_ICON_EDGE))
+                                    .h(px(WindowsGuiMetrics::TASK_ICON_EDGE))
                                     .text_color(rgb(tokens.text)),
                             )
                             .child(match (&self.status.core.volume, &self.status.core.muted) {
@@ -1505,6 +1549,11 @@ fn accept_task_file_drop(paths: &gpui::ExternalPaths) -> bool {
         gpui::ExternalDropEffect::None
     });
     accepted
+}
+
+#[cfg(test)]
+fn tests_icon(width: u32, height: u32) -> IconData {
+    IconData { width, height, rgba: vec![0; (width * height * 4) as usize] }
 }
 
 #[cfg(test)]
@@ -1981,7 +2030,7 @@ mod tests {
         let forbidden = ["task.name", ".chars()", ".next()"].concat();
         assert!(!source.contains(&forbidden));
         for required in [
-            "task.icon.as_ref().and_then(icon_render_image)",
+            "task.icon.as_ref().and_then(taskbar_icon_image)",
             ".w(px(WindowsGuiMetrics::TASK_ICON_EDGE))",
             ".flex_1()",
             ".min_w_0()",
@@ -2003,6 +2052,29 @@ mod tests {
             ".flex_col()",
             ".flex_wrap()",
         ]));
+    }
+
+    #[test]
+    fn taskbar_icons_share_one_visible_size() {
+        let mut icon = crate::view::tests_icon(8, 8);
+        for y in 2..6 {
+            for x in 1..7 {
+                icon.rgba[(y * 8 + x) * 4 + 3] = 255;
+            }
+        }
+        let square = super::visible_square(&icon).unwrap();
+        assert_eq!((square.width, square.height), (6, 6));
+        let visible = |x: usize, y: usize| square.rgba[(y * 6 + x) * 4 + 3] != 0;
+        assert!(!visible(0, 0) && visible(0, 1) && visible(5, 4) && !visible(5, 5));
+        // An empty or already full icon is drawn unchanged.
+        assert!(super::visible_square(&crate::view::tests_icon(8, 8)).is_none());
+        let mut full = crate::view::tests_icon(4, 4);
+        full.rgba.fill(255);
+        assert!(super::visible_square(&full).is_none());
+        // A tiny symbol is enlarged at most twice.
+        let mut dot = crate::view::tests_icon(8, 8);
+        dot.rgba[3] = 255;
+        assert_eq!(super::visible_square(&dot).unwrap().width, 4);
     }
 
     #[test]

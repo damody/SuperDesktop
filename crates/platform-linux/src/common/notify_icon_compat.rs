@@ -149,6 +149,16 @@ pub struct NotifyIconCopyInput {
     pub realtime: bool,
     pub visible: bool,
     pub borrowed_hicon: isize,
+    pub captured_pixels: Option<IconData>,
+}
+
+/// StatusNotifierItem updates always carry the complete icon state.
+pub fn merge_notify_icon(
+    _current: &OwnedNotifyIcon,
+    update: OwnedNotifyIcon,
+    _input: &NotifyIconCopyInput,
+) -> OwnedNotifyIcon {
+    update
 }
 
 pub fn copy_notify_icon(
@@ -397,6 +407,7 @@ mod tests {
             realtime: false,
             visible: true,
             borrowed_hicon: 42,
+            captured_pixels: None,
         }
     }
 

@@ -388,6 +388,7 @@ fn push(queue: &Arc<Mutex<NotifyIconIngressQueue>>, message: u32, item: &ItemRef
         realtime: false,
         visible: snapshot.visible,
         borrowed_hicon: handle,
+        captured_pixels: None,
     };
     if let Ok(mut queue) = queue.lock() {
         queue.push(NotifyIconIngress { message, input });

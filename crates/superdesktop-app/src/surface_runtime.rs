@@ -29,6 +29,10 @@ use platform_win::common::{
     },
     desktop::{configure_and_show_desktop_window, current_wallpaper_path},
     explorer_recovery::trusted_explorer_shell_present,
+    native_taskbar::{
+        NativeTaskbarLease, allow_foreground_handoff, explorer_taskbar_present,
+        place_compatibility_taskbar, unregister_taskbar_startup,
+    },
     monitor_dpi_start::{MonitorRecord, enable_per_monitor_v2, snapshot_real_monitors},
     shell_hotkey::ShellHotkeyAction,
     taskbar::{
@@ -67,7 +71,7 @@ use taskbar_ui::{
     SystemControlContextCommand, SystemControlContextKind, SystemControlContextView,
     SystemFlyoutKind, SystemFlyoutPresentation, SystemFlyoutTheme, SystemFlyoutView,
     SystemPerformanceView, SystemStatusAction, TaskAction, TaskFlyoutView, TaskViewEffect, TaskViewModel, TaskViewSurface,
-    TaskbarCallbacks, TaskbarContextCommand, TaskbarContextView, TaskbarLayout, TaskbarSettingId,
+    TaskbarCallbacks, TaskbarContextCommand, TaskbarContextView, TaskbarLayout, TaskbarSessionMode, TaskbarSettingId,
     TaskbarSettingsEffect, TaskbarSettingsView, TaskbarView, TestClock, WindowsGuiMetrics,
     auto_hide_endpoints_for_edge, live_desktop_catalog, reduce_auto_hide, reset_live_desktop_catalog, resolve_desktop_locale,
 };
@@ -1440,6 +1444,9 @@ fn send_notification_event(
     key: &IconKey,
     kind: NotificationEventKind,
 ) {
+    if kind != NotificationEventKind::Hover {
+        allow_foreground_handoff();
+    }
     let sequence = NEXT_PROVIDER_REQUEST.fetch_add(1, Ordering::Relaxed);
     let request = NotificationMutation::Event {
         event: NotificationEvent {
@@ -1686,6 +1693,10 @@ fn reconcile_minimized_window_shelf(
 }
 
 fn reconcile_minimized_window_shelf_snapshot(shelf: &Rc<RefCell<MinimizedWindowShelf>>) {
+    // Explorer already keeps minimized windows off the desktop.
+    if explorer_taskbar_present() {
+        return;
+    }
     match snapshot_task_windows() {
         Ok(windows) => reconcile_minimized_window_shelf(shelf, &windows),
         Err(error) => report_error("task:minimized-shelf-snapshot", error),
@@ -2649,6 +2660,43 @@ fn visible_tasks(
     tasks
 }
 
+/// Buttons shrink to icons before this limit is reached on common displays.
+const MAX_TASKBAR_ITEMS: usize = 128;
+
+thread_local! {
+    static TASK_FIRST_SEEN: RefCell<(u64, BTreeMap<String, u64>)> =
+        const { RefCell::new((0, BTreeMap::new())) };
+}
+
+/// Keeps buttons in the order their applications and windows were first seen.
+/// Closing the last window of an application gives up its place.
+fn task_open_order(grouped: &mut BTreeMap<String, Vec<OwnedTaskWindow>>) -> BTreeMap<String, u64> {
+    TASK_FIRST_SEEN.with(|seen| {
+        let (next, seen) = &mut *seen.borrow_mut();
+        let live = grouped
+            .iter()
+            .flat_map(|(application, windows)| {
+                std::iter::once(application.as_str())
+                    .chain(windows.iter().map(|window| window.window_identity.as_str()))
+            })
+            .collect::<BTreeSet<_>>();
+        seen.retain(|key, _| live.contains(key.as_str()));
+        for key in &live {
+            if !seen.contains_key(*key) {
+                *next += 1;
+                seen.insert((*key).to_owned(), *next);
+            }
+        }
+        for windows in grouped.values_mut() {
+            windows.sort_by_key(|window| seen.get(&window.window_identity).copied());
+        }
+        grouped
+            .keys()
+            .filter_map(|application| Some((application.clone(), *seen.get(application)?)))
+            .collect()
+    })
+}
+
 fn group_task_windows(
     windows: Vec<OwnedTaskWindow>,
     pin_order: &[String],
@@ -2657,7 +2705,7 @@ fn group_task_windows(
     icon_cache: &mut TaskIconCache,
     attention_windows: &BTreeSet<(isize, u32)>,
 ) -> Vec<AccessibleTask> {
-    let mut grouped = BTreeMap::<String, Vec<_>>::new();
+    let mut grouped = BTreeMap::<String, Vec<OwnedTaskWindow>>::new();
     for window in windows.into_iter().filter(|window| {
         window.visible && !window.tool_window && !window.cloaked && !window.owned_transient
     }) {
@@ -2666,6 +2714,7 @@ fn group_task_windows(
             .or_default()
             .push(window);
     }
+    let order = task_open_order(&mut grouped);
     let mut present = grouped.keys().map(|application| application.to_ascii_lowercase()).collect::<BTreeSet<_>>();
     let mut closed_pins = Vec::new();
     for pin in pin_order {
@@ -2694,10 +2743,11 @@ fn group_task_windows(
         left_pin
             .unwrap_or(usize::MAX)
             .cmp(&right_pin.unwrap_or(usize::MAX))
+            .then_with(|| order.get(left).cmp(&order.get(right)))
             .then_with(|| left.cmp(right))
     });
     groups.into_iter()
-        .take(16)
+        .take(MAX_TASKBAR_ITEMS)
         .map(|(application, windows)| {
             let pinned_application = pin_order.iter()
                 .find(|pin| pin.eq_ignore_ascii_case(&application))
@@ -2996,6 +3046,68 @@ impl LiveTaskbar {
                 )
             })
             .map_err(|error| error.to_string())?
+    }
+
+    /// Reserves the taskbar edge again after Explorer lost all registrations.
+    fn restore_appbar(
+        &self,
+        app: &mut App,
+        leases: &mut [ControlledShellCapability],
+        settings: &TaskbarSettings,
+    ) -> Result<(), String> {
+        let Some(monitor) = self.auto_hide.as_ref().and_then(TaskbarAutoHideRuntime::current_monitor)
+        else {
+            return Ok(());
+        };
+        if settings.auto_hide {
+            return Ok(());
+        }
+        let geometry = taskbar_physical_geometry_at(&monitor, true, settings.rows, settings.edge);
+        self.handle
+            .update(app, |_, window, _| {
+                let raw = hwnd(window)?;
+                let Some(lease) = leases.iter_mut().find(|lease| lease.owns_window(raw)) else {
+                    return Ok(());
+                };
+                lease.register_appbar()?;
+                lease.reserve_taskbar_edge(
+                    ScreenRect {
+                        left: monitor.bounds.left,
+                        top: monitor.bounds.top,
+                        right: monitor.bounds.right,
+                        bottom: monitor.bounds.bottom,
+                    },
+                    geometry.height,
+                    settings.edge,
+                )?;
+                Ok(())
+            })
+            .map_err(|error| error.to_string())?
+    }
+}
+
+/// Runs the same action as a click on the taskbar item at this position.
+fn invoke_taskbar_item(
+    app: &mut App,
+    taskbars: &[LiveTaskbar],
+    primary_monitor: Option<&str>,
+    tasks: &TaskbarTasks,
+    item: usize,
+) -> bool {
+    let task = tasks
+        .for_monitor(primary_monitor.unwrap_or_default())
+        .get(item)
+        .map(|task| task.stable_id.clone());
+    let callback = taskbar_panel_callback(
+        app, taskbars, primary_monitor,
+        |_| false,
+        |callbacks| Rc::clone(&callbacks.task),
+    );
+    if let (Some(task), Some(callback)) = (task, callback) {
+        callback(&task, false, false, app);
+        true
+    } else {
+        false
     }
 }
 
@@ -4801,19 +4913,38 @@ fn superexplorer_executable() -> Option<PathBuf> {
     Some(resolved.path)
 }
 
-pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> {
+pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &'static str> {
     enable_per_monitor_v2()?;
+    // Both replacement modes own the physical taskbar edge and its shortcuts.
+    // Only the full Shell also owns the desktop and minimized windows.
+    let shell = mode != TaskbarSessionMode::Preview;
+    let owns_session = mode == TaskbarSessionMode::Shell;
+    let beside_explorer = mode == TaskbarSessionMode::Taskbar;
     let (taskbar_wake, taskbar_wakes) = async_channel::bounded(1);
-    let _downloads_reveal = if shell {
+    let native_taskbar = if beside_explorer {
+        let explorer_wake = taskbar_wake.clone();
+        Some(Rc::new(NativeTaskbarLease::acquire(move || {
+            let _ = explorer_wake.try_send(());
+        })?))
+    } else {
+        None
+    };
+    let _downloads_reveal = if owns_session {
         DownloadsRevealSupervisor::start()
     } else {
         None
     };
     let shell_hotkeys = Rc::new(if shell {
         let shell_wake = taskbar_wake.clone();
-        match platform_win::common::shell_hotkey::ShellHotkeys::start_with_wake(move || {
+        let wake = move || {
             let _ = shell_wake.try_send(());
-        }) {
+        };
+        let started = if beside_explorer {
+            platform_win::common::shell_hotkey::ShellHotkeys::start_beside_explorer(wake)
+        } else {
+            platform_win::common::shell_hotkey::ShellHotkeys::start_with_wake(wake)
+        };
+        match started {
             Ok(hotkey) => {
                 trace_action("win-e:hook-active");
                 Some(hotkey)
@@ -4848,9 +4979,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     let verification_surface = std::env::var("SUPERDESKTOP_VERIFICATION_SURFACE")
         .ok()
         .filter(|surface| !surface.is_empty());
-    let keep_windows_desktop = !shell
-        && verification_surface.is_none()
-        && persisted_settings.taskbar.keep_windows_desktop_in_preview;
+    let keep_windows_desktop = beside_explorer
+        || (!shell
+            && verification_surface.is_none()
+            && persisted_settings.taskbar.keep_windows_desktop_in_preview);
     let start_render_probe = match (shell, duration) {
         (false, Some(_)) => match std::env::var("SUPERDESKTOP_VERIFICATION_START_RENDER").as_deref() {
             Ok("without-icons") => StartRenderProbe::WithoutIcons,
@@ -4897,7 +5029,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
             task_icon_edge.get(),
             &mut task_icon_cache.borrow_mut(),
             &BTreeSet::new(),
-            shell.then_some(&minimized_window_shelf),
+            owns_session.then_some(&minimized_window_shelf),
             routing.as_ref(),
             task_window_monitor_name,
         )
@@ -4957,14 +5089,22 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     let verification_notifyicon_compatibility = verification_surface.as_deref() == Some("taskbar")
         && std::env::var("SUPERDESKTOP_VERIFICATION_NOTIFYICON_COMPAT")
             .is_ok_and(|value| value == "1");
+    // The first request also reads the existing Windows notifications. A timeout
+    // here would end the tray host that applications just registered with.
+    let notification_start_limit = if shell {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_millis(750)
+    };
     let mut initial_notification_client =
         NotificationClient::adjacent(shell || verification_notifyicon_compatibility)?
+            .beside_explorer(beside_explorer)
             .with_wake(taskbar_wake.clone());
     if shell
         && !matches!(
             initial_notification_client.request(
                 &NotificationMutation::Health,
-                Duration::from_millis(750),
+                notification_start_limit,
             ),
             Ok(NotificationHostResponse::Health(health)) if health.healthy
         )
@@ -4972,7 +5112,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
         return Err("notification-compatibility-handshake");
     }
     let initial_notification_snapshot = match initial_notification_client
-        .request(&NotificationMutation::Snapshot, Duration::from_millis(750))
+        .request(&NotificationMutation::Snapshot, notification_start_limit)
     {
         Ok(NotificationHostResponse::Snapshot(snapshot)) => Some(snapshot),
         _ => None,
@@ -4996,7 +5136,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
     let persisted_settings = Rc::new(RefCell::new(persisted_settings));
     let terminal = Rc::new(RefCell::new(None::<Result<(), &'static str>>));
     let terminal_for_app = Rc::clone(&terminal);
+    let native_taskbar_for_app = native_taskbar.clone();
+    let notification_client_at_exit = Rc::clone(&notification_client);
     gpui::Application::with_platform(gpui_platform()?)
+        .with_assets(taskbar_ui::TaskbarAssets)
         .with_quit_mode(gpui::QuitMode::Explicit)
         .run(move |cx: &mut App| {
             {
@@ -5569,6 +5712,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let context_settings_store = Rc::clone(&settings_store);
                 let context_settings_target = Rc::clone(&settings_target);
                 let context_persisted_settings = Rc::clone(&persisted_settings);
+                let context_leases = Rc::clone(&leases);
                 let pin_order_store = Rc::clone(&settings_store);
                 let pin_order_target = Rc::clone(&settings_target);
                 let pin_order_settings = Rc::clone(&persisted_settings);
@@ -5594,9 +5738,8 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let worker_handle_slot = Rc::clone(&auto_hide_worker_handle);
                 let flyout_window_for_context_seed = Rc::clone(&flyout_window);
                 let taskbar_monitor_name = taskbar_monitor.device_name.clone();
-                let owns_shell = shell;
                 let taskbar_bounds_mode =
-                    taskbar_uses_monitor_bounds(owns_shell, trusted_explorer_shell_present);
+                    taskbar_uses_monitor_bounds(shell, trusted_explorer_shell_present);
                 // Once Explorer is absent, every owned surface and worker must use the
                 // same physical monitor anchor as the taskbar itself. Mixing the raw
                 // preview flag with the effective taskbar mode creates a full native-
@@ -6505,6 +6648,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 }
                             }),
                             taskbar_context: Rc::new(move |anchor, app| {
+                                let context_leases = Rc::clone(&context_leases);
                                 let existing_context = *context_window_for_taskbar.borrow();
                                 if let Some(existing) = existing_context {
                                     let _ = existing.update(app, |_, window, _| window.remove_window());
@@ -6704,7 +6848,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                             trace_action("taskbar:settings-opened");
                                                         }
                                                     }
-                                                    TaskbarContextCommand::ReturnToDefaultExplorer if owns_shell => {
+                                                    TaskbarContextCommand::ReturnToDefaultExplorer if owns_session => {
                                                         match return_to_default_shell() {
                                                             Ok(_) => {
                                                                 trace_action("explorer-return:verified");
@@ -6716,11 +6860,22 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                             ),
                                                         }
                                                     }
-                                                    TaskbarContextCommand::ClosePreview if !owns_shell => {
+                                                    TaskbarContextCommand::RestoreWindowsTaskbar if beside_explorer => {
+                                                        if let Err(error) = unregister_taskbar_startup() {
+                                                            report_error("taskbar:startup-unregister", error);
+                                                        }
+                                                        for lease in context_leases.borrow_mut().iter_mut() {
+                                                            lease.teardown();
+                                                        }
+                                                        trace_action("taskbar:windows-taskbar-restored");
+                                                        app.quit();
+                                                    }
+                                                    TaskbarContextCommand::ClosePreview if mode == TaskbarSessionMode::Preview => {
                                                         trace_action("taskbar:preview-closed");
                                                         app.quit();
                                                     }
                                                     TaskbarContextCommand::ReturnToDefaultExplorer
+                                                    | TaskbarContextCommand::RestoreWindowsTaskbar
                                                     | TaskbarContextCommand::ClosePreview => {}
                                                 }),
                                                 Rc::new(move |window, _| {
@@ -6730,7 +6885,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 window,
                                                 cx,
                                             )
-                                            .with_shell_mode(owns_shell)
+                                            .with_session_mode(mode)
                                             .with_catalog(live_desktop_catalog())
                                         })
                                     },
@@ -7612,6 +7767,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                 let refresh_attention = Rc::clone(&attention_runtime);
                 let refresh_shell_hotkeys = Rc::clone(&shell_hotkeys);
                 let refresh_taskbar_leases = Rc::clone(&leases);
+                let refresh_native_taskbar = native_taskbar_for_app.clone();
                 let mut task_monitors = admitted_taskbar_monitors(
                     snapshot.monitors.clone(),
                     persisted_settings.borrow().taskbar.all_monitors,
@@ -7635,6 +7791,10 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                         let mut tasks = TaskbarTasks::default();
                         let mut routing = None;
                         let mut use_monitor_routing = false;
+                        let mut explorer_generation = refresh_native_taskbar
+                            .as_ref()
+                            .map_or(0, |native| native.explorer_generation());
+                        let mut reregister_appbars = false;
                         let count = refresh_taskbars.borrow().len();
                         let mut last_monitor_geometries = vec![None::<TaskbarPhysicalGeometry>; count];
                         let mut applied_taskbar_visibility = vec![None::<(bool, Option<FullscreenMonitor>)>; count];
@@ -7660,7 +7820,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                             // Preview mode has no global keyboard hook. Allow the
                             // idle preview to wait longer, while window and provider
                             // changes can wake either mode before its fallback check.
-                            let fast_refresh = shell
+                            let fast_refresh = owns_session
                                 || active_animations
                                 || refresh_settings.borrow().taskbar.auto_hide;
                             let fallback = Duration::from_millis(if fast_refresh { 50 } else { 250 });
@@ -7782,6 +7942,21 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                 task_windows.invalidate(now);
                                 next_monitor_refresh = now;
                             }
+                            if let Some(native) = refresh_native_taskbar.as_ref()
+                                && explorer_generation != native.explorer_generation()
+                            {
+                                explorer_generation = native.explorer_generation();
+                                // Appbar registrations belong to the Explorer process that ended.
+                                for lease in refresh_taskbar_leases.borrow_mut().iter_mut() {
+                                    if lease.appbar_registered() {
+                                        let _ = lease.remove_appbar();
+                                        reregister_appbars = true;
+                                    }
+                                }
+                                last_monitor_geometries.fill(None);
+                                next_monitor_refresh = now;
+                                trace_action("taskbar:explorer-replaced");
+                            }
                             let mut layout_changed = false;
                             let refreshed_geometries = if now >= next_monitor_refresh {
                                 next_monitor_refresh = now + TASKBAR_MONITOR_RECONCILE_INTERVAL;
@@ -7801,6 +7976,22 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                             ));
                                         }
                                         let monitors = admitted_taskbar_monitors(snapshot.monitors, all_monitors);
+                                        if beside_explorer
+                                            && let Some(primary) = primary_taskbar_monitor(&monitors)
+                                        {
+                                            let geometry = taskbar_physical_geometry_at(
+                                                primary,
+                                                true,
+                                                refresh_settings.borrow().taskbar.rows,
+                                                edge,
+                                            );
+                                            place_compatibility_taskbar(
+                                                geometry.left,
+                                                geometry.top,
+                                                geometry.width,
+                                                geometry.height,
+                                            );
+                                        }
                                         let alt_tab_display_changed =
                                             primary_taskbar_monitor(&task_monitors) != primary_taskbar_monitor(&monitors);
                                         layout_changed = task_monitors != monitors;
@@ -7934,7 +8125,7 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     inputs.2,
                                     &mut icons,
                                     inputs.3,
-                                    shell.then_some(&refresh_minimized_window_shelf),
+                                    owns_session.then_some(&refresh_minimized_window_shelf),
                                     routing.as_ref(),
                                     |hwnd| task_windows.monitor_name(hwnd).map(str::to_owned),
                                 );
@@ -8165,6 +8356,17 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                                 report_error("shell-hotkey:screen-snip-worker", error);
                                             }
                                         }
+                                        ShellHotkeyAction::ActivateTaskbarItem => {
+                                            let primary = primary_taskbar_monitor(&task_monitors)
+                                                .map(|monitor| monitor.device_name.as_str());
+                                            let item = refresh_shell_hotkeys
+                                                .as_ref()
+                                                .as_ref()
+                                                .map_or(0, |hotkeys| hotkeys.taskbar_item());
+                                            if invoke_taskbar_item(app, &taskbars, primary, &tasks, item) {
+                                                trace_action("shell-hotkey:taskbar-item");
+                                            }
+                                        }
                                         ShellHotkeyAction::OpenTaskView => {
                                             let primary = primary_taskbar_monitor(&task_monitors)
                                                 .map(|monitor| monitor.device_name.as_str());
@@ -8211,6 +8413,18 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                                     }
                                 }
                                 let mut alive = false;
+                                let reregister_appbars = std::mem::take(&mut reregister_appbars);
+                                if reregister_appbars {
+                                    for surface in taskbars.iter() {
+                                        if let Err(error) = surface.restore_appbar(
+                                            app,
+                                            &mut refresh_taskbar_leases.borrow_mut(),
+                                            &taskbar_settings,
+                                        ) {
+                                            report_error("taskbar:appbar-reregister", error);
+                                        }
+                                    }
+                                }
                                 for (index, surface) in taskbars.iter().enumerate() {
                                     let monitor_update = refreshed_geometries.get(index);
                                     if let Some(update) = monitor_update
@@ -8605,6 +8819,12 @@ pub fn run(shell: bool, duration: Option<Duration>) -> Result<(), &'static str> 
                     .detach();
             }
         });
+    if let Some(native_taskbar) = native_taskbar {
+        // The tray host must be gone before applications register with Explorer.
+        notification_client_at_exit.borrow_mut().shutdown();
+        native_taskbar.release();
+        trace_action("taskbar:windows-taskbar-released");
+    }
     terminal.borrow_mut().take().unwrap_or(Ok(()))
 }
 
@@ -9347,6 +9567,42 @@ mod live_parity_tests {
     }
 
     #[test]
+    fn taskbar_buttons_keep_their_opening_order() {
+        let window = |application: &str, identity: &str| super::OwnedTaskWindow {
+            hwnd_identity: 1,
+            process_id: 1,
+            window_identity: identity.into(),
+            application_identity: application.into(),
+            title: identity.into(),
+            visible: true,
+            tool_window: false,
+            cloaked: false,
+            owned_transient: false,
+            minimized: false,
+            foreground: false,
+        };
+        let order = |windows: Vec<super::OwnedTaskWindow>| {
+            super::group_task_windows(
+                windows, &[], false, 32, &mut super::TaskIconCache::default(), &BTreeSet::new(),
+            )
+            .into_iter()
+            .map(|task| task.stable_id)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(order(vec![window("m.exe", "m1")]), ["m1"]);
+        assert_eq!(order(vec![window("a.exe", "a1"), window("m.exe", "m1")]), ["m1", "a1"]);
+        // The Z order changes with activation and must not move the buttons.
+        assert_eq!(
+            order(vec![window("m.exe", "m2"), window("a.exe", "a1"), window("m.exe", "m1")]),
+            ["m1", "m2", "a1"]
+        );
+        order(vec![window("a.exe", "a1")]);
+        assert_eq!(order(vec![window("m.exe", "m3"), window("a.exe", "a1")]), ["a1", "m3"]);
+        let many = (0..40).map(|index| window("m.exe", &format!("w{index:02}"))).collect();
+        assert_eq!(order(many).len(), 40);
+    }
+
+    #[test]
     fn owned_shell_shelves_minimized_windows_before_grouping_and_retains_task_models() {
         let source = include_str!("surface_runtime.rs").replace("\r\n", "\n");
         let production = source.split("#[cfg(test)]").next().unwrap_or(&source);
@@ -9363,8 +9619,8 @@ mod live_parity_tests {
         for required in [
             "window.visible && !window.tool_window && !window.cloaked && !window.owned_transient",
             "minimized: group_size != 0 && windows.iter().all(|window| window.minimized)",
-            "shell.then_some(&minimized_window_shelf)",
-            "shell.then_some(&refresh_minimized_window_shelf)",
+            "owns_session.then_some(&minimized_window_shelf)",
+            "owns_session.then_some(&refresh_minimized_window_shelf)",
             "task:minimized-shelved",
             "report_error(\n            \"task:minimized-shelf\"",
             "Ok(TaskPrimaryOutcome::Minimized)",

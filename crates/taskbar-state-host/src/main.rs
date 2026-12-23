@@ -33,7 +33,9 @@ use shell_provider_protocol::{
 };
 use windows::{
     Win32::{
-        Foundation::{CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, HWND, RECT},
+        Foundation::{
+            CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, HWND, LPARAM, LRESULT, RECT, WPARAM,
+        },
         System::{
             Com::{
                 CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoInitializeEx, CoRegisterClassObject,
@@ -48,10 +50,15 @@ use windows::{
                 ITaskbarList4_Impl, STPFLAG, TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS,
                 TBPF_NORMAL, TBPF_PAUSED, TBPFLAG, THUMBBUTTON,
             },
-            WindowsAndMessaging::{GetWindowThreadProcessId, HICON, IsWindow},
+            WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetMessageW,
+                GetPropW, GetWindowThreadProcessId, HICON, IsWindow, MSG, RegisterClassW,
+                RegisterWindowMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_USER, WNDCLASSW,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+            },
         },
     },
-    core::{BOOL, Error, GUID, IUnknown, Interface, PCWSTR, Ref, Result, implement},
+    core::{BOOL, Error, GUID, IUnknown, Interface, PCWSTR, Ref, Result, implement, w},
 };
 
 const CLSID_TASKBAR_LIST: GUID = GUID::from_u128(0x56fdf344_fd6d_11d0_958a_006097c9a090);
@@ -111,6 +118,60 @@ impl HostState {
         self.windows
             .get_mut(&key)
             .ok_or_else(|| Error::from(E_FAIL))
+    }
+
+    fn set_progress_value(&mut self, hwnd: HWND, completed: u64, total: u64) -> Result<()> {
+        let window = self.window_mut(hwnd)?;
+        let kind = match window.progress.kind {
+            TaskbarProgressKind::Paused => TaskbarProgressKind::Paused,
+            TaskbarProgressKind::Error => TaskbarProgressKind::Error,
+            _ => TaskbarProgressKind::Normal,
+        };
+        let progress = TaskbarProgressState {
+            kind,
+            completed,
+            total,
+        };
+        if window.progress != progress {
+            window.progress = progress;
+            self.changed();
+        }
+        Ok(())
+    }
+
+    fn set_progress_state(&mut self, hwnd: HWND, flags: TBPFLAG) -> Result<()> {
+        let window = self.window_mut(hwnd)?;
+        window.progress = if flags == TBPF_NOPROGRESS {
+            TaskbarProgressState::none()
+        } else if flags == TBPF_INDETERMINATE {
+            TaskbarProgressState {
+                kind: TaskbarProgressKind::Indeterminate,
+                completed: 0,
+                total: 0,
+            }
+        } else {
+            let kind = if flags == TBPF_NORMAL {
+                TaskbarProgressKind::Normal
+            } else if flags == TBPF_PAUSED {
+                TaskbarProgressKind::Paused
+            } else if flags == TBPF_ERROR {
+                TaskbarProgressKind::Error
+            } else {
+                return Err(Error::from(E_INVALIDARG));
+            };
+            let (completed, total) = if window.progress.total == 0 {
+                (0, 1)
+            } else {
+                (window.progress.completed, window.progress.total)
+            };
+            TaskbarProgressState {
+                kind,
+                completed,
+                total,
+            }
+        };
+        self.changed();
+        Ok(())
     }
 
     fn changed(&mut self) {
@@ -183,56 +244,17 @@ impl ITaskbarList3_Impl for TaskbarListCompat_Impl {
         if total == 0 || completed > total {
             return Err(Error::from(E_INVALIDARG));
         }
-        let mut state = self.state.lock().map_err(|_| Error::from(E_FAIL))?;
-        let window = state.window_mut(hwnd)?;
-        let kind = match window.progress.kind {
-            TaskbarProgressKind::Paused => TaskbarProgressKind::Paused,
-            TaskbarProgressKind::Error => TaskbarProgressKind::Error,
-            _ => TaskbarProgressKind::Normal,
-        };
-        window.progress = TaskbarProgressState {
-            kind,
-            completed,
-            total,
-        };
-        state.changed();
-        Ok(())
+        self.state
+            .lock()
+            .map_err(|_| Error::from(E_FAIL))?
+            .set_progress_value(hwnd, completed, total)
     }
 
     fn SetProgressState(&self, hwnd: HWND, flags: TBPFLAG) -> Result<()> {
-        let mut state = self.state.lock().map_err(|_| Error::from(E_FAIL))?;
-        let window = state.window_mut(hwnd)?;
-        window.progress = if flags == TBPF_NOPROGRESS {
-            TaskbarProgressState::none()
-        } else if flags == TBPF_INDETERMINATE {
-            TaskbarProgressState {
-                kind: TaskbarProgressKind::Indeterminate,
-                completed: 0,
-                total: 0,
-            }
-        } else {
-            let kind = if flags == TBPF_NORMAL {
-                TaskbarProgressKind::Normal
-            } else if flags == TBPF_PAUSED {
-                TaskbarProgressKind::Paused
-            } else if flags == TBPF_ERROR {
-                TaskbarProgressKind::Error
-            } else {
-                return Err(Error::from(E_INVALIDARG));
-            };
-            let (completed, total) = if window.progress.total == 0 {
-                (0, 1)
-            } else {
-                (window.progress.completed, window.progress.total)
-            };
-            TaskbarProgressState {
-                kind,
-                completed,
-                total,
-            }
-        };
-        state.changed();
-        Ok(())
+        self.state
+            .lock()
+            .map_err(|_| Error::from(E_FAIL))?
+            .set_progress_state(hwnd, flags)
     }
 
     fn RegisterTab(&self, _tab: HWND, _mdi: HWND) -> Result<()> {
@@ -314,6 +336,134 @@ impl IClassFactory_Impl for TaskbarClassFactory_Impl {
     }
 }
 
+/// `ITaskbarList` runs inside each application. Its calls arrive as private
+/// messages at the window named by the first tray window's `TaskbandHWND`.
+const BAND_SET_PROGRESS_VALUE: u32 = WM_USER + 64;
+const BAND_SET_PROGRESS_STATE: u32 = WM_USER + 65;
+const BAND_LAST_MESSAGE: u32 = WM_USER + 127;
+/// The in-process object scales completed / total to this range.
+const BAND_PROGRESS_TOTAL: u64 = 65_534;
+
+thread_local! {
+    static BAND_STATE: std::cell::RefCell<Option<Arc<Mutex<HostState>>>> =
+        const { std::cell::RefCell::new(None) };
+    static SHELL_HOOK_MESSAGE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn explorer_task_band() -> Option<HWND> {
+    let mut previous = None;
+    for _ in 0..16 {
+        // SAFETY: static class name; the previous HWND is only an enumeration cursor.
+        let tray = unsafe {
+            FindWindowExW(None, previous, w!("Shell_TrayWnd"), PCWSTR::null())
+        }
+        .ok()
+        .filter(|tray| !tray.0.is_null())?;
+        // SAFETY: read-only property queries.
+        unsafe {
+            if GetPropW(tray, w!("SuperDesktop.TrayHost")).is_invalid() {
+                let band = GetPropW(tray, w!("TaskbandHWND"));
+                return (!band.is_invalid()).then_some(HWND(band.0));
+            }
+        }
+        previous = Some(tray);
+    }
+    None
+}
+
+fn apply_band_message(state: &mut HostState, message: u32, wparam: WPARAM, lparam: LPARAM) {
+    let hwnd = HWND(wparam.0 as *mut c_void);
+    let _ = match message {
+        BAND_SET_PROGRESS_VALUE => state.set_progress_value(
+            hwnd,
+            (lparam.0 as u32 as u64).min(BAND_PROGRESS_TOTAL),
+            BAND_PROGRESS_TOTAL,
+        ),
+        BAND_SET_PROGRESS_STATE => state.set_progress_state(hwnd, TBPFLAG(lparam.0 as i32)),
+        _ => Ok(()),
+    };
+}
+
+unsafe extern "system" fn task_band_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if !(WM_USER..=BAND_LAST_MESSAGE).contains(&message) && message != SHELL_HOOK_MESSAGE.get() {
+        // SAFETY: forwards the original message unchanged.
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    std::panic::catch_unwind(|| {
+        BAND_STATE.with(|slot| {
+            if let Some(state) = slot.borrow().as_ref()
+                && let Ok(mut state) = state.lock()
+            {
+                apply_band_message(&mut state, message, wparam, lparam);
+            }
+        });
+        // Explorer keeps receiving the same updates for its own hidden taskbar.
+        let mut result = 0;
+        if let Some(band) = explorer_task_band() {
+            // SAFETY: these private messages carry only scalar values and handles.
+            unsafe {
+                SendMessageTimeoutW(
+                    band,
+                    message,
+                    wparam,
+                    lparam,
+                    SMTO_ABORTIFHUNG,
+                    1_000,
+                    Some(&mut result),
+                );
+            }
+        }
+        LRESULT(result as isize)
+    })
+    .unwrap_or(LRESULT(0))
+}
+
+/// The window lives until the process exits.
+fn start_task_band(state: Arc<Mutex<HostState>>) {
+    let _ = std::thread::Builder::new()
+        .name("superdesktop-task-band".into())
+        .spawn(move || {
+            BAND_STATE.set(Some(state));
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(task_band_proc),
+                lpszClassName: w!("SuperDesktop.TaskBand"),
+                ..WNDCLASSW::default()
+            };
+            // SAFETY: static names and procedure; the window belongs to this thread.
+            unsafe {
+                SHELL_HOOK_MESSAGE.set(RegisterWindowMessageW(w!("SHELLHOOK")));
+                if RegisterClassW(&class) == 0
+                    || CreateWindowExW(
+                        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                        class.lpszClassName,
+                        PCWSTR::null(),
+                        WS_POPUP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .is_err()
+                {
+                    return;
+                }
+                let mut message = MSG::default();
+                while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                    DispatchMessageW(&message);
+                }
+            }
+        });
+}
+
 fn write_response(output: &mut impl Write, response: &TaskbarStateHostResponse) -> io::Result<()> {
     serde_json::to_writer(&mut *output, response)?;
     output.write_all(b"\n")?;
@@ -375,6 +525,7 @@ fn run() -> Result<()> {
     // SAFETY: initializes COM once for this process before creating COM objects.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
     let state = Arc::new(Mutex::new(HostState::new()));
+    start_task_band(Arc::clone(&state));
     let factory: IClassFactory = TaskbarClassFactory {
         state: Arc::clone(&state),
     }
@@ -439,6 +590,33 @@ pub(super) fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_band_messages_update_progress_for_a_live_window() {
+        // SAFETY: read-only query of the current desktop window list.
+        let window = unsafe { FindWindowExW(None, None, PCWSTR::null(), PCWSTR::null()) };
+        let Ok(window) = window else { return };
+        if validate_window(window).is_err() {
+            return;
+        }
+        let mut state = HostState::new();
+        let target = WPARAM(window.0 as usize);
+        apply_band_message(&mut state, BAND_SET_PROGRESS_VALUE, target, LPARAM(32_767));
+        let progress = state.snapshot().windows[0].progress.clone();
+        assert_eq!(progress.kind, TaskbarProgressKind::Normal);
+        assert_eq!((progress.completed, progress.total), (32_767, BAND_PROGRESS_TOTAL));
+        apply_band_message(
+            &mut state,
+            BAND_SET_PROGRESS_STATE,
+            target,
+            LPARAM(TBPF_ERROR.0 as isize),
+        );
+        assert_eq!(state.snapshot().windows[0].progress.kind, TaskbarProgressKind::Error);
+        apply_band_message(&mut state, BAND_SET_PROGRESS_STATE, target, LPARAM(0));
+        assert_eq!(state.snapshot().windows[0].progress, TaskbarProgressState::none());
+        apply_band_message(&mut state, BAND_SET_PROGRESS_VALUE, WPARAM(0), LPARAM(1));
+        assert_eq!(state.snapshot().windows.len(), 1);
+    }
 
     #[test]
     fn burst_of_mutations_keeps_one_notification_and_latest_generation() {
