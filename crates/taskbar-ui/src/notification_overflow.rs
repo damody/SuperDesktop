@@ -10,7 +10,7 @@ use shell_provider_protocol::{IconKey, NotificationEventKind};
 use explorer_i18n::Catalog;
 
 use crate::taskbar_settings::live_desktop_catalog;
-use crate::{NotificationAccessibleNode, WindowsGuiMetrics, view::taskbar_icon_image};
+use crate::{NotificationAccessibleNode, WindowsGuiMetrics, view::icon_render_image};
 
 pub type NotificationOverflowAction = Rc<dyn Fn(&IconKey, NotificationEventKind)>;
 pub type NotificationOverflowDismiss = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
@@ -117,7 +117,7 @@ impl Render for NotificationOverflowView {
                 let click_key = node.key.clone();
                 let key_context_key = node.key.clone();
                 let context_key = node.key.clone();
-                let icon = node.icon.as_ref().and_then(taskbar_icon_image);
+                let icon = node.icon.as_ref().and_then(icon_render_image);
                 div()
                     .id(node.stable_id)
                     .role(gpui::Role::Button)
@@ -154,8 +154,8 @@ impl Render for NotificationOverflowView {
                     .when_some(icon, |entry, icon| {
                         entry.child(
                             img(icon)
-                                .w(px(24.))
-                                .h(px(24.))
+                                .w(px(WindowsGuiMetrics::TRAY_ICON_EDGE))
+                                .h(px(WindowsGuiMetrics::TRAY_ICON_EDGE))
                                 .object_fit(ObjectFit::Contain),
                         )
                     })
@@ -183,7 +183,7 @@ mod tests {
             ".active(move |style|",
             ".focus_visible(move |style|",
             "DesktopAppearance::HighContrast",
-            ".w(px(24.))",
+            ".w(px(WindowsGuiMetrics::TRAY_ICON_EDGE))",
         ] {
             assert!(
                 source.contains(required),

@@ -35,7 +35,12 @@ const ICON_RENDER_CACHE_LIMIT: usize = 2_048;
 const ICON_RENDER_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const SHOW_DESKTOP_CORNER_WIDTH: f32 = 8.0;
 const CLOCK_CONTROL_WIDTH: f32 = 112.0;
-const LEGACY_CLOCK_CONTROL_WIDTH: f32 = 82.0;
+const INPUT_CONTROL_WIDTH: f32 = 28.0;
+/// Network, volume, input language, clock and the show-desktop corner.
+const SYSTEM_STATUS_WIDTH: f32 = WindowsGuiMetrics::TRAY_TARGET_WIDTH * 2.0
+    + INPUT_CONTROL_WIDTH
+    + CLOCK_CONTROL_WIDTH
+    + SHOW_DESKTOP_CORNER_WIDTH;
 
 struct IconRenderCache {
     entries: VecDeque<(u64, IconData, Arc<RenderImage>)>,
@@ -374,6 +379,18 @@ fn taskbar_search_label(catalog: Catalog) -> String {
     catalog.t("desktop-setting-search")
 }
 
+/// Windows draws a single ideograph as large as an icon and an abbreviation as text.
+fn input_language_text_size(language: &crate::ProviderState<String>) -> f32 {
+    match language {
+        crate::ProviderState::Available(value)
+            if compact_input_language(value).chars().count() == 1 =>
+        {
+            WindowsGuiMetrics::TRAY_ICON_EDGE
+        }
+        _ => 11.0,
+    }
+}
+
 fn compact_input_language(locale: &str) -> String {
     let normalized = locale.trim().replace('_', "-").to_ascii_lowercase();
     if normalized.starts_with("zh-") || normalized == "zh" {
@@ -605,7 +622,8 @@ impl Render for TaskbarView {
             .notification_area
             .accessible_nodes_at(NotificationPlacement::Visible);
         let notification_area_reserved_width = self.notification_area.visible().len() as f32
-            * WindowsGuiMetrics::STATUS_TARGET_SIZE + 32.0;
+            * WindowsGuiMetrics::TRAY_TARGET_WIDTH
+            + WindowsGuiMetrics::TRAY_TARGET_WIDTH;
         let theme = crate::desktop_appearance(window.appearance());
         let high_contrast = theme == platform_win::common::appearance::DesktopAppearance::HighContrast;
         let tokens = TaskbarChromeTokens::new(Some(theme.as_str()));
@@ -625,10 +643,7 @@ impl Render for TaskbarView {
             } else {
                 0.0
             };
-        let right_reserved = 210.0
-            + (CLOCK_CONTROL_WIDTH - LEGACY_CLOCK_CONTROL_WIDTH)
-            + notification_area_reserved_width
-            + SHOW_DESKTOP_CORNER_WIDTH;
+        let right_reserved = SYSTEM_STATUS_WIDTH + notification_area_reserved_width;
         let adaptive_task_slots = self.tasks.len();
         let adaptive_task_width = adaptive_labeled_task_width(
             window.bounds().size.width.as_f32(),
@@ -725,7 +740,7 @@ impl Render for TaskbarView {
                     .aria_label(catalog.t("desktop-notification-area"))
                     .h(bar_height)
                     .absolute()
-                    .right(px(210.))
+                    .right(px(SYSTEM_STATUS_WIDTH))
                     .flex()
                     .items_center()
                     .children(visible_notifications.map(|node| {
@@ -734,7 +749,7 @@ impl Render for TaskbarView {
                         let key = node.key.clone();
                         let context_key = node.key.clone();
                         let tooltip = node.name.clone();
-                        let icon = node.icon.as_ref().and_then(taskbar_icon_image);
+                        let icon = node.icon.as_ref().and_then(icon_render_image);
                         let has_native_icon = icon.is_some();
                         div()
                             .id(node.stable_id)
@@ -745,7 +760,7 @@ impl Render for TaskbarView {
                                 cx.new(|_| NotificationTooltip { text }).into()
                             })
                             .tab_index(0)
-                            .w(px(36.))
+                            .w(px(WindowsGuiMetrics::TRAY_TARGET_WIDTH))
                             .h(px(36.))
                             .rounded_md()
                             .flex()
@@ -774,8 +789,8 @@ impl Render for TaskbarView {
                             .when_some(icon, |element, image| {
                                 element.child(
                                     img(image)
-                                        .w(px(WindowsGuiMetrics::TASK_ICON_EDGE))
-                                        .h(px(WindowsGuiMetrics::TASK_ICON_EDGE))
+                                        .w(px(WindowsGuiMetrics::TRAY_ICON_EDGE))
+                                        .h(px(WindowsGuiMetrics::TRAY_ICON_EDGE))
                                         .object_fit(ObjectFit::Contain),
                                 )
                             })
@@ -787,7 +802,7 @@ impl Render for TaskbarView {
                                 .role(gpui::Role::Button)
                                 .aria_label(catalog.t("desktop-show-all-tray-icons"))
                                 .tab_index(0)
-                                .w(px(32.))
+                                .w(px(WindowsGuiMetrics::TRAY_TARGET_WIDTH))
                                 .h(px(36.))
                                 .flex()
                                 .items_center()
@@ -806,8 +821,8 @@ impl Render for TaskbarView {
                                 }))
                                 .child(
                                     symbol("taskbar/chevron-up.svg")
-                                        .w(px(WindowsGuiMetrics::TASK_ICON_EDGE))
-                                        .h(px(WindowsGuiMetrics::TASK_ICON_EDGE))
+                                        .w(px(WindowsGuiMetrics::TRAY_ICON_EDGE))
+                                        .h(px(WindowsGuiMetrics::TRAY_ICON_EDGE))
                                         .text_color(rgb(tokens.text)),
                                 )
                                 .child("⌃"),
@@ -832,7 +847,7 @@ impl Render for TaskbarView {
                                 .children(overflow_notifications.map(|node| {
                                     let callback = notification_callback.clone();
                                     let key = node.key.clone();
-                                    let icon = node.icon.as_ref().and_then(taskbar_icon_image);
+                                    let icon = node.icon.as_ref().and_then(icon_render_image);
                                     let has_native_icon = icon.is_some();
                                     div()
                                         .id(node.stable_id)
@@ -852,8 +867,8 @@ impl Render for TaskbarView {
                                         .when_some(icon, |element, image| {
                                             element.child(
                                                 img(image)
-                                                    .w(px(WindowsGuiMetrics::TASK_ICON_EDGE))
-                                                    .h(px(WindowsGuiMetrics::TASK_ICON_EDGE))
+                                                    .w(px(WindowsGuiMetrics::TRAY_ICON_EDGE))
+                                                    .h(px(WindowsGuiMetrics::TRAY_ICON_EDGE))
                                                     .object_fit(ObjectFit::Contain),
                                             )
                                         })
@@ -888,8 +903,8 @@ impl Render for TaskbarView {
                     })
                     .child(
                         symbol("taskbar/windows-start.svg")
-                            .w(px(WindowsGuiMetrics::TASK_ICON_EDGE))
-                            .h(px(WindowsGuiMetrics::TASK_ICON_EDGE))
+                            .w(px(WindowsGuiMetrics::TRAY_ICON_EDGE))
+                            .h(px(WindowsGuiMetrics::TRAY_ICON_EDGE))
                             .text_color(start_color),
                     ),
             )
@@ -926,8 +941,8 @@ impl Render for TaskbarView {
                         })
                         .child(
                             symbol("taskbar/search.svg")
-                                .w(px(WindowsGuiMetrics::TASK_ICON_EDGE))
-                                .h(px(WindowsGuiMetrics::TASK_ICON_EDGE))
+                                .w(px(WindowsGuiMetrics::TRAY_ICON_EDGE))
+                                .h(px(WindowsGuiMetrics::TRAY_ICON_EDGE))
                                 .flex_none()
                                 .text_color(rgb(tokens.text)),
                         )
@@ -959,8 +974,8 @@ impl Render for TaskbarView {
                     })
                     .child(
                         symbol("taskbar/task-view.svg")
-                            .w(px(WindowsGuiMetrics::TASK_ICON_EDGE))
-                            .h(px(WindowsGuiMetrics::TASK_ICON_EDGE))
+                            .w(px(WindowsGuiMetrics::TRAY_ICON_EDGE))
+                            .h(px(WindowsGuiMetrics::TRAY_ICON_EDGE))
                             .text_color(rgb(tokens.text)),
                     ),
             ))
@@ -1243,10 +1258,9 @@ impl Render for TaskbarView {
                     .id("system-status-region")
                     .role(gpui::Role::Group)
                     .aria_label(catalog.t("desktop-system-status"))
-                    .w(px(210.))
+                    .w(px(SYSTEM_STATUS_WIDTH))
                     .h(bar_height)
                     .flex_none()
-                    .pl_1()
                     .relative()
                     .flex()
                     .items_center()
@@ -1264,7 +1278,7 @@ impl Render for TaskbarView {
                                 }
                             })
                             .tab_index(0)
-                            .w(px(36.))
+                            .w(px(WindowsGuiMetrics::TRAY_TARGET_WIDTH))
                             .h(px(36.))
                             .flex()
                             .items_center()
@@ -1288,8 +1302,8 @@ impl Render for TaskbarView {
                             }))
                             .child(
                                 symbol("taskbar/network-status.svg")
-                                    .w(px(WindowsGuiMetrics::TASK_ICON_EDGE))
-                                    .h(px(WindowsGuiMetrics::TASK_ICON_EDGE))
+                                    .w(px(WindowsGuiMetrics::TRAY_ICON_EDGE))
+                                    .h(px(WindowsGuiMetrics::TRAY_ICON_EDGE))
                                     .text_color(rgb(tokens.text)),
                             )
                             .child(match &self.status.core.network {
@@ -1319,7 +1333,7 @@ impl Render for TaskbarView {
                                 _ => catalog.t("desktop-volume-unavailable"),
                             })
                             .tab_index(0)
-                            .w(px(36.))
+                            .w(px(WindowsGuiMetrics::TRAY_TARGET_WIDTH))
                             .h(px(36.))
                             .flex()
                             .items_center()
@@ -1352,8 +1366,8 @@ impl Render for TaskbarView {
                             })
                             .child(
                                 symbol("taskbar/volume-status.svg")
-                                    .w(px(WindowsGuiMetrics::TASK_ICON_EDGE))
-                                    .h(px(WindowsGuiMetrics::TASK_ICON_EDGE))
+                                    .w(px(WindowsGuiMetrics::TRAY_ICON_EDGE))
+                                    .h(px(WindowsGuiMetrics::TRAY_ICON_EDGE))
                                     .text_color(rgb(tokens.text)),
                             )
                             .child(match (&self.status.core.volume, &self.status.core.muted) {
@@ -1387,12 +1401,12 @@ impl Render for TaskbarView {
                                 }
                             })
                             .tab_index(0)
-                            .w(px(44.))
+                            .w(px(INPUT_CONTROL_WIDTH))
                             .h(px(36.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(12.))
+                            .text_size(px(input_language_text_size(&self.status.core.input_language)))
                             .cursor_pointer()
                             .hover(move |style| style.bg(rgb(tokens.hover)))
                             .active(move |style| style.bg(rgb(tokens.pressed)))
@@ -1815,7 +1829,7 @@ mod tests {
             ".text_center()",
             ".whitespace_nowrap()",
             "clock_accessible_label(&self.status, taskbar_rows)",
-            "CLOCK_CONTROL_WIDTH - LEGACY_CLOCK_CONTROL_WIDTH",
+            "+ CLOCK_CONTROL_WIDTH",
         ] {
             assert!(
                 source.contains(required),
@@ -1936,7 +1950,7 @@ mod tests {
             ".hover(move |style|",
             ".active(move |style|",
             ".focus_visible(move |style|",
-            ".w(px(210.))",
+            ".w(px(SYSTEM_STATUS_WIDTH))",
             "notification_area_reserved_width",
             ".pr(px(notification_area_reserved_width))",
             "compact_input_language(value)",

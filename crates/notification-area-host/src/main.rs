@@ -40,8 +40,9 @@ fn main() -> io::Result<()> {
             && let Ok(mut queue) = queue.lock()
         {
             while let Some(ingress) = queue.pop() {
+                let request = format!("message={} flags={:#x}", ingress.message, ingress.input.flags);
                 let terminal = registry.apply_ingress(ingress);
-                trace_compatibility(&format!("terminal={terminal:?}"));
+                trace_compatibility(&format!("{request} terminal={terminal:?}"));
             }
         }
         let frame = frame?;

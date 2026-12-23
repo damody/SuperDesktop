@@ -6,8 +6,12 @@ pub struct WindowsGuiMetrics;
 impl WindowsGuiMetrics {
     pub const TASKBAR_ROW_HEIGHT: f32 = 40.0;
     pub const TASK_ICON_EDGE: f32 = 24.0;
+    /// Start, search, task view and every icon beside the clock, as on the
+    /// Windows taskbar.
+    pub const TRAY_ICON_EDGE: f32 = 16.0;
+    /// Distance between two icons beside the clock.
+    pub const TRAY_TARGET_WIDTH: f32 = 24.0;
     pub const PRIMARY_TARGET_WIDTH: f32 = 44.0;
-    pub const STATUS_TARGET_SIZE: f32 = 36.0;
     pub const POPUP_GAP: f32 = 8.0;
     pub const POPUP_EDGE_MARGIN: f32 = 8.0;
 

@@ -7,8 +7,8 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, RPC_E_CHANGED_MODE, WPARAM},
         Graphics::Gdi::{
-            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
-            DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, HBITMAP, HDC, HGDIOBJ, SelectObject,
+            BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetObjectW, HBITMAP, HDC, HGDIOBJ, SelectObject,
         },
         Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
         System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
@@ -18,7 +18,7 @@ use windows::{
                 SHGetFileInfoW,
             },
             WindowsAndMessaging::{
-                DI_NORMAL, DestroyIcon, DrawIconEx, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW,
+                DI_NORMAL, DestroyIcon, DrawIconEx, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetIconInfo, ICONINFO,
                 HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, PrivateExtractIconsW, SMTO_ABORTIFHUNG,
                 SendMessageTimeoutW, WM_GETICON,
             },
@@ -441,6 +441,31 @@ pub fn borrowed_hicon_rgba(icon_identity: isize, edge: u32) -> Option<IconData> 
         return None;
     }
     icon_to_rgba(HICON(icon_identity as *mut c_void), edge)
+}
+
+/// Edge in which the application supplied the icon, so that it is scaled only once.
+pub(super) fn hicon_edge(icon_identity: isize) -> Option<u32> {
+    let mut info = ICONINFO::default();
+    let mut shape = BITMAP::default();
+    // SAFETY: both bitmaps from GetIconInfo belong to this call. The output
+    // matches the requested structure.
+    unsafe {
+        GetIconInfo(HICON(icon_identity as *mut c_void), &mut info).ok()?;
+        if !info.hbmColor.is_invalid() {
+            GetObjectW(
+                HGDIOBJ(info.hbmColor.0),
+                size_of::<BITMAP>() as i32,
+                Some((&raw mut shape).cast()),
+            );
+            let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
+        }
+        if !info.hbmMask.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
+        }
+    }
+    u32::try_from(shape.bmWidth.max(shape.bmHeight))
+        .ok()
+        .filter(|edge| *edge > 0)
 }
 
 /// Serializes tests that create or count GDI objects of the whole process.

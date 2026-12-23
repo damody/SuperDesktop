@@ -23,12 +23,16 @@ use std::{
 };
 
 use windows::Win32::{
-    Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, RECT, WPARAM},
+    Foundation::{
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, HWND, LPARAM, RECT,
+        WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM,
+    },
     System::{
         Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW},
         SystemInformation::GetWindowsDirectoryW,
         Threading::{
-            GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            CreateEventW, CreateMutexW, GetCurrentThreadId, OpenEventW, OpenProcess, ReleaseMutex,
+            SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
             QueryFullProcessImageNameW,
         },
     },
@@ -54,6 +58,66 @@ const RUN_VALUE: PCWSTR = w!("SuperDesktop");
 const STATE_FILE: &str = "native-taskbar-state.txt";
 const RESTORE_ATTEMPTS: u32 = 20;
 const RECHECK_MS: u32 = 1_000;
+/// Exists while a taskbar-mode run keeps the Windows taskbar hidden.
+const OWNER_NAME: &str = "Local\\SuperDesktop.NativeTaskbar.Owner";
+/// Held while the taskbar mode is saved or restored.
+const CHANGE_NAME: &str = "Local\\SuperDesktop.NativeTaskbar.Change";
+const CHANGE_WAIT_MS: u32 = 10_000;
+
+/// Marks a running owner. Windows removes the mark when its process ends.
+struct OwnerMark(HANDLE);
+
+impl OwnerMark {
+    fn create(name: &str) -> Option<Self> {
+        // SAFETY: zero-terminated name; the handle belongs to the returned value.
+        unsafe { CreateEventW(None, true, false, PCWSTR(wide(name).as_ptr())) }
+            .ok()
+            .map(Self)
+    }
+
+    fn exists(name: &str) -> bool {
+        // SAFETY: as above; the opened handle is closed when the value is dropped.
+        unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(wide(name).as_ptr())) }
+            .map(Self)
+            .is_ok()
+    }
+}
+
+impl Drop for OwnerMark {
+    fn drop(&mut self) {
+        // SAFETY: this value owns the handle.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// A guardian can still restore the previous run while a new one starts.
+struct ChangeLock(HANDLE);
+
+impl ChangeLock {
+    fn acquire(name: &str, wait_ms: u32) -> Option<Self> {
+        // SAFETY: zero-terminated name; the handle is closed below or on drop. An
+        // abandoned mutex also belongs to this thread.
+        unsafe {
+            let mutex = CreateMutexW(None, false, PCWSTR(wide(name).as_ptr())).ok()?;
+            let result = WaitForSingleObject(mutex, wait_ms);
+            if result == WAIT_OBJECT_0 || result == WAIT_ABANDONED {
+                return Some(Self(mutex));
+            }
+            let _ = CloseHandle(mutex);
+        }
+        None
+    }
+}
+
+impl Drop for ChangeLock {
+    fn drop(&mut self) {
+        // SAFETY: the current thread acquired this mutex.
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
@@ -254,6 +318,11 @@ fn hide_visible(explorer: &ExplorerProcesses) -> bool {
 /// Shows Explorer's taskbars with the user's saved mode. Safe to repeat, and a
 /// no-op when no taskbar-mode run left a record.
 pub fn restore_native_taskbar() -> bool {
+    let _change = ChangeLock::acquire(CHANGE_NAME, CHANGE_WAIT_MS);
+    if OwnerMark::exists(OWNER_NAME) {
+        // A newer run already uses the saved mode and restores it when it ends.
+        return false;
+    }
     let Some(path) = state_path() else {
         return false;
     };
@@ -396,6 +465,7 @@ pub struct NativeTaskbarLease {
     stopped: Arc<AtomicBool>,
     thread_id: u32,
     worker: RefCell<Option<JoinHandle<()>>>,
+    owner: RefCell<Option<OwnerMark>>,
 }
 
 impl NativeTaskbarLease {
@@ -403,7 +473,11 @@ impl NativeTaskbarLease {
     pub fn acquire(wake: impl Fn() + Send + 'static) -> Result<Self, &'static str> {
         let explorer = ExplorerProcesses::default();
         let primary = primary_taskbar_with(&explorer).ok_or("native-taskbar-not-found")?;
+        let change = ChangeLock::acquire(CHANGE_NAME, CHANGE_WAIT_MS)
+            .ok_or("native-taskbar-restore-pending")?;
+        let owner = OwnerMark::create(OWNER_NAME).ok_or("native-taskbar-owner")?;
         remember_state(primary)?;
+        drop(change);
         let generation = Arc::new(AtomicU32::new(0));
         let stopped = Arc::new(AtomicBool::new(false));
         let (ready, started) = mpsc::sync_channel(1);
@@ -421,6 +495,7 @@ impl NativeTaskbarLease {
             stopped,
             thread_id,
             worker: RefCell::new(Some(worker)),
+            owner: RefCell::new(Some(owner)),
         };
         // Auto-hide makes Explorer release its own strip of the work area.
         write_state(primary, ABS_AUTOHIDE);
@@ -437,6 +512,7 @@ impl NativeTaskbarLease {
         // SAFETY: this only wakes the watcher thread owned by this lease.
         let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
         let _ = worker.join();
+        self.owner.borrow_mut().take();
         restore_native_taskbar();
     }
 
@@ -516,6 +592,33 @@ pub fn unregister_taskbar_startup() -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_waits_for_a_change_and_sees_only_a_running_owner() {
+        let name = |part: &str| format!("Local\\SuperDesktop.Test.{}.{part}", std::process::id());
+        let (owner, change) = (name("Owner"), name("Change"));
+        assert!(!OwnerMark::exists(&owner));
+        let first = OwnerMark::create(&owner).unwrap();
+        let second = OwnerMark::create(&owner).unwrap();
+        drop(first);
+        assert!(OwnerMark::exists(&owner));
+        drop(second);
+        assert!(!OwnerMark::exists(&owner));
+
+        let held = ChangeLock::acquire(&change, 0).unwrap();
+        let other = change.clone();
+        assert!(
+            std::thread::spawn(move || ChangeLock::acquire(&other, 0).is_none())
+                .join()
+                .unwrap()
+        );
+        drop(held);
+        assert!(
+            std::thread::spawn(move || ChangeLock::acquire(&change, 0).is_some())
+                .join()
+                .unwrap()
+        );
+    }
 
     #[test]
     fn saved_state_accepts_only_documented_taskbar_modes() {

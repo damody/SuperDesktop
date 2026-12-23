@@ -369,6 +369,8 @@ pub fn deliver_callback(
 }
 
 /// SNI items re-register on their own when a watcher appears.
+pub fn request_icon_registration(_process_id: u32) {}
+
 pub fn broadcast_taskbar_created() -> Result<u32, &'static str> {
     Ok(0)
 }

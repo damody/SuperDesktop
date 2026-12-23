@@ -116,6 +116,12 @@ const APPBAR_COPYDATA: usize = 0;
 const ICON_RECT_COPYDATA: usize = 3;
 const EXPLORER_REPLY_MS: u32 = 1_000;
 const EXPLORER_RECHECK_MS: u32 = 1_000;
+/// Applications register all their icons right after the announcement, so the
+/// window order is checked more often at that time.
+const REGISTRATION_RECHECK_MS: u32 = 50;
+const REGISTRATION_PERIOD: std::time::Duration = std::time::Duration::from_secs(5);
+/// Limits how often applications are asked to register again.
+const MAX_REANNOUNCEMENTS: u8 = 3;
 
 /// Volume, network and power icons that Explorer registers for its own taskbar.
 /// The owned taskbar already presents the same status.
@@ -547,6 +553,8 @@ fn run_beside_explorer(
     )));
     let mut next_check = std::time::Instant::now();
     let mut announcer = TaskButtonAnnouncer::default();
+    let mut registration_ends = std::time::Instant::now() + REGISTRATION_PERIOD;
+    let mut reannouncements = 0;
     while accepting.load(Ordering::Acquire) {
         let handles = explorer.as_ref().map(|process| process.0);
         // SAFETY: the optional process handle stays owned during the wait, and
@@ -555,7 +563,11 @@ fn run_beside_explorer(
             let result = MsgWaitForMultipleObjects(
                 handles.as_ref().map(std::slice::from_ref),
                 false,
-                EXPLORER_RECHECK_MS,
+                if registration_ends > std::time::Instant::now() {
+                    REGISTRATION_RECHECK_MS
+                } else {
+                    EXPLORER_RECHECK_MS
+                },
                 QS_ALLINPUT,
             );
             if handles.is_some() && result == WAIT_OBJECT_0 {
@@ -573,6 +585,19 @@ fn run_beside_explorer(
                 DispatchMessageW(&message);
             }
         }
+        if let Some(window) = window
+            // SAFETY: read-only lookup of the first tray window.
+            && unsafe { FindWindowW(PCWSTR(COMPATIBILITY_CLASS.as_ptr()), PCWSTR::null()) }
+                .is_ok_and(|first| first != window)
+        {
+            // Icons registered since the last check went only to Explorer.
+            raise_tray_window(window);
+            if reannouncements < MAX_REANNOUNCEMENTS {
+                reannouncements += 1;
+                registration_ends = std::time::Instant::now() + REGISTRATION_PERIOD;
+                let _ = broadcast_taskbar_created();
+            }
+        }
         if std::time::Instant::now() < next_check {
             continue;
         }
@@ -581,17 +606,7 @@ fn run_beside_explorer(
         if let Some(window) = window {
             // Explorer raises its own window from time to time. Applications must
             // keep finding this one first.
-            let _ = unsafe {
-                SetWindowPos(
-                    window,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                )
-            };
+            raise_tray_window(window);
             publish_task_band(window);
             announcer.update(true);
             continue;
@@ -600,6 +615,8 @@ fn run_beside_explorer(
         if present && explorer_seen {
             explorer = ExplorerProcess::open();
             window = create_beside_explorer(queue, accepting).ok();
+            registration_ends = std::time::Instant::now() + REGISTRATION_PERIOD;
+            reannouncements = 0;
             let _ = broadcast_taskbar_created();
         }
         explorer_seen = present;
@@ -609,6 +626,45 @@ fn run_beside_explorer(
         let _ = unsafe { DestroyWindow(window) };
     }
     let _ = unsafe { UnregisterClassW(PCWSTR(COMPATIBILITY_CLASS.as_ptr()), None) };
+}
+
+fn raise_tray_window(window: HWND) {
+    // SAFETY: changes only the order of the window owned by this thread.
+    let _ = unsafe {
+        SetWindowPos(
+            window,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+}
+
+/// Asks one application to register its notification icons again.
+pub fn request_icon_registration(process_id: u32) {
+    unsafe extern "system" fn announce(hwnd: HWND, request: LPARAM) -> BOOL {
+        // SAFETY: `request` is borrowed by the caller; the message has no data.
+        unsafe {
+            let (process_id, message) = *(request.0 as *const (u32, u32));
+            let mut owner = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut owner));
+            if owner == process_id {
+                let _ = SendNotifyMessageW(hwnd, message, WPARAM(0), LPARAM(0));
+            }
+        }
+        BOOL(1)
+    }
+    if process_id == 0 {
+        return;
+    }
+    // SAFETY: the callback only reads the request during this call.
+    unsafe {
+        let request = (process_id, RegisterWindowMessageW(w!("TaskbarCreated")));
+        let _ = EnumWindows(Some(announce), LPARAM(&raw const request as isize));
+    }
 }
 
 fn forward_to_explorer(message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1066,10 +1122,15 @@ fn visibility_fields(flags: u32, state: u32, mask: u32) -> (u32, bool) {
     }
 }
 
+fn tray_icon_pixels(icon: isize) -> Option<IconData> {
+    let edge = super::icon::hicon_edge(icon).unwrap_or(ICON_EDGE);
+    super::icon::borrowed_hicon_rgba(icon, edge.clamp(16, 64))
+}
+
 /// The sender may destroy its icon as soon as this call returns.
 fn capture_pixels(flags: u32, icon: isize) -> Option<IconData> {
     (flags & NIF_ICON.0 != 0 && icon != 0)
-        .then(|| super::icon::borrowed_hicon_rgba(icon, ICON_EDGE))
+        .then(|| tray_icon_pixels(icon))
         .flatten()
 }
 
@@ -1242,7 +1303,7 @@ pub fn copy_notify_icon(
     let pixels = if input.flags & NIF_ICON.0 != 0 && input.borrowed_hicon != 0 {
         Some(match &input.captured_pixels {
             Some(pixels) => pixels.clone(),
-            None => super::icon::borrowed_hicon_rgba(input.borrowed_hicon, ICON_EDGE)
+            None => tray_icon_pixels(input.borrowed_hicon)
                 .ok_or("notify-icon-copy-failed")?,
         })
     } else {

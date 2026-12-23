@@ -8767,6 +8767,16 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                                             } else if task_visual_changed || settings_changed {
                                                 cx.notify();
                                             }
+                                            // A taskbar can open after the only snapshot arrived, and the
+                                            // host then reports no further change.
+                                            if pending_notification.is_none()
+                                                && !view.notification_area.provider_available()
+                                                && let Some(snapshot) = refresh_notification_snapshot.borrow().as_ref()
+                                                && view.notification_area.apply_snapshot(snapshot.clone(), 5)
+                                            {
+                                                trace_action("notification:snapshot-restored");
+                                                cx.notify();
+                                            }
                                             if let Some(update) = &pending_notification {
                                                 let changed = match update {
                                                     NotificationRefresh::Snapshot { snapshot, replace_host } => {

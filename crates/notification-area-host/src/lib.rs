@@ -25,6 +25,9 @@ pub const MAX_CALLBACK_AGE_MS: u64 = 5_000;
 const WINDOWS_NOTIFICATION_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 const WINDOWS_NOTIFICATION_SYNCHRONIZED_RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
 
+const REGISTRATION_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+const MAX_RECOVERED_PROCESSES: usize = 256;
+
 pub struct NativeCompatibilityRegistry {
     pub registry: NotificationRegistry,
     host_generation: u64,
@@ -34,6 +37,8 @@ pub struct NativeCompatibilityRegistry {
     last_windows_reconcile: Option<Instant>,
     windows_events_enabled: bool,
     balloons_delegated: bool,
+    started_at: std::time::Instant,
+    recovered_processes: std::collections::BTreeSet<u32>,
 }
 
 impl Default for NativeCompatibilityRegistry {
@@ -48,6 +53,8 @@ impl Default for NativeCompatibilityRegistry {
             windows_events: None,
             last_windows_reconcile: None,
             balloons_delegated: false,
+            started_at: std::time::Instant::now(),
+            recovered_processes: std::collections::BTreeSet::new(),
             windows_events_enabled: false,
         }
     }
@@ -390,6 +397,9 @@ impl NativeCompatibilityRegistry {
             client_id: client_id.clone(),
             icon_id: stable_icon_id(&identity),
         };
+        if ingress.message == 1 && !self.native.contains_key(&key) {
+            self.recover_missed_registration(ingress.input.process_id);
+        }
         let terminal = match ingress.message {
             0 | 1 => {
                 let icon = match platform_win::common::notify_icon_compat::copy_notify_icon(
@@ -471,6 +481,18 @@ impl NativeCompatibilityRegistry {
             _ => NotifyIconTerminalKind::InvalidRequest,
         };
         self.terminal(ingress, terminal, Some(generation), "")
+    }
+
+    /// An update for an unknown icon means that its registration went only to
+    /// Explorer. Right after the start, applications still register by themselves.
+    fn recover_missed_registration(&mut self, process_id: u32) {
+        if self.balloons_delegated
+            && self.started_at.elapsed() >= REGISTRATION_GRACE
+            && self.recovered_processes.len() < MAX_RECOVERED_PROCESSES
+            && self.recovered_processes.insert(process_id)
+        {
+            platform_win::common::notify_icon_compat::request_icon_registration(process_id);
+        }
     }
 
     fn admit_native_notification(
