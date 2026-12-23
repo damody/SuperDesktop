@@ -6,7 +6,7 @@
 // it, the worker thread owns its HWND, and no borrowed shell memory escapes this module.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     io::Write,
     mem::{offset_of, size_of},
     ptr,
@@ -45,7 +45,8 @@ use windows::Win32::{
             GetWindowLongPtrW, GetWindowThreadProcessId, HWND_BROADCAST, IsWindow, MSG,
             PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
             SetForegroundWindow, SetWindowLongPtrW, TranslateMessage, UnregisterClassW,
-            GetPropW, HWND_TOPMOST, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
+            EnumWindows, GW_OWNER, GWL_EXSTYLE, GetPropW, GetWindow, IsWindowVisible,
+            SendNotifyMessageW, SetTimer, WM_TIMER, WS_EX_APPWINDOW, HWND_TOPMOST, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
             PostThreadMessageW, QS_ALLINPUT, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE,
             SWP_NOSIZE, SendMessageTimeoutW, SetPropW, SetWindowPos, WINDOW_EX_STYLE,
             WINDOW_STYLE, WM_CLOSE, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_LBUTTONDBLCLK,
@@ -54,7 +55,7 @@ use windows::Win32::{
         },
     },
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{BOOL, PCWSTR, w};
 
 const SUPPORTED_FLAGS: u32 = NIF_MESSAGE.0
     | NIF_ICON.0
@@ -342,11 +343,18 @@ fn run_compatibility_window(
     };
     let raw = hwnd.0 as isize;
     let _ = ready.send(Ok(raw));
+    // SAFETY: thread timer of this window; the window removes it on destruction.
+    unsafe { SetTimer(Some(hwnd), 1, EXPLORER_RECHECK_MS, None) };
+    let mut announcer = TaskButtonAnnouncer::default();
     let mut message = MSG::default();
     while unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
         unsafe {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
+        }
+        if message.message == WM_TIMER && message.hwnd == hwnd {
+            publish_task_band(hwnd);
+            announcer.update(false);
         }
     }
     let _ = unsafe { UnregisterClassW(PCWSTR(COMPATIBILITY_CLASS.as_ptr()), Some(instance)) };
@@ -372,6 +380,81 @@ fn publish_task_band(hwnd: HWND) {
     if let Some(band) = band {
         let _ = unsafe { SetPropW(hwnd, TASK_BAND_PROPERTY, Some(band)) };
     }
+}
+
+/// Asks applications to send the state of their taskbar buttons again. Windows
+/// does the same whenever a taskbar creates a button.
+#[derive(Default)]
+struct TaskButtonAnnouncer {
+    band: isize,
+    windows: BTreeSet<isize>,
+}
+
+impl TaskButtonAnnouncer {
+    /// Returns the windows that need the message now. While Explorer runs, it
+    /// announces the buttons of new windows itself.
+    fn pending(
+        &mut self,
+        band: isize,
+        windows: BTreeSet<isize>,
+        beside_explorer: bool,
+    ) -> Vec<isize> {
+        if band == 0 {
+            return Vec::new();
+        }
+        let band_changed = std::mem::replace(&mut self.band, band) != band;
+        let pending = windows
+            .iter()
+            .copied()
+            .filter(|window| {
+                band_changed || (!beside_explorer && !self.windows.contains(window))
+            })
+            .collect();
+        self.windows = windows;
+        pending
+    }
+
+    fn update(&mut self, beside_explorer: bool) {
+        // SAFETY: read-only query with a static class name.
+        let band = unsafe { FindWindowW(TASK_BAND_CLASS, PCWSTR::null()) }
+            .map_or(0, |band| band.0 as isize);
+        if band == 0 || (beside_explorer && band == self.band) {
+            return;
+        }
+        let pending = self.pending(band, task_button_windows(), beside_explorer);
+        if pending.is_empty() {
+            return;
+        }
+        // SAFETY: the registered message carries no data, and the call does not
+        // wait for the applications.
+        unsafe {
+            let message = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
+            for window in pending {
+                let _ = SendNotifyMessageW(HWND(window as *mut _), message, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+fn task_button_windows() -> BTreeSet<isize> {
+    unsafe extern "system" fn collect(hwnd: HWND, windows: LPARAM) -> BOOL {
+        // SAFETY: observation-only queries; `windows` is borrowed by the caller.
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.0.is_null());
+            if IsWindowVisible(hwnd).as_bool()
+                && style & WS_EX_TOOLWINDOW.0 == 0
+                && (!owned || style & WS_EX_APPWINDOW.0 != 0)
+            {
+                (*(windows.0 as *mut BTreeSet<isize>)).insert(hwnd.0 as isize);
+            }
+        }
+        BOOL(1)
+    }
+    let mut windows = BTreeSet::new();
+    // SAFETY: the callback only uses the set during this call.
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&raw mut windows as isize)) };
+    windows
 }
 
 fn create_beside_explorer(
@@ -463,6 +546,7 @@ fn run_beside_explorer(
         unsafe { GetCurrentThreadId() },
     )));
     let mut next_check = std::time::Instant::now();
+    let mut announcer = TaskButtonAnnouncer::default();
     while accepting.load(Ordering::Acquire) {
         let handles = explorer.as_ref().map(|process| process.0);
         // SAFETY: the optional process handle stays owned during the wait, and
@@ -509,6 +593,7 @@ fn run_beside_explorer(
                 )
             };
             publish_task_band(window);
+            announcer.update(true);
             continue;
         }
         let present = super::native_taskbar::explorer_taskbar_present();
@@ -1440,6 +1525,21 @@ mod tests {
         let mut input = fixture();
         input.numeric_id = id;
         NotifyIconIngress { message, input }
+    }
+
+    #[test]
+    fn task_buttons_are_announced_once_per_task_band() {
+        let windows = |values: &[isize]| values.iter().copied().collect::<BTreeSet<_>>();
+        let mut beside = TaskButtonAnnouncer::default();
+        assert!(beside.pending(0, windows(&[1]), true).is_empty());
+        assert_eq!(beside.pending(7, windows(&[1, 2]), true), [1, 2]);
+        assert!(beside.pending(7, windows(&[1, 2, 3]), true).is_empty());
+        assert_eq!(beside.pending(8, windows(&[2, 3]), true), [2, 3]);
+        let mut shell = TaskButtonAnnouncer::default();
+        assert_eq!(shell.pending(7, windows(&[1]), false), [1]);
+        assert_eq!(shell.pending(7, windows(&[1, 4]), false), [4]);
+        assert!(shell.pending(7, windows(&[4]), false).is_empty());
+        assert_eq!(shell.pending(7, windows(&[1, 4]), false), [1]);
     }
 
     #[test]

@@ -280,6 +280,12 @@ pub(super) fn shell_compatible_path(path: &Path) -> Vec<u16> {
 /// Resolves a task icon from a live HWND and falls back to its executable.
 pub fn window_icon(hwnd_identity: isize, executable: Option<&Path>, edge: u32) -> Option<IconData> {
     let hwnd = HWND(hwnd_identity as *mut c_void);
+    // Windows shows the package icon for the current theme, not the window icon.
+    if let Some(pixels) = super::taskbar_badge::window_application_id(hwnd_identity)
+        .and_then(|application| super::start_search::packaged_window_icon(&application, edge))
+    {
+        return Some(pixels);
+    }
     if let Some(pixels) = executable.and_then(|path| size_matched_executable_icon(path, edge)) {
         return Some(pixels);
     }

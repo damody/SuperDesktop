@@ -3613,6 +3613,15 @@
                          "vendor_checksum_sha256":  "CFEEEF2D2AB158BC5642E28751DF49844D4489D3A55AEE7CC9F43B58031CA9EF"
                      },
                      {
+                         "name":  "taskbar-band-hook",
+                         "version":  "0.1.0",
+                         "source":  "workspace",
+                         "revision":  null,
+                         "license":  "MIT OR Apache-2.0",
+                         "manifest_path":  "\u003cworkspace\u003e\\crates\\taskbar-band-hook\\Cargo.toml",
+                         "vendor_checksum_sha256":  null
+                     },
+                     {
                          "name":  "taskbar-state-host",
                          "version":  "0.1.0",
                          "source":  "workspace",

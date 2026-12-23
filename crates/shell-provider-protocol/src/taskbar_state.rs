@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{MAX_COLLECTION_ITEMS, MAX_TEXT_BYTES, Validate, ValidationError};
+use crate::{IconData, MAX_COLLECTION_ITEMS, MAX_TEXT_BYTES, Validate, ValidationError};
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct TaskbarWindowIdentity {
@@ -155,11 +155,76 @@ impl Validate for TaskbarAttentionState {
     }
 }
 
+/// The small icon an application places over its taskbar button.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TaskbarOverlayIcon {
+    /// The same icon, prepared for the size used on each connected display.
+    pub images: Vec<IconData>,
+    pub description: String,
+    /// A combined button shows the overlay that was set last.
+    pub sequence: u64,
+}
+
+pub const MAX_OVERLAY_IMAGES: usize = 16;
+pub const MAX_OVERLAY_EDGE: u32 = 128;
+
+impl Validate for TaskbarOverlayIcon {
+    fn validate(&self) -> Result<(), ValidationError> {
+        if self.images.is_empty() || self.images.len() > MAX_OVERLAY_IMAGES {
+            return Err(ValidationError::CollectionTooLarge("taskbar_state.overlay"));
+        }
+        if self.description.len() > MAX_TEXT_BYTES {
+            return Err(ValidationError::TextTooLong("taskbar_state.overlay_description"));
+        }
+        for image in &self.images {
+            if image.width == 0 || image.width != image.height || image.width > MAX_OVERLAY_EDGE {
+                return Err(ValidationError::OutOfRange("taskbar_state.overlay_edge"));
+            }
+            image.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Status symbols that a packaged application can use as its badge.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskbarBadgeGlyph {
+    Activity,
+    Alarm,
+    Alert,
+    Attention,
+    Available,
+    Away,
+    Busy,
+    Error,
+    NewMessage,
+    Paused,
+    Playing,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum TaskbarBadgeValue {
+    Number(u32),
+    Glyph(TaskbarBadgeGlyph),
+}
+
+/// Badge of a packaged application. It belongs to every window of the application.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TaskbarApplicationBadge {
+    pub application_id: String,
+    pub value: TaskbarBadgeValue,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TaskbarWindowState {
     pub identity: TaskbarWindowIdentity,
     pub progress: TaskbarProgressState,
     pub attention: TaskbarAttentionState,
+    #[serde(default)]
+    pub overlay: Option<TaskbarOverlayIcon>,
 }
 
 impl TaskbarWindowState {
@@ -170,6 +235,7 @@ impl TaskbarWindowState {
     pub fn provider_unavailable(&mut self) {
         self.progress = TaskbarProgressState::none();
         self.attention = TaskbarAttentionState::none();
+        self.overlay = None;
     }
 }
 
@@ -177,7 +243,8 @@ impl Validate for TaskbarWindowState {
     fn validate(&self) -> Result<(), ValidationError> {
         self.identity.validate()?;
         self.progress.validate()?;
-        self.attention.validate()
+        self.attention.validate()?;
+        self.overlay.as_ref().map_or(Ok(()), Validate::validate)
     }
 }
 
@@ -186,6 +253,8 @@ pub struct TaskbarStateSnapshot {
     pub host_generation: u64,
     pub snapshot_generation: u64,
     pub windows: Vec<TaskbarWindowState>,
+    #[serde(default)]
+    pub badges: Vec<TaskbarApplicationBadge>,
     pub overflowed: bool,
 }
 
@@ -219,6 +288,16 @@ impl Validate for TaskbarStateSnapshot {
         }
         if self.windows.len() > MAX_COLLECTION_ITEMS {
             return Err(ValidationError::CollectionTooLarge("taskbar_state.windows"));
+        }
+        if self.badges.len() > MAX_COLLECTION_ITEMS {
+            return Err(ValidationError::CollectionTooLarge("taskbar_state.badges"));
+        }
+        if self
+            .badges
+            .iter()
+            .any(|badge| badge.application_id.len() > MAX_TEXT_BYTES)
+        {
+            return Err(ValidationError::TextTooLong("taskbar_state.badge_application"));
         }
         let mut identities = std::collections::BTreeSet::new();
         for state in &self.windows {
@@ -381,11 +460,13 @@ mod tests {
             identity,
             progress: progress(TaskbarProgressKind::Normal, 1, 2),
             attention: TaskbarAttentionState::none(),
+            overlay: None,
         };
         let snapshot = TaskbarStateSnapshot {
             host_generation: 1,
             snapshot_generation: 1,
             windows: vec![state.clone()],
+            badges: Vec::new(),
             overflowed: false,
         };
         snapshot.validate().unwrap();
@@ -428,6 +509,7 @@ mod tests {
                 phase_on: true,
                 steady: false,
             },
+            overlay: None,
         };
         state.clear_attention();
         assert_eq!(

@@ -18,7 +18,7 @@ use explorer_i18n::{Catalog, FluentArgs};
 use crate::assets::symbol;
 use crate::{
     AccessibleTask, NotificationAccessibleNode, NotificationAreaModel, NotificationPlacement,
-    StatusRegion, SystemControlContextKind, SystemFlyoutKind, SystemStatusAction, TaskOverlay,
+    StatusRegion, SystemControlContextKind, SystemFlyoutKind, SystemStatusAction, TaskBadge, TaskOverlay,
     TaskVisualState, TaskbarLayout, WindowsGuiMetrics,
     taskbar_settings::{live_desktop_catalog, resolve_desktop_locale},
 };
@@ -172,6 +172,80 @@ fn cached_icon_image(icon: &IconData, uniform: bool) -> Option<Arc<RenderImage>>
         cache.insert(key, icon, &image);
         Some(image)
     })
+}
+
+/// Edge of a badge and its distance from the upper left corner of the icon,
+/// measured on the Windows taskbar.
+const BADGE_EDGE: f32 = 16.0;
+const BADGE_OFFSET: f32 = 10.0;
+/// Horizontal and vertical distance of the icon from the button corner.
+const TASK_ICON_INSET: f32 = 8.0;
+const BADGE_SYMBOL_FONT: &str = "Segoe Fluent Icons";
+
+/// The image that needs no scaling at this display scale, or the next larger one.
+fn badge_image(images: &[IconData], scale: f32) -> Option<&IconData> {
+    let edge = (BADGE_EDGE * scale).round() as u32;
+    images
+        .iter()
+        .filter(|image| image.width >= edge)
+        .min_by_key(|image| image.width)
+        .or_else(|| images.iter().max_by_key(|image| image.width))
+}
+
+/// Windows rounds the badge position down to a whole pixel.
+fn badge_position(scale: f32) -> f32 {
+    TASK_ICON_INSET + (BADGE_OFFSET * scale).floor() / scale
+}
+
+/// Text or symbol color that stays readable on the badge fill.
+fn badge_text_color(fill: u32) -> u32 {
+    let channel = |shift: u32| f32::from((fill >> shift & 0xff) as u8);
+    let brightness = 0.299 * channel(16) + 0.587 * channel(8) + 0.114 * channel(0);
+    if brightness > 140.0 { 0x000000 } else { 0xffffff }
+}
+
+fn task_badge(
+    badge: &TaskBadge,
+    fill: Option<u32>,
+    scale: f32,
+    task_width: f32,
+    tokens: TaskbarChromeTokens,
+) -> gpui::Div {
+    let position = badge_position(scale);
+    let (text, symbol) = match badge {
+        TaskBadge::Icon { images, .. } => {
+            let image = badge_image(images, scale).and_then(icon_render_image);
+            return div()
+                .absolute()
+                .left(px(position))
+                .top(px(position))
+                .size(px(BADGE_EDGE))
+                .when_some(image, |element, image| {
+                    element.child(img(image).size(px(BADGE_EDGE)).flex_none())
+                });
+        }
+        TaskBadge::Count(count) => (TaskBadge::count_text(*count), false),
+        TaskBadge::Symbol(symbol) => (TaskBadge::symbol_glyph(*symbol).to_owned(), true),
+    };
+    let fill = fill.unwrap_or(tokens.focus);
+    // A wide count grows to the left, so the right edge stays in place.
+    div()
+        .absolute()
+        .right(px(task_width - position - BADGE_EDGE))
+        .top(px(position))
+        .h(px(BADGE_EDGE))
+        .min_w(px(BADGE_EDGE))
+        .px(px(if text.chars().count() > 1 { 3.0 } else { 0.0 }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(rgb(fill))
+        .text_color(rgb(badge_text_color(fill)))
+        .text_size(px(if symbol { 9.0 } else { 10.0 }))
+        .line_height(px(BADGE_EDGE))
+        .when(symbol, |element| element.font_family(BADGE_SYMBOL_FONT))
+        .child(text)
 }
 
 fn task_display_label(
@@ -1126,17 +1200,14 @@ impl Render for TaskbarView {
                                     .text_ellipsis()
                                     .child(display_name),
                             )
-                            .when_some(overlay.badge.clone(), |element, badge| {
-                                element.child(
-                                    div()
-                                        .ml_auto()
-                                        .flex_none()
-                                        .px_1()
-                                        .rounded_md()
-                                        .bg(rgb(0x8b1a1a))
-                                        .text_color(rgb(0xffffff))
-                                        .child(badge),
-                                )
+                            .when_some(overlay.badge.as_ref(), |element, badge| {
+                                element.child(task_badge(
+                                    badge,
+                                    overlay.badge_fill,
+                                    window.scale_factor(),
+                                    task_width,
+                                    tokens,
+                                ))
                             })
                             .when(task.group_size != 0, |element| {
                                 element.child(
@@ -2052,6 +2123,21 @@ mod tests {
             ".flex_col()",
             ".flex_wrap()",
         ]));
+    }
+
+    #[test]
+    fn badge_matches_the_measured_windows_geometry() {
+        // At 125 percent Windows draws a 20-pixel badge 12 pixels into a 30-pixel icon.
+        for (scale, pixels) in [(1.0, 10.0), (1.25, 12.0), (1.5, 15.0), (1.75, 17.0), (2.0, 20.0)] {
+            let offset = (super::badge_position(scale) - super::TASK_ICON_INSET) * scale;
+            assert!((offset - pixels).abs() < 0.001, "{scale}: {offset}");
+        }
+        let images = [16, 20, 32].map(|edge| crate::view::tests_icon(edge, edge));
+        let width = |scale| super::badge_image(&images, scale).unwrap().width;
+        assert_eq!([1.0, 1.25, 1.5, 2.0, 3.0].map(width), [16, 20, 32, 32, 32]);
+        assert!(super::badge_image(&[], 1.0).is_none());
+        assert_eq!(super::badge_text_color(0x60cdff), 0x000000);
+        assert_eq!(super::badge_text_color(0x0067c0), 0xffffff);
     }
 
     #[test]

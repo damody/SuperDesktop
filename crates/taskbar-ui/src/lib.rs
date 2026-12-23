@@ -32,7 +32,7 @@ pub use advanced::{
     AdvancedTaskbarPreferences, AltTabDismissAction, AltTabView, FlyoutAction, FlyoutHoverAction,
     FlyoutModel, HOVER_PREVIEW_CLOSE_GRACE_MS, HOVER_PREVIEW_DELAY_MS, HoverPreviewController,
     JumpListGroup, JumpListModel, JumpListView, PreviewCard, ProgressState, TaskFlyoutView,
-    TaskOverlay, TaskVisualState,
+    TaskBadge, TaskOverlay, TaskVisualState,
 };
 pub use assets::TaskbarAssets;
 pub use auto_hide::{

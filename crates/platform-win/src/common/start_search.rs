@@ -1,6 +1,7 @@
 //! Bounded local providers for the owned SuperDesktop Start surface.
 
 mod packaged;
+pub(super) use packaged::packaged_window_icon;
 pub use packaged::{activate_packaged_application, packaged_application_icon, packaged_applications};
 
 use std::cell::OnceCell;

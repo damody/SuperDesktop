@@ -57,7 +57,8 @@ use shell_provider_protocol::{
     NotificationEventKind, NotificationHostResponse, NotificationMutation, ProviderRequest,
     ResponseBody, StatusAvailability, SystemStatusCommand,
     SystemStatusCommandRequest, SystemStatusHostRequest, SystemStatusHostResponse,
-    SystemStatusSnapshot, SystemStatusTerminalKind, TaskbarProgressKind,
+    SystemStatusSnapshot, SystemStatusTerminalKind, TaskbarApplicationBadge, TaskbarBadgeValue,
+    TaskbarProgressKind,
     TaskbarWindowState, TerminalKind, reduce_group_progress,
 };
 use explorer_i18n::Catalog;
@@ -70,7 +71,7 @@ use taskbar_ui::{
     StartIconBatch, StartPowerAction, StartRenderProbe, StartResizeLimits, StartSnapshot, StartTaskbarPinActions, StartView, StatusRegion,
     SystemControlContextCommand, SystemControlContextKind, SystemControlContextView,
     SystemFlyoutKind, SystemFlyoutPresentation, SystemFlyoutTheme, SystemFlyoutView,
-    SystemPerformanceView, SystemStatusAction, TaskAction, TaskFlyoutView, TaskViewEffect, TaskViewModel, TaskViewSurface,
+    SystemPerformanceView, SystemStatusAction, TaskAction, TaskBadge, TaskFlyoutView, TaskViewEffect, TaskViewModel, TaskViewSurface,
     TaskbarCallbacks, TaskbarContextCommand, TaskbarContextView, TaskbarLayout, TaskbarSessionMode, TaskbarSettingId,
     TaskbarSettingsEffect, TaskbarSettingsView, TaskbarView, TestClock, WindowsGuiMetrics,
     auto_hide_endpoints_for_edge, live_desktop_catalog, reduce_auto_hide, reset_live_desktop_catalog, resolve_desktop_locale,
@@ -2453,10 +2454,7 @@ fn progress_for_task(
     stable_id: &str,
     states: &BTreeMap<(isize, u32), TaskbarWindowState>,
 ) -> ProgressState {
-    let window_ids = task_hwnd(stable_id)
-        .into_iter()
-        .chain(group_window_ids(stable_id))
-        .collect::<BTreeSet<_>>();
+    let window_ids = task_window_ids(stable_id);
     let progress = reduce_group_progress(
         states
             .iter()
@@ -2471,6 +2469,74 @@ fn progress_for_task(
         TaskbarProgressKind::Paused => ProgressState::Paused(value),
         TaskbarProgressKind::Error => ProgressState::Error(value),
     }
+}
+
+/// Application identities of open windows. They are only read while a badge exists.
+#[derive(Default)]
+struct WindowApplications(BTreeMap<isize, String>);
+
+impl WindowApplications {
+    fn id(&mut self, hwnd: isize) -> Option<&str> {
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.0.entry(hwnd) {
+            // A new window can set its identity later, so a miss is not remembered.
+            entry.insert(platform_win::common::taskbar_badge::window_application_id(hwnd)?);
+        }
+        self.0.get(&hwnd).map(String::as_str)
+    }
+
+    fn retain_tasks(&mut self, tasks: &TaskbarTasks) {
+        if self.0.is_empty() {
+            return;
+        }
+        let open = tasks
+            .shared
+            .iter()
+            .chain(tasks.by_monitor.iter().flat_map(|routed| routed.values().flatten()))
+            .flat_map(|task| task_window_ids(&task.stable_id))
+            .collect::<BTreeSet<_>>();
+        self.0.retain(|hwnd, _| open.contains(hwnd));
+    }
+}
+
+fn task_window_ids(stable_id: &str) -> BTreeSet<isize> {
+    task_hwnd(stable_id)
+        .into_iter()
+        .chain(group_window_ids(stable_id))
+        .collect()
+}
+
+/// An overlay icon has priority. A combined button shows the one set last.
+fn badge_for_task(
+    stable_id: &str,
+    states: &BTreeMap<(isize, u32), TaskbarWindowState>,
+    badges: &[TaskbarApplicationBadge],
+    applications: &mut WindowApplications,
+) -> Option<TaskBadge> {
+    let windows = task_window_ids(stable_id);
+    if let Some(overlay) = states
+        .iter()
+        .filter(|((hwnd, _), _)| windows.contains(hwnd))
+        .filter_map(|(_, state)| state.overlay.as_ref())
+        .max_by_key(|overlay| overlay.sequence)
+    {
+        return Some(TaskBadge::Icon {
+            images: Arc::new(overlay.images.clone()),
+            description: overlay.description.clone(),
+        });
+    }
+    if badges.is_empty() {
+        return None;
+    }
+    windows.into_iter().find_map(|hwnd| {
+        let id = applications.id(hwnd)?;
+        let badge = badges
+            .iter()
+            .find(|badge| badge.application_id.eq_ignore_ascii_case(id))?;
+        Some(match badge.value {
+            TaskbarBadgeValue::Number(count) => TaskBadge::Count(count),
+            TaskbarBadgeValue::Glyph(symbol) => TaskBadge::Symbol(symbol),
+        })
+    })
 }
 
 fn task_icon_source_edge(monitors: &[MonitorRecord]) -> u32 {
@@ -2546,9 +2612,16 @@ struct TaskIconCache {
     requested: BTreeSet<TaskIconSource>,
     loaded: BTreeMap<TaskIconSource, Option<IconData>>,
     in_flight: Option<mpsc::Receiver<TaskIconBatch>>,
+    /// Loaded icons to read again. The old picture stays until the new one is ready.
+    outdated: BTreeSet<TaskIconSource>,
 }
 
 impl TaskIconCache {
+    /// Packaged applications supply different icons for light and dark themes.
+    fn theme_changed(&mut self) {
+        self.outdated = self.loaded.keys().cloned().collect();
+    }
+
     fn icon(&mut self, source: TaskIconSource) -> Option<IconData> {
         let icon = self.loaded.get(&source).cloned().flatten();
         self.requested.insert(source);
@@ -2591,10 +2664,15 @@ impl TaskIconCache {
         let sources = self
             .requested
             .iter()
-            .filter(|source| !self.loaded.contains_key(*source))
+            .filter(|source| {
+                !self.loaded.contains_key(*source) || self.outdated.contains(*source)
+            })
             .take(16)
             .cloned()
             .collect::<Vec<_>>();
+        for source in &sources {
+            self.outdated.remove(source);
+        }
         if sources.is_empty() {
             return;
         }
@@ -7812,6 +7890,7 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                             std::env::var_os("SUPERDESKTOP_VERIFICATION_TRACE_PRESENTATION").is_some();
                         let mut presented_system_status = None;
                         let mut presented_settings = None;
+                        let mut window_applications = WindowApplications::default();
                         let mut presented_fullscreen = None;
                         let mut presented_reduce_motion = None;
                         let mut presentation_pending = true;
@@ -8135,7 +8214,13 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                             if icons_changed {
                                 trace_action("taskbar:icons-ready");
                             }
-                            if tasks_changed || (icons_in_flight && icons.in_flight.is_none()) {
+                            if appearance_changed {
+                                icons.theme_changed();
+                            }
+                            if tasks_changed
+                                || appearance_changed
+                                || (icons_in_flight && icons.in_flight.is_none())
+                            {
                                 icons.request_missing(&refresh_background, &taskbar_wake);
                             }
                             drop(icons);
@@ -8256,6 +8341,11 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                                 .borrow()
                                 .windows()
                                 .clone();
+                            let application_badges = refresh_taskbar_state_reconciler
+                                .borrow()
+                                .badges()
+                                .to_vec();
+                            window_applications.retain_tasks(&tasks);
                             let current_system_snapshot =
                                 refresh_status_reconciler.borrow().snapshot().cloned();
                             let current_status = status_at(current_system_snapshot.as_ref(), clock.local);
@@ -8586,6 +8676,14 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                                                     cx.notify();
                                                 }
                                             }
+                                            let badge_accent = if application_badges.is_empty() {
+                                                None
+                                            } else {
+                                                match taskbar_ui::desktop_appearance(window.appearance()).as_str() {
+                                                    "high-contrast" => None,
+                                                    theme => platform_win::common::taskbar_badge::accent_fill(theme == "dark"),
+                                                }
+                                            };
                                             let mut task_visual_changed = false;
                                             for task in surface_tasks {
                                                 let overlay = view
@@ -8607,6 +8705,24 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                                                 overlay.attention_steady = steady;
                                                 overlay.progress =
                                                     progress_for_task(&task.stable_id, &taskbar_states);
+                                                let badge = badge_for_task(
+                                                    &task.stable_id,
+                                                    &taskbar_states,
+                                                    &application_badges,
+                                                    &mut window_applications,
+                                                );
+                                                let badge_fill = matches!(
+                                                    badge,
+                                                    Some(TaskBadge::Count(_) | TaskBadge::Symbol(_))
+                                                )
+                                                .then_some(badge_accent)
+                                                .flatten();
+                                                if overlay.badge != badge || overlay.badge_fill != badge_fill {
+                                                    overlay.badge = badge;
+                                                    overlay.badge_fill = badge_fill;
+                                                    task_visual_changed = true;
+                                                    trace_action("taskbar:badge-updated");
+                                                }
                                                 if !reduce_motion && overlay.progress == ProgressState::Indeterminate {
                                                     active_animations = true;
                                                     overlay.animation_phase =
@@ -8826,6 +8942,87 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
         trace_action("taskbar:windows-taskbar-released");
     }
     terminal.borrow_mut().take().unwrap_or(Ok(()))
+}
+
+#[cfg(test)]
+mod badge_tests {
+    use super::*;
+    use shell_provider_protocol::{
+        IconData, TaskbarAttentionState, TaskbarBadgeGlyph, TaskbarOverlayIcon,
+        TaskbarProgressState, TaskbarWindowIdentity,
+    };
+
+    fn state(hwnd: isize, sequence: u64) -> ((isize, u32), TaskbarWindowState) {
+        (
+            (hwnd, 4),
+            TaskbarWindowState {
+                identity: TaskbarWindowIdentity {
+                    process_id: 4,
+                    session_id: 1,
+                    hwnd_identity: hwnd as i64,
+                    observation_generation: 1,
+                },
+                progress: TaskbarProgressState::none(),
+                attention: TaskbarAttentionState::none(),
+                overlay: Some(TaskbarOverlayIcon {
+                    images: vec![IconData {
+                        width: 1,
+                        height: 1,
+                        rgba: vec![1, 2, 3, 4],
+                    }],
+                    description: format!("overlay {sequence}"),
+                    sequence,
+                }),
+            },
+        )
+    }
+
+    fn description(badge: Option<TaskBadge>) -> Option<String> {
+        match badge? {
+            TaskBadge::Icon { description, .. } => Some(description),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn combined_button_shows_the_overlay_that_was_set_last() {
+        let mut states = BTreeMap::from([state(0x10, 5), state(0x20, 9), state(0x30, 12)]);
+        let mut applications = WindowApplications::default();
+        let mut shown = |states: &_, id| description(badge_for_task(id, states, &[], &mut applications));
+        assert_eq!(shown(&states, "task-group:10,20").as_deref(), Some("overlay 9"));
+        states.remove(&(0x20, 4));
+        assert_eq!(shown(&states, "task-group:10,20").as_deref(), Some("overlay 5"));
+        assert_eq!(shown(&states, "task-group:40,50"), None);
+    }
+
+    #[test]
+    fn packaged_badge_matches_the_window_application_and_yields_to_an_overlay() {
+        let badges = [
+            TaskbarApplicationBadge {
+                application_id: "Mail_x!App".into(),
+                value: TaskbarBadgeValue::Number(3),
+            },
+            TaskbarApplicationBadge {
+                application_id: "Chat_x!App".into(),
+                value: TaskbarBadgeValue::Glyph(TaskbarBadgeGlyph::NewMessage),
+            },
+        ];
+        let mut applications = WindowApplications(BTreeMap::from([
+            (0x10, "mail_x!app".to_owned()),
+            (0x20, "Chat_x!App".to_owned()),
+            (0x30, "Other_x!App".to_owned()),
+        ]));
+        let mut shown = |states: &_, id| badge_for_task(id, states, &badges, &mut applications);
+        let none = BTreeMap::new();
+        assert_eq!(shown(&none, "task-group:10,30"), Some(TaskBadge::Count(3)));
+        assert_eq!(
+            shown(&none, "task-group:20,30"),
+            Some(TaskBadge::Symbol(TaskbarBadgeGlyph::NewMessage))
+        );
+        assert_eq!(shown(&none, "task-group:30,30"), None);
+        let states = BTreeMap::from([state(0x10, 1)]);
+        assert_eq!(description(shown(&states, "task-group:10,30")).as_deref(), Some("overlay 1"));
+    }
 }
 
 #[cfg(test)]

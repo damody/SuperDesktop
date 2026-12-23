@@ -15,6 +15,7 @@
     "superdesktop-test-support",
     "superdesktop-utit",
     "system-status-host",
+    "taskbar-band-hook",
     "taskbar-state-host",
     "taskbar-ui"
   ],
@@ -47,13 +48,14 @@
     "superdesktop-test-support": ["settings-store", "shell-core", "jsonschema", "serde", "serde_json"],
     "superdesktop-utit": ["serde", "serde_json"],
     "system-status-host": ["platform-win", "serde_json", "shell-provider-protocol"],
+    "taskbar-band-hook": ["windows"],
     "taskbar-state-host": ["serde_json", "shell-provider-protocol", "windows", "windows-core"],
     "taskbar-ui": ["futures", "gpui", "gpui_windows", "image", "platform-win", "raw-window-handle", "settings-store", "shell-core", "shell-provider-protocol"]
   },
   "forbidden_dependency_substrings": {
     "shell-core": ["gpui", "windows", "winapi", "win32", "com"]
   },
-  "windows_binding_crates": ["platform-win", "taskbar-state-host"],
-  "windows_guard_exempt_crates": ["notification-area-host", "shell-provider-protocol", "system-status-host", "taskbar-state-host"],
+  "windows_binding_crates": ["platform-win", "taskbar-band-hook", "taskbar-state-host"],
+  "windows_guard_exempt_crates": ["notification-area-host", "shell-provider-protocol", "system-status-host", "taskbar-band-hook", "taskbar-state-host"],
   "forbidden_public_type_patterns": ["(?mi)^\\s*pub\\s+(?:type|struct|enum|fn)\\s+[^\\r\\n{;]*(?:HWND|HANDLE|IUnknown|IDesktop|IShell|COM)(?:\\b|_)"]
 }

@@ -637,6 +637,57 @@ pub enum ProgressState {
     Error(u16),
 }
 
+/// Mark in the lower right corner of a task icon.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TaskBadge {
+    /// Icon supplied by the application, prepared for each display scale.
+    Icon {
+        images: std::sync::Arc<Vec<shell_provider_protocol::IconData>>,
+        description: String,
+    },
+    Count(u32),
+    Symbol(shell_provider_protocol::TaskbarBadgeGlyph),
+}
+
+impl TaskBadge {
+    /// Windows shows larger counts as "99+".
+    pub fn count_text(count: u32) -> String {
+        if count > 99 {
+            "99+".to_owned()
+        } else {
+            count.to_string()
+        }
+    }
+
+    pub const fn symbol_glyph(symbol: shell_provider_protocol::TaskbarBadgeGlyph) -> &'static str {
+        use shell_provider_protocol::TaskbarBadgeGlyph as Glyph;
+        match symbol {
+            Glyph::Activity => "\u{e9d9}",
+            Glyph::Alarm => "\u{ea8f}",
+            Glyph::Alert => "\u{ea38}",
+            Glyph::Attention => "\u{edb1}",
+            Glyph::Available => "\u{e73e}",
+            Glyph::Away => "\u{e823}",
+            Glyph::Busy => "\u{e738}",
+            Glyph::Error => "\u{edae}",
+            Glyph::NewMessage => "\u{e715}",
+            Glyph::Paused => "\u{f8ae}",
+            Glyph::Playing => "\u{f5b0}",
+            Glyph::Unavailable => "\u{e711}",
+        }
+    }
+
+    fn accessible_text(&self) -> Option<String> {
+        match self {
+            Self::Icon { description, .. } => {
+                (!description.trim().is_empty()).then(|| description.trim().to_owned())
+            }
+            Self::Count(count) => Some(format!("{count} unread")),
+            Self::Symbol(symbol) => Some(format!("badge {symbol:?}").to_lowercase()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskOverlay {
     pub progress: ProgressState,
@@ -644,7 +695,9 @@ pub struct TaskOverlay {
     pub attention_phase_on: bool,
     pub attention_steady: bool,
     pub animation_phase: u16,
-    pub badge: Option<String>,
+    pub badge: Option<TaskBadge>,
+    /// Fill of a count or symbol badge as `0xRRGGBB`.
+    pub badge_fill: Option<u32>,
 }
 
 impl Default for TaskOverlay {
@@ -656,6 +709,7 @@ impl Default for TaskOverlay {
             attention_steady: false,
             animation_phase: 0,
             badge: None,
+            badge_fill: None,
         }
     }
 }
@@ -739,6 +793,7 @@ impl TaskVisualState {
         if overlay.attention {
             labels.push("requires attention".to_owned());
         }
+        labels.extend(overlay.badge.as_ref().and_then(TaskBadge::accessible_text));
         Self {
             indicator_width: if active || group_size > 1 { 16.0 } else { 6.0 },
             indicator_height: 3.0,
@@ -1330,6 +1385,29 @@ mod tests {
         assert_eq!(reduced.progress_fraction, Some(1.0));
         assert_eq!(reduced.progress_offset, 0.0);
         assert!(reduced.attention_surface);
+    }
+
+    #[test]
+    fn badge_is_named_for_accessibility_and_large_counts_are_shortened() {
+        let suffix = |badge| {
+            let overlay = TaskOverlay {
+                badge: Some(badge),
+                ..TaskOverlay::default()
+            };
+            TaskVisualState::compose(true, false, false, 1, &overlay, false, false)
+                .accessibility_suffix
+        };
+        let icon = |description: &str| TaskBadge::Icon {
+            images: Default::default(),
+            description: description.into(),
+        };
+        assert_eq!(suffix(icon("5 new messages")), "5 new messages");
+        assert_eq!(suffix(icon(" ")), "");
+        assert_eq!(suffix(TaskBadge::Count(120)), "120 unread");
+        assert_eq!(
+            [1, 99, 100].map(TaskBadge::count_text),
+            ["1", "99", "99+"]
+        );
     }
 
     #[test]

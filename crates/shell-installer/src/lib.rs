@@ -403,6 +403,7 @@ fn validate_companion_binaries(app_path: &Path) -> Result<(), InstallerError> {
         ("notification-area-host.exe", "notification-area-host"),
         ("system-status-host.exe", "system-status-host"),
         ("taskbar-state-host.exe", "taskbar-state-host"),
+        ("taskbar_band_hook.dll", "taskbar-band-hook"),
         ("SuperExplorer.exe", "SuperExplorer"),
     ] {
         let companion = admitted_binary(&directory.join(file_name), field)?;
@@ -1098,6 +1099,7 @@ mod tests {
             "shell-provider-host.exe",
             "notification-area-host.exe",
             "taskbar-state-host.exe",
+            "taskbar_band_hook.dll",
             "SuperExplorer.exe",
         ];
         for name in fixture {

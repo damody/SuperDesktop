@@ -43,6 +43,8 @@ pub use system_status::{
     SystemStatusSnapshot, SystemStatusTerminalKind, WifiNetwork, WifiStatus,
 };
 pub use taskbar_state::{
+    MAX_OVERLAY_EDGE, MAX_OVERLAY_IMAGES, TaskbarApplicationBadge, TaskbarBadgeGlyph,
+    TaskbarBadgeValue, TaskbarOverlayIcon,
     TaskbarAttentionMode, TaskbarAttentionState, TaskbarProgressKind, TaskbarProgressState,
     TaskbarStateHostRequest, TaskbarStateHostResponse, TaskbarStateSnapshot, TaskbarStateTerminal,
     TaskbarStateTerminalKind, TaskbarWindowIdentity, TaskbarWindowState, reduce_group_progress,

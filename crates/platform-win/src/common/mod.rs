@@ -25,6 +25,7 @@ pub mod start_search;
 pub mod system_performance;
 pub mod system_status;
 pub mod taskbar;
+pub mod taskbar_badge;
 pub mod taskbar_preview;
 pub mod taskbar_status;
 pub mod virtual_desktop;

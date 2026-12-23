@@ -16,7 +16,7 @@ $ErrorActionPreference = 'Stop'
 $ownedFiles = @(
     'superdesktop-app.exe', 'superdesktop-guardian.exe', 'shell-installer.exe',
     'shell-provider-host.exe', 'notification-area-host.exe', 'system-status-host.exe',
-    'taskbar-state-host.exe', 'SuperDesktop.WindowsShell.msix',
+    'taskbar-state-host.exe', 'taskbar_band_hook.dll', 'SuperDesktop.WindowsShell.msix',
     'SuperDesktop.WindowsShell.cer', 'register-windows-identity-package.ps1'
 )
 

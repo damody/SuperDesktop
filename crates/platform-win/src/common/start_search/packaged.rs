@@ -3,7 +3,11 @@ use std::{collections::BTreeMap, mem::size_of};
 use shell_provider_protocol::{IconData, SearchCategory, SearchResult};
 use windows::{
     Win32::{
-        Foundation::{PROPERTYKEY, RPC_E_CHANGED_MODE},
+        Foundation::{PROPERTYKEY, RPC_E_CHANGED_MODE, SIZE},
+        Graphics::Gdi::{
+            BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC,
+            GetDIBits, GetObjectW, ReleaseDC,
+        },
         Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
         System::Com::{
             CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -12,6 +16,7 @@ use windows::{
         UI::Shell::{
             AO_NONE, ApplicationActivationManager, BHID_EnumItems, FOLDERID_AppsFolder,
             IApplicationActivationManager, IEnumShellItems, IShellItem, IShellItem2,
+            IShellItemImageFactory, SIIGBF_ICONONLY,
             KF_FLAG_DEFAULT, SHCreateItemInKnownFolder, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
             SHGFI_PIDL, SHGetFileInfoW, SHGetIDListFromObject, SHGetKnownFolderItem,
             SIGDN_NORMALDISPLAY,
@@ -188,6 +193,75 @@ pub fn packaged_application_icon(aumid: &str, edge: u32) -> Option<IconData> {
         let _ = DestroyIcon(info.hIcon);
         icon
     }
+}
+
+/// Package icon in the exact size, without a background plate and in the variant
+/// for the current theme.
+pub(in crate::common) fn packaged_window_icon(aumid: &str, edge: u32) -> Option<IconData> {
+    if !valid_packaged_id(aumid) || !(1..=256).contains(&edge) {
+        return None;
+    }
+    let _apartment = Apartment::enter().ok()?;
+    let mut info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: edge as i32,
+            biHeight: -(edge as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..BITMAPINFOHEADER::default()
+        },
+        ..BITMAPINFO::default()
+    };
+    let mut rgba = vec![0_u8; edge as usize * edge as usize * 4];
+    // SAFETY: the known folder resolves only the validated AUMID. The bitmap is
+    // owned by this call, and the buffer holds exactly the requested rows.
+    let rows = unsafe {
+        let factory: IShellItemImageFactory =
+            SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, &HSTRING::from(aumid))
+                .ok()?;
+        let size = SIZE {
+            cx: edge as i32,
+            cy: edge as i32,
+        };
+        let bitmap = factory.GetImage(size, SIIGBF_ICONONLY).ok()?;
+        let mut shape = BITMAP::default();
+        let read = GetObjectW(
+            bitmap.into(),
+            size_of::<BITMAP>() as i32,
+            Some((&raw mut shape).cast()),
+        );
+        let rows = if read != 0 && (shape.bmWidth, shape.bmHeight) == (size.cx, size.cy) {
+            let dc = GetDC(None);
+            let rows = GetDIBits(
+                dc,
+                bitmap,
+                0,
+                edge,
+                Some(rgba.as_mut_ptr().cast()),
+                &mut info,
+                DIB_RGB_COLORS,
+            );
+            ReleaseDC(None, dc);
+            rows
+        } else {
+            0
+        };
+        let _ = DeleteObject(bitmap.into());
+        rows
+    };
+    if rows != edge as i32 || rgba.chunks_exact(4).all(|pixel| pixel[3] == 0) {
+        return None;
+    }
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Some(IconData {
+        width: edge,
+        height: edge,
+        rgba,
+    })
 }
 
 #[cfg(test)]

@@ -62,6 +62,7 @@ try {
         'notification-area-host.exe' = Join-Path $releaseDirectory 'notification-area-host.exe'
         'system-status-host.exe' = Join-Path $releaseDirectory 'system-status-host.exe'
         'taskbar-state-host.exe' = Join-Path $releaseDirectory 'taskbar-state-host.exe'
+        'taskbar_band_hook.dll' = Join-Path $releaseDirectory 'taskbar_band_hook.dll'
     }
     foreach ($entry in $superExplorerInputs.GetEnumerator()) {
         $inputs.Add($entry.Key, $entry.Value)

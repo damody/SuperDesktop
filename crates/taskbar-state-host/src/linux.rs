@@ -86,6 +86,7 @@ impl HostState {
                 },
                 progress,
                 attention,
+                overlay: None,
             });
         }
         if windows != self.windows {
@@ -106,6 +107,7 @@ impl HostState {
             host_generation: self.host_generation,
             snapshot_generation: self.snapshot_generation,
             windows: self.windows.clone(),
+            badges: Vec::new(),
             overflowed: false,
         }
     }

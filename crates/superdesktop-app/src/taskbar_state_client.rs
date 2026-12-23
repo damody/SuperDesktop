@@ -11,7 +11,7 @@ use std::{
 };
 
 use shell_provider_protocol::{
-    TaskbarStateHostRequest, TaskbarStateHostResponse, TaskbarStateSnapshot, TaskbarWindowState,
+    TaskbarApplicationBadge, TaskbarStateHostRequest, TaskbarStateHostResponse, TaskbarStateSnapshot, TaskbarWindowState,
     Validate,
 };
 
@@ -217,6 +217,7 @@ pub struct TaskbarStateReconciler {
     host_generation: u64,
     snapshot_generation: u64,
     windows: BTreeMap<(isize, u32), TaskbarWindowState>,
+    badges: Vec<TaskbarApplicationBadge>,
 }
 
 impl TaskbarStateReconciler {
@@ -252,10 +253,11 @@ impl TaskbarStateReconciler {
                 )
             })
             .collect();
-        if self.windows == windows {
+        if self.windows == windows && self.badges == snapshot.badges {
             return false;
         }
         self.windows = windows;
+        self.badges = snapshot.badges;
         true
     }
 
@@ -263,9 +265,14 @@ impl TaskbarStateReconciler {
         &self.windows
     }
 
+    pub fn badges(&self) -> &[TaskbarApplicationBadge] {
+        &self.badges
+    }
+
     pub fn provider_unavailable(&mut self) -> bool {
-        let changed = !self.windows.is_empty();
+        let changed = !self.windows.is_empty() || !self.badges.is_empty();
         self.windows.clear();
+        self.badges.clear();
         changed
     }
 }
@@ -290,7 +297,9 @@ mod tests {
                 },
                 progress: TaskbarProgressState::none(),
                 attention: TaskbarAttentionState::none(),
+                overlay: None,
             }],
+            badges: Vec::new(),
             overflowed: false,
         };
         TaskbarStateUpdate {
