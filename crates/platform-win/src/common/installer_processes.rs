@@ -47,6 +47,40 @@ const HELPER_IMAGES: &[&str] = &[
     "superdesktop-indexed-search.exe",
 ];
 
+pub const SUPERDESKTOP_ACTIVE: &str = "SuperDesktop is active. Close the preview or return to default Explorer on the taskbar, then retry.";
+
+/// Closes a running SuperDesktop of this installation. Its guardian then brings
+/// Explorer and the Windows taskbar back before it exits.
+pub fn close_active_superdesktop(directory: &Path) -> Result<usize, String> {
+    let applications = matching_processes(directory, &PROTECTED_IMAGES[..1])?;
+    for (pid, inspected) in &applications {
+        // SAFETY: `inspected` keeps this process identity alive while the
+        // additional permission is requested; its image was verified above.
+        let process = match unsafe { OpenProcess(PROCESS_TERMINATE, false, *pid) } {
+            Ok(handle) => OwnedHandle(handle),
+            Err(_) if has_exited(inspected, 0)? => continue,
+            Err(error) => return Err(format!("open SuperDesktop {pid}: {error}")),
+        };
+        // SAFETY: as above.
+        if let Err(error) = unsafe { TerminateProcess(process.0, 1) }
+            && !has_exited(inspected, 0)?
+        {
+            return Err(format!("close SuperDesktop {pid}: {error}"));
+        }
+    }
+    for (pid, process) in &applications {
+        if !has_exited(process, 10_000)? {
+            return Err(format!("SuperDesktop did not exit: {pid}"));
+        }
+    }
+    for (pid, guardian) in matching_processes(directory, &PROTECTED_IMAGES[1..])? {
+        if !has_exited(&guardian, 40_000)? {
+            return Err(format!("SuperDesktop is still restoring Explorer: {pid}"));
+        }
+    }
+    Ok(applications.len())
+}
+
 /// Closes only idle SuperDesktop helpers inside the requested installation.
 /// An active desktop or Guardian blocks maintenance even through a directory alias.
 pub fn quiesce_idle_superdesktop_helpers(directory: &Path) -> Result<usize, String> {
@@ -101,6 +135,14 @@ pub fn quiesce_idle_superdesktop_helpers(directory: &Path) -> Result<usize, Stri
 }
 
 fn matching_helpers(directory: &Path) -> Result<Vec<(u32, OwnedHandle)>, String> {
+    if !matching_processes(directory, PROTECTED_IMAGES)?.is_empty() {
+        return Err(SUPERDESKTOP_ACTIVE.into());
+    }
+    matching_processes(directory, HELPER_IMAGES)
+}
+
+/// Running processes with one of these names whose image is in the directory.
+fn matching_processes(directory: &Path, names: &[&str]) -> Result<Vec<(u32, OwnedHandle)>, String> {
     // SAFETY: the snapshot API accepts a process-only flag and returns an owned handle.
     let snapshot = OwnedHandle(
         unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
@@ -121,8 +163,7 @@ fn matching_helpers(directory: &Path) -> Result<Vec<(u32, OwnedHandle)>, String>
             .position(|&unit| unit == 0)
             .unwrap_or(entry.szExeFile.len());
         let name = PathBuf::from(OsString::from_wide(&entry.szExeFile[..length]));
-        let protected = has_name(&name, PROTECTED_IMAGES);
-        if protected || has_name(&name, HELPER_IMAGES) {
+        if has_name(&name, names) {
             let pid = entry.th32ProcessID;
             // SAFETY: read-only inspection of a candidate from the process snapshot.
             let process = unsafe {
@@ -138,10 +179,7 @@ fn matching_helpers(directory: &Path) -> Result<Vec<(u32, OwnedHandle)>, String>
                     if let Some(image) = running_image(&process)?
                         && is_in_directory(&image, directory)?
                     {
-                        if has_name(&image, PROTECTED_IMAGES) {
-                            return Err("SuperDesktop is active. Close the preview or return to default Explorer on the taskbar, then retry.".into());
-                        }
-                        if has_name(&image, HELPER_IMAGES) {
+                        if has_name(&image, names) {
                             helpers.push((pid, process));
                         }
                     }

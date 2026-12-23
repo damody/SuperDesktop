@@ -107,6 +107,12 @@ pub fn run_product_for(
     #[cfg(windows)]
     if shell_active && let Err(error) = close_explorer_with_uac() {
         eprintln!("SuperDesktop error [explorer-uac]: {error}");
+        // The helper can fail after it already closed Explorer.
+        if let Err(recovery_error) =
+            platform_win::common::explorer_recovery::recover_explorer_shell()
+        {
+            eprintln!("SuperDesktop error [explorer-recovery]: {recovery_error}");
+        }
         if let Err(restore_error) = restore_default_explorer_registration() {
             eprintln!("SuperDesktop error [shell-registration-rollback]: {restore_error}");
         }

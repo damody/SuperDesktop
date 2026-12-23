@@ -206,6 +206,9 @@ pub enum ShellShutdownOutcome {
     Terminated { process_id: u32 },
 }
 
+/// Explorer can need several seconds to end while other programs use its windows.
+const EXPLORER_EXIT_WAIT_MS: u32 = 15_000;
+
 /// Closes only the current-session shell process whose executable matches the verified inbox
 /// Explorer. Every matching process is terminated by exact PID and its exit is observed before
 /// shell takeover continues.
@@ -271,7 +274,7 @@ pub fn shutdown_trusted_explorer_shell() -> Result<ShellShutdownOutcome, &'stati
             let _ = unsafe { CloseHandle(process) };
             return Err("explorer-shutdown-failed");
         }
-        if unsafe { WaitForSingleObject(process, 2_000) } != WAIT_OBJECT_0 {
+        if unsafe { WaitForSingleObject(process, EXPLORER_EXIT_WAIT_MS) } != WAIT_OBJECT_0 {
             let _ = unsafe { CloseHandle(process) };
             return Err("explorer-termination-not-observed");
         }
@@ -517,7 +520,7 @@ mod tests {
             "QueryFullProcessImageNameW",
             "observed == trusted.application",
             "TerminateProcess(process, 0)",
-            "WaitForSingleObject(process, 2_000)",
+            "WaitForSingleObject(process, EXPLORER_EXIT_WAIT_MS)",
             "recover_explorer_shell",
         ] {
             assert!(

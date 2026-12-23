@@ -1,12 +1,23 @@
 use std::{fs, io, path::Path};
 
 use platform_win::common::installer_processes::{
-    installation_paths_equal, quiesce_idle_superdesktop_helpers,
+    close_active_superdesktop, installation_paths_equal, quiesce_idle_superdesktop_helpers,
 };
 
 use crate::{ShellRegistry, WindowsShellRegistry};
 
 pub fn quiesce_installation(install_directory: &Path) -> Result<String, String> {
+    quiesce(install_directory, false)
+}
+
+/// Also closes a running SuperDesktop after the user agreed in the installer.
+pub fn close_and_quiesce(install_directory: &Path) -> Result<String, String> {
+    if !install_directory.is_absolute() {
+        return Err("install directory must be absolute".into());
+    }
+    if let Ok(directory) = fs::canonicalize(install_directory) {
+        close_active_superdesktop(&directory)?;
+    }
     quiesce(install_directory, false)
 }
 

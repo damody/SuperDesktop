@@ -17,6 +17,8 @@ use shell_provider_protocol::{
 const MAX_CONSECUTIVE_RESTARTS: u8 = 3;
 const RESTART_COOLDOWN: Duration = Duration::from_secs(10);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
+/// A new host first reads the notifications that Windows already keeps.
+const FIRST_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct NotificationClient {
     executable: PathBuf,
@@ -210,7 +212,12 @@ impl NotificationClient {
             return Some(self.finish(Err(reason)));
         }
         self.pending_snapshot = Some(PendingSnapshot {
-            deadline: Instant::now() + SNAPSHOT_TIMEOUT,
+            deadline: Instant::now()
+                + if same_connection {
+                    SNAPSHOT_TIMEOUT
+                } else {
+                    FIRST_SNAPSHOT_TIMEOUT
+                },
             known_generation,
         });
         None
