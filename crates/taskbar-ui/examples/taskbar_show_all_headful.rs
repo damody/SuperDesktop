@@ -205,7 +205,9 @@ pub(super) fn main() -> ExitCode {
             let context_log = event_log.clone();
             let flyout_log = event_log.clone();
             let callbacks = TaskbarCallbacks {
-                reorder_pin: None,
+                reorder_task: None,
+                task_gesture: None,
+                start_context: None,
                 start: Rc::new(move |invocation, _| {
                     trace(&start_log, format_args!("start {invocation:?}"))
                 }),

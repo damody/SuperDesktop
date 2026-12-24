@@ -28,7 +28,7 @@ impl WindowsGuiMetrics {
     pub const NOTIFICATION_OVERFLOW_COLUMNS: usize = 6;
 
     pub const TASKBAR_CONTEXT_WIDTH: f32 = 220.0;
-    pub const TASKBAR_CONTEXT_HEIGHT: f32 = 280.0;
+    pub const TASKBAR_CONTEXT_HEIGHT: f32 = 382.0;
     pub const SYSTEM_CONTEXT_WIDTH: f32 = 240.0;
     pub const CONTEXT_ROW_HEIGHT: f32 = 44.0;
     pub const CONTEXT_PADDING: f32 = 4.0;

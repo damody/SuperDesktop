@@ -442,7 +442,20 @@ pub type SystemControlContextCallback =
     Rc<dyn Fn(SystemControlContextKind, gpui::Point<gpui::Pixels>, &mut App)>;
 pub type TaskbarBackgroundContextCallback = Rc<dyn Fn(gpui::Point<gpui::Pixels>, &mut App)>;
 pub type TaskbarResizeCallback = Rc<dyn Fn(u8, &mut Window, &mut App) -> bool>;
-pub type TaskbarPinReorderCallback = Rc<dyn Fn(&str, &str)>;
+/// Moves the first task to the place of the second. Both are stable task ids.
+pub type TaskbarReorderCallback = Rc<dyn Fn(&str, &str)>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TaskGesture {
+    /// Ctrl+Shift+click.
+    NewInstanceElevated,
+    /// Shift+right-click.
+    WindowMenu,
+    /// Dragged files entered or left the button.
+    DragEnter,
+    DragLeave,
+}
+pub type TaskGestureCallback = Rc<dyn Fn(&str, TaskGesture, &mut App)>;
 
 fn taskbar_rows_for_logical_height(height: f32) -> u8 {
     ((height / WindowsGuiMetrics::TASKBAR_ROW_HEIGHT).round() as i32).clamp(1, 3) as u8
@@ -465,14 +478,14 @@ impl Render for NotificationTooltip {
 }
 
 #[derive(Clone)]
-struct TaskbarPinDrag {
-    application: String,
+struct TaskbarTaskDrag {
+    stable_id: String,
     name: String,
     icon: Option<Arc<RenderImage>>,
     tokens: TaskbarChromeTokens,
 }
 
-impl Render for TaskbarPinDrag {
+impl Render for TaskbarTaskDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
@@ -510,7 +523,9 @@ pub struct TaskbarCallbacks {
     pub open_task_files: Option<TaskFileDropCallback>,
     pub task_hover: TaskHoverCallback,
     pub task_context: TaskCallback,
-    pub reorder_pin: Option<TaskbarPinReorderCallback>,
+    pub reorder_task: Option<TaskbarReorderCallback>,
+    pub task_gesture: Option<TaskGestureCallback>,
+    pub start_context: Option<Rc<dyn Fn(&mut App)>>,
     pub taskbar_context: TaskbarBackgroundContextCallback,
     pub resize_rows: TaskbarResizeCallback,
     pub notification: NotificationCallback,
@@ -569,7 +584,14 @@ impl Render for TaskbarView {
             .callbacks
             .as_ref()
             .map(|value| Rc::clone(&value.task_context));
-        let reorder_pin = self.callbacks.as_ref().and_then(|value| value.reorder_pin.clone());
+        let reorder_task = self.callbacks.as_ref().and_then(|value| value.reorder_task.clone());
+        let task_gesture = self.callbacks.as_ref().and_then(|value| value.task_gesture.clone());
+        let start_context = self.callbacks.as_ref().and_then(|value| value.start_context.clone());
+        let wheel_volume = match &self.status.core.volume {
+            crate::ProviderState::Available(volume) => Some(*volume),
+            crate::ProviderState::Unavailable(_) => None,
+        }
+        .zip(self.callbacks.as_ref().map(|value| Rc::clone(&value.system_status)));
         let taskbar_context_callback = self
             .callbacks
             .as_ref()
@@ -901,6 +923,13 @@ impl Render for TaskbarView {
                             callback(LauncherInvocation::ToggleStart, cx);
                         }
                     })
+                    .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(gpui::MouseButton::Right, move |_, _, cx| {
+                        if let Some(callback) = &start_context {
+                            callback(cx);
+                        }
+                        cx.stop_propagation();
+                    })
                     .child(
                         symbol("taskbar/windows-start.svg")
                             .w(px(WindowsGuiMetrics::TRAY_ICON_EDGE))
@@ -1065,8 +1094,12 @@ impl Render for TaskbarView {
                         };
                         let indicator_width =
                             visual.indicator_width_for(show_labels, task_width);
-                        let pin_target = task.pinned_application.as_ref().zip(reorder_pin.as_ref())
-                            .filter(|_| available);
+                        let reorder = reorder_task.clone().filter(|_| available);
+                        let click_gesture = task_gesture.clone();
+                        let menu_gesture = task_gesture.clone();
+                        let drag_gesture = task_gesture.clone().filter(|_| available && task.group_size != 0);
+                        let gesture_id = stable_id.clone();
+                        let middle_launch = launch_target.clone().zip(launch_task.clone());
                         div()
                             .id(task.stable_id.clone())
                             .role(gpui::Role::Button)
@@ -1112,7 +1145,11 @@ impl Render for TaskbarView {
                             .when(available, move |element| {
                                 element
                                     .on_click(move |event, _, cx| {
-                                        if event.modifiers().shift {
+                                        if event.modifiers().shift && event.modifiers().control {
+                                            if let Some(gesture) = &click_gesture {
+                                                gesture(&stable_id, TaskGesture::NewInstanceElevated, cx);
+                                            }
+                                        } else if event.modifiers().shift {
                                             if let (Some(path), Some(launch)) = (&launch_target, &launch_task) {
                                                 launch(path, cx);
                                             }
@@ -1137,9 +1174,17 @@ impl Render for TaskbarView {
                                     .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
-                                    .on_mouse_up(gpui::MouseButton::Right, move |_, _, cx| {
-                                        if let Some(callback) = &context_callback {
+                                    .on_mouse_up(gpui::MouseButton::Right, move |event, _, cx| {
+                                        if event.modifiers.shift && let Some(gesture) = &menu_gesture {
+                                            gesture(&context_stable_id, TaskGesture::WindowMenu, cx);
+                                        } else if let Some(callback) = &context_callback {
                                             callback(&context_stable_id, cx);
+                                        }
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_up(gpui::MouseButton::Middle, move |_, _, cx| {
+                                        if let Some((path, launch)) = &middle_launch {
+                                            launch(path, cx);
                                         }
                                         cx.stop_propagation();
                                     })
@@ -1168,32 +1213,38 @@ impl Render for TaskbarView {
                                 });
                                 element
                             })
-                            .when_some(pin_target, |element, (application, reorder)| {
-                                let source = TaskbarPinDrag {
-                                    application: application.clone(),
+                            .when_some(drag_gesture, |element, gesture| {
+                                // Files held over a button bring its window forward.
+                                element.on_drag_move::<gpui::ExternalPaths>(move |event, _, cx| {
+                                    let inside = event.bounds.contains(&event.event.position);
+                                    gesture(
+                                        &gesture_id,
+                                        if inside { TaskGesture::DragEnter } else { TaskGesture::DragLeave },
+                                        cx,
+                                    );
+                                })
+                            })
+                            .when_some(reorder, |element, reorder| {
+                                let source = TaskbarTaskDrag {
+                                    stable_id: task.stable_id.clone(),
                                     name: task.name.clone(),
                                     icon: icon.clone(),
                                     tokens,
                                 };
-                                let highlight_target = application.clone();
-                                let drop_target = application.clone();
-                                let reorder = Rc::clone(reorder);
+                                let target = task.stable_id.clone();
                                 element
-                                    .on_drag(source, move |data: &TaskbarPinDrag, _, _, cx| {
+                                    .on_drag(source, move |data: &TaskbarTaskDrag, _, _, cx| {
                                         if let Some(callback) = &drag_hover_callback {
                                             callback(&drag_stable_id, false, cx);
                                         }
                                         cx.new(|_| data.clone())
                                     })
-                                    .drag_over::<TaskbarPinDrag>(move |style, source, _, _| {
-                                        if source.application.eq_ignore_ascii_case(&highlight_target) {
-                                            style
-                                        } else {
-                                            style.bg(rgb(tokens.hover)).border_2().border_color(rgb(tokens.focus))
+                                    // Buttons change places while the pointer moves, as in Windows.
+                                    .on_drag_move::<TaskbarTaskDrag>(move |event, _, cx| {
+                                        let source = &event.drag(cx).stable_id;
+                                        if *source != target && event.bounds.contains(&event.event.position) {
+                                            reorder(source, &target);
                                         }
-                                    })
-                                    .on_drop(move |source: &TaskbarPinDrag, _, _| {
-                                        reorder(&source.application, &drop_target);
                                     })
                             })
                             .when_some(icon, |element, icon| {
@@ -1355,6 +1406,20 @@ impl Render for TaskbarView {
                                 }
                                 cx.notify();
                             }))
+                            .when_some(wheel_volume, |element, (volume, callback)| {
+                                element.on_scroll_wheel(move |event, _, cx| {
+                                    let turned = event.delta.pixel_delta(px(20.)).y.as_f32();
+                                    let next = if turned > 0.0 {
+                                        volume.saturating_add(2).min(100)
+                                    } else if turned < 0.0 {
+                                        volume.saturating_sub(2)
+                                    } else {
+                                        return;
+                                    };
+                                    callback(SystemStatusAction::SetVolume(next), cx);
+                                    cx.stop_propagation();
+                                })
+                            })
                             .on_mouse_down(gpui::MouseButton::Right, move |event, _, cx| {
                                 if let Some(callback) = &volume_context_callback {
                                     callback(SystemControlContextKind::Volume, event.position, cx);

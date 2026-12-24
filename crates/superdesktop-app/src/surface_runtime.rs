@@ -72,7 +72,7 @@ use taskbar_ui::{
     SystemControlContextCommand, SystemControlContextKind, SystemControlContextView,
     SystemFlyoutKind, SystemFlyoutPresentation, SystemFlyoutTheme, SystemFlyoutView,
     SystemPerformanceView, SystemStatusAction, TaskAction, TaskBadge, TaskFlyoutView, TaskViewEffect, TaskViewModel, TaskViewSurface,
-    TaskbarCallbacks, TaskbarContextCommand, TaskbarContextView, TaskbarLayout, TaskbarSessionMode, TaskbarSettingId,
+    TaskGesture, TaskbarCallbacks, TaskbarContextCommand, TaskbarContextView, TaskbarLayout, TaskbarSessionMode, TaskbarSettingId,
     TaskbarSettingsEffect, TaskbarSettingsView, TaskbarView, TestClock, WindowsGuiMetrics,
     auto_hide_endpoints_for_edge, live_desktop_catalog, reduce_auto_hide, reset_live_desktop_catalog, resolve_desktop_locale,
 };
@@ -2714,6 +2714,7 @@ fn visible_tasks(
         windows
     };
     icon_cache.requested.clear();
+    begin_task_arrangement(&windows, pin_order);
     let mut compose = |windows| {
         group_task_windows(windows, pin_order, combine_groups, icon_edge, icon_cache, attention_windows)
     };
@@ -2775,6 +2776,190 @@ fn task_open_order(grouped: &mut BTreeMap<String, Vec<OwnedTaskWindow>>) -> BTre
     })
 }
 
+/// Where the user dragged the task buttons during this session.
+#[derive(Default)]
+struct TaskArrangement {
+    /// Lowercase application ids from first to last.
+    applications: Vec<String>,
+    /// Application and single window of each button that was last shown.
+    buttons: BTreeMap<String, (String, Option<String>)>,
+    /// A move waits until the buttons are shown in their new places.
+    pending: bool,
+}
+
+thread_local! {
+    static TASK_ARRANGEMENT: RefCell<TaskArrangement> = RefCell::default();
+}
+
+/// Forgets applications that left the taskbar before the buttons are composed.
+fn begin_task_arrangement(windows: &[OwnedTaskWindow], pin_order: &[String]) {
+    let live = windows
+        .iter()
+        .map(|window| window.application_identity.to_lowercase())
+        .chain(pin_order.iter().map(|pin| pin.to_lowercase()))
+        .collect::<BTreeSet<_>>();
+    TASK_ARRANGEMENT.with(|arrangement| {
+        let mut arrangement = arrangement.borrow_mut();
+        arrangement.applications.retain(|application| live.contains(application));
+        arrangement.buttons.clear();
+        arrangement.pending = false;
+    });
+}
+
+/// Moves one task button to the place of another one.
+fn move_task_button(source: &str, target: &str) -> bool {
+    TASK_ARRANGEMENT.with(|arrangement| {
+        let mut arrangement = arrangement.borrow_mut();
+        if arrangement.pending {
+            return false;
+        }
+        let (Some((source_application, source_window)), Some((target_application, target_window))) = (
+            arrangement.buttons.get(source).cloned(),
+            arrangement.buttons.get(target).cloned(),
+        ) else {
+            return false;
+        };
+        let moved = if source_application.eq_ignore_ascii_case(&target_application) {
+            let mut windows = arrangement
+                .buttons
+                .values()
+                .filter(|(application, _)| application.eq_ignore_ascii_case(&source_application))
+                .filter_map(|(_, window)| window.clone())
+                .collect::<Vec<_>>();
+            source_window.zip(target_window).is_some_and(|(source, target)| {
+                TASK_FIRST_SEEN.with(|seen| {
+                    let seen = &mut seen.borrow_mut().1;
+                    windows.sort_by_key(|window| seen.get(window).copied());
+                    let places = windows
+                        .iter()
+                        .filter_map(|window| seen.get(window).copied())
+                        .collect::<Vec<_>>();
+                    if places.len() != windows.len()
+                        || !move_taskbar_pin(&mut windows, &source, &target)
+                    {
+                        return false;
+                    }
+                    for (window, place) in windows.iter().zip(places) {
+                        seen.insert(window.clone(), place);
+                    }
+                    true
+                })
+            })
+        } else {
+            move_taskbar_pin(
+                &mut arrangement.applications,
+                &source_application.to_lowercase(),
+                &target_application.to_lowercase(),
+            )
+        };
+        arrangement.pending = moved;
+        moved
+    })
+}
+
+/// The pinned applications in the order of their buttons.
+fn arranged_pins(pins: &[String]) -> Vec<String> {
+    let mut pins = pins.to_vec();
+    TASK_ARRANGEMENT.with(|arrangement| {
+        let arrangement = arrangement.borrow();
+        pins.sort_by_cached_key(|pin| {
+            let pin = pin.to_lowercase();
+            arrangement
+                .applications
+                .iter()
+                .position(|application| *application == pin)
+                .unwrap_or(usize::MAX)
+        });
+    });
+    pins
+}
+
+fn task_button_application(stable_id: &str) -> Option<String> {
+    TASK_ARRANGEMENT.with(|arrangement| {
+        arrangement.borrow().buttons.get(stable_id).map(|(application, _)| application.clone())
+    })
+}
+
+#[cfg(windows)]
+fn show_task_window_menu(stable_id: &str) {
+    if pinned_application(stable_id).is_some() || !group_window_ids(stable_id).is_empty() {
+        return;
+    }
+    let shown = task_hwnd(stable_id)
+        .is_some_and(|hwnd| platform_win::common::taskbar::show_window_system_menu(hwnd).is_ok());
+    trace_action(if shown { "task:window-menu-shown" } else { "task:window-menu-rejected" });
+}
+
+#[cfg(not(windows))]
+fn show_task_window_menu(_: &str) {}
+
+#[cfg(windows)]
+fn launch_task_elevated(stable_id: &str, executor: &gpui::BackgroundExecutor) {
+    let Some(application) = task_button_application(stable_id) else {
+        return;
+    };
+    executor
+        .spawn(async move {
+            use platform_win::common::desktop::{
+                AssociationAdmission, launch_desktop_application_elevated,
+            };
+            let launched = matches!(
+                launch_desktop_application_elevated(Path::new(&application)),
+                Ok(AssociationAdmission::Launched)
+            );
+            trace_action(if launched {
+                "task:elevated-instance-launched"
+            } else {
+                "task:elevated-instance-rejected"
+            });
+        })
+        .detach();
+}
+
+#[cfg(not(windows))]
+fn launch_task_elevated(_: &str, _: &gpui::BackgroundExecutor) {}
+
+/// Arranges the open windows of one monitor, as the Windows taskbar menu does.
+#[cfg(windows)]
+fn arrange_monitor_windows(command: TaskbarContextCommand, monitor: &MonitorRecord) {
+    use platform_win::common::taskbar::{WindowArrangement, arrange_windows, task_window_monitor_name};
+
+    let arrangement = match command {
+        TaskbarContextCommand::CascadeWindows => WindowArrangement::Cascade,
+        TaskbarContextCommand::StackWindows => WindowArrangement::Stacked,
+        _ => WindowArrangement::SideBySide,
+    };
+    let windows = snapshot_task_windows()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|window| window.is_switchable() && window.visible && !window.minimized)
+        .map(|window| window.hwnd_identity)
+        .filter(|&window| {
+            task_window_monitor_name(window).is_some_and(|name| name == monitor.device_name)
+        })
+        .collect::<Vec<_>>();
+    let area = &monitor.work_area;
+    let arranged = arrange_windows(arrangement, &windows, (area.left, area.top, area.right, area.bottom));
+    trace_action(if arranged { "taskbar:windows-arranged" } else { "taskbar:windows-arrange-rejected" });
+}
+
+#[cfg(not(windows))]
+fn arrange_monitor_windows(_: TaskbarContextCommand, _: &MonitorRecord) {}
+
+#[cfg(windows)]
+fn open_start_context_menu(catalog: Catalog) {
+    let opened = platform_win::common::quick_link_menu::show_quick_link_menu(
+        &catalog.t("desktop-start-context-administrator"),
+    );
+    trace_action(if opened { "start:quick-link-menu" } else { "start:quick-link-menu-unavailable" });
+}
+
+#[cfg(not(windows))]
+fn open_start_context_menu(_: Catalog) {}
+
+/// Time that dragged files rest on a button before its window comes forward.
+const TASK_DRAG_ACTIVATE_MS: u64 = 500;
+
 fn group_task_windows(
     windows: Vec<OwnedTaskWindow>,
     pin_order: &[String],
@@ -2824,6 +3009,21 @@ fn group_task_windows(
             .then_with(|| order.get(left).cmp(&order.get(right)))
             .then_with(|| left.cmp(right))
     });
+    // New applications take the next free place. The stable sort keeps the
+    // windows of one application together.
+    TASK_ARRANGEMENT.with(|arrangement| {
+        let mut arrangement = arrangement.borrow_mut();
+        for (application, _) in &groups {
+            let application = application.to_lowercase();
+            if !arrangement.applications.contains(&application) {
+                arrangement.applications.push(application);
+            }
+        }
+        groups.sort_by_cached_key(|(application, _)| {
+            let application = application.to_lowercase();
+            arrangement.applications.iter().position(|placed| *placed == application)
+        });
+    });
     groups.into_iter()
         .take(MAX_TASKBAR_ITEMS)
         .map(|(application, windows)| {
@@ -2855,6 +3055,15 @@ fn group_task_windows(
                     .to_owned()
             };
             let launch_target = Path::new(&application).is_absolute().then(|| application.clone());
+            TASK_ARRANGEMENT.with(|arrangement| {
+                arrangement.borrow_mut().buttons.insert(
+                    stable_id.clone(),
+                    (
+                        application.clone(),
+                        (group_size == 1).then(|| windows[0].window_identity.clone()),
+                    ),
+                );
+            });
             let icon = icon_cache.icon(TaskIconSource {
                 window: windows.first().map(|window| (window.hwnd_identity, window.process_id)),
                 application,
@@ -5792,6 +6001,7 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                 let context_persisted_settings = Rc::clone(&persisted_settings);
                 let context_leases = Rc::clone(&leases);
                 let pin_order_store = Rc::clone(&settings_store);
+                let task_drag_hover = Rc::new(RefCell::new((String::new(), 0u64)));
                 let pin_order_target = Rc::clone(&settings_target);
                 let pin_order_settings = Rc::clone(&persisted_settings);
                 let (production_taskbar_settings, reduce_motion) = {
@@ -6042,6 +6252,9 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                         let active_preview_for_hover = Rc::clone(&active_preview_hwnd);
                         let active_preview_for_context = Rc::clone(&active_preview_hwnd);
                         let hover_preview_for_context = Rc::clone(&hover_preview_controller);
+                        let active_preview_for_gesture = Rc::clone(&active_preview_hwnd);
+                        let hover_preview_for_gesture = Rc::clone(&hover_preview_controller);
+                        let flyout_window_for_gesture = Rc::clone(&flyout_window_for_context_seed);
                         let flyout_window_for_context =
                             Rc::clone(&flyout_window_for_context_seed);
                         let mut view = TaskbarView {
@@ -6066,19 +6279,85 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                         alignment: production_taskbar_settings.alignment,
                         locked: production_taskbar_settings.locked,
                         callbacks: Some(TaskbarCallbacks {
-                            reorder_pin: Some(Rc::new(move |source, target| {
+                            reorder_task: Some(Rc::new(move |source, target| {
+                                if !move_task_button(source, target) {
+                                    return;
+                                }
+                                trace_action("taskbar:task-moved");
                                 let mut next = pin_order_settings.borrow().clone();
-                                if move_taskbar_pin(&mut next.taskbar.pins, source, target) {
+                                let pins = arranged_pins(&next.taskbar.pins);
+                                if pins != next.taskbar.pins {
+                                    next.taskbar.pins = pins;
                                     match pin_order_store.borrow_mut().save(&pin_order_target, &next) {
                                         Ok(saved) => {
                                             *pin_order_settings.borrow_mut() = saved;
-                                            platform_win::common::taskbar::request_taskbar_refresh();
                                             trace_action("taskbar:pin-order-saved");
                                         }
                                         Err(error) => report_error("taskbar:pin-order-save", error),
                                     }
                                 }
+                                platform_win::common::taskbar::request_taskbar_refresh();
                             })),
+                            task_gesture: Some(Rc::new(move |stable_id, gesture, app| match gesture {
+                                TaskGesture::NewInstanceElevated => {
+                                    launch_task_elevated(stable_id, app.background_executor());
+                                }
+                                TaskGesture::WindowMenu => {
+                                    // An open preview would take the focus and close the menu.
+                                    hover_preview_for_gesture.borrow_mut().cancel();
+                                    if let Some(preview) = flyout_window_for_gesture.borrow_mut().take() {
+                                        let _ = preview.handle.update(app, |_, window, _| window.remove_window());
+                                    }
+                                    active_preview_for_gesture.set(0);
+                                    show_task_window_menu(stable_id);
+                                }
+                                TaskGesture::DragLeave => {
+                                    let mut hovered = task_drag_hover.borrow_mut();
+                                    if hovered.0 == stable_id {
+                                        hovered.0.clear();
+                                        hovered.1 += 1;
+                                    }
+                                }
+                                TaskGesture::DragEnter => {
+                                    let token = {
+                                        let mut hovered = task_drag_hover.borrow_mut();
+                                        if hovered.0 == stable_id {
+                                            return;
+                                        }
+                                        *hovered = (stable_id.to_owned(), hovered.1 + 1);
+                                        hovered.1
+                                    };
+                                    let hovered = Rc::clone(&task_drag_hover);
+                                    let stable_id = stable_id.to_owned();
+                                    let background = app.background_executor().clone();
+                                    let async_app = app.to_async();
+                                    app.foreground_executor()
+                                        .spawn(async move {
+                                            background
+                                                .timer(Duration::from_millis(TASK_DRAG_ACTIVATE_MS))
+                                                .await;
+                                            let _ = async_app.try_update(|app| {
+                                                if *hovered.borrow() != (stable_id.clone(), token)
+                                                    || !app.has_active_drag()
+                                                    || !group_window_ids(&stable_id).is_empty()
+                                                {
+                                                    return;
+                                                }
+                                                let activated = platform_win::common::taskbar::apply_switchable_window_action(
+                                                    &stable_id,
+                                                    platform_win::common::taskbar::WindowAction::RestoreAndActivate,
+                                                );
+                                                trace_action(if activated.is_ok() {
+                                                    "task:drag-hover-activated"
+                                                } else {
+                                                    "task:drag-hover-rejected"
+                                                });
+                                            });
+                                        })
+                                        .detach();
+                                }
+                            })),
+                            start_context: Some(Rc::new(move |_| open_start_context_menu(active_catalog))),
                             start: Rc::new(move |invocation, app| {
                                 guard_ui_action("start", || {
                                 trace_action("start");
@@ -6806,6 +7085,13 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                                                             Err(_) => trace_action(
                                                                 "taskbar:context-setting-save-rejected",
                                                             ),
+                                                        }
+                                                    }
+                                                    TaskbarContextCommand::CascadeWindows
+                                                    | TaskbarContextCommand::StackWindows
+                                                    | TaskbarContextCommand::SideBySideWindows => {
+                                                        if let Some(monitor) = current_taskbar_monitor(&monitor_for_action) {
+                                                            arrange_monitor_windows(command, &monitor);
                                                         }
                                                     }
                                                     TaskbarContextCommand::ShowDesktop => {
@@ -9789,6 +10075,7 @@ mod live_parity_tests {
             foreground: false,
         };
         let order = |windows: Vec<super::OwnedTaskWindow>| {
+            super::begin_task_arrangement(&windows, &[]);
             super::group_task_windows(
                 windows, &[], false, 32, &mut super::TaskIconCache::default(), &BTreeSet::new(),
             )
@@ -9807,6 +10094,59 @@ mod live_parity_tests {
         assert_eq!(order(vec![window("m.exe", "m3"), window("a.exe", "a1")]), ["a1", "m3"]);
         let many = (0..40).map(|index| window("m.exe", &format!("w{index:02}"))).collect();
         assert_eq!(order(many).len(), 40);
+    }
+
+    #[test]
+    fn dragged_taskbar_buttons_change_places_and_keep_them() {
+        let window = |application: &str, identity: &str| super::OwnedTaskWindow {
+            hwnd_identity: 1,
+            process_id: 1,
+            window_identity: identity.into(),
+            application_identity: application.into(),
+            title: identity.into(),
+            visible: true,
+            tool_window: false,
+            cloaked: false,
+            owned_transient: false,
+            minimized: false,
+            foreground: false,
+        };
+        let pins = [r"C:\Apps\Pinned.exe".to_owned(), r"C:\Apps\Other.exe".to_owned()];
+        let open = || {
+            vec![window("a.exe", "a1"), window("a.exe", "a2"), window("b.exe", "b1"), window("c.exe", "c1")]
+        };
+        let order = |windows: Vec<super::OwnedTaskWindow>| {
+            super::begin_task_arrangement(&windows, &pins);
+            super::group_task_windows(
+                windows, &pins, false, 32, &mut super::TaskIconCache::default(), &BTreeSet::new(),
+            )
+            .into_iter()
+            .map(|task| task.stable_id)
+            .collect::<Vec<_>>()
+        };
+        let pinned = format!("{}{}", super::PINNED_TASK_PREFIX, pins[0]);
+        let other = format!("{}{}", super::PINNED_TASK_PREFIX, pins[1]);
+        assert_eq!(order(open()), [pinned.as_str(), other.as_str(), "a1", "a2", "b1", "c1"]);
+
+        // A whole application moves. A second request waits for the new layout.
+        assert!(super::move_task_button("c1", "a2"));
+        assert!(!super::move_task_button("c1", "a1"));
+        assert_eq!(order(open()), [pinned.as_str(), other.as_str(), "c1", "a1", "a2", "b1"]);
+        // Windows of one application change places among themselves.
+        assert!(super::move_task_button("a2", "a1"));
+        assert_eq!(order(open()), [pinned.as_str(), other.as_str(), "c1", "a2", "a1", "b1"]);
+        // A running application can stand between and before the pinned ones.
+        assert!(super::move_task_button("b1", &pinned));
+        assert!(!super::move_task_button("missing", "a1"));
+        assert_eq!(order(open()), ["b1", pinned.as_str(), other.as_str(), "c1", "a2", "a1"]);
+        assert!(super::move_task_button(&pinned, &other));
+        assert_eq!(order(open()), ["b1", other.as_str(), pinned.as_str(), "c1", "a2", "a1"]);
+        assert_eq!(super::arranged_pins(&pins), [pins[1].clone(), pins[0].clone()]);
+
+        // A closed application gives up its place. The others keep theirs.
+        let without_c = || vec![window("a.exe", "a1"), window("a.exe", "a2"), window("b.exe", "b1")];
+        assert_eq!(order(without_c()), ["b1", other.as_str(), pinned.as_str(), "a2", "a1"]);
+        assert_eq!(order(open()), ["b1", other.as_str(), pinned.as_str(), "a2", "a1", "c1"]);
     }
 
     #[test]
@@ -10884,7 +11224,7 @@ mod live_parity_tests {
             super::taskbar_context_placement(&monitor, false, 2, point(px(9_999.), px(0.)));
         assert!(left >= -1280.0);
         assert!(left + width <= 0.0);
-        assert_eq!(top, 325.3333);
+        assert_eq!(top, 223.33331);
         assert_eq!(height, super::WindowsGuiMetrics::TASKBAR_CONTEXT_HEIGHT);
         let settings = super::taskbar_settings_options(&monitor);
         let Some(WindowBounds::Windowed(settings)) = settings.window_bounds else {

@@ -370,6 +370,36 @@ pub fn launch_desktop_application(path: &Path) -> Result<AssociationAdmission, D
     launch_association_with_show(path, SW_SHOWNORMAL, true)
 }
 
+/// Starts the application with the "Run as administrator" consent prompt.
+pub fn launch_desktop_application_elevated(path: &Path) -> Result<AssociationAdmission, DesktopPlatformError> {
+    if !is_desktop_executable_path(path) || !path.is_file() {
+        return Ok(AssociationAdmission::ValidationFailed);
+    }
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| DesktopPlatformError::Association(error.to_string()))?;
+    let file = super::icon::shell_compatible_path(&canonical);
+    let directory = canonical.parent().map(super::icon::shell_compatible_path);
+    let verb = windows::core::w!("runas");
+    // SAFETY: every string is NUL-terminated and outlives the synchronous call.
+    unsafe {
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            lpVerb: verb,
+            lpFile: PCWSTR(file.as_ptr()),
+            lpDirectory: directory.as_ref().map_or(PCWSTR::null(), |path| PCWSTR(path.as_ptr())),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        // Declining the consent prompt is reported as a failed launch.
+        Ok(if ShellExecuteExW(&mut info).is_ok() {
+            AssociationAdmission::Launched
+        } else {
+            AssociationAdmission::LaunchFailed
+        })
+    }
+}
+
 pub fn is_taskbar_file_drop_application(path: &Path) -> bool {
     is_desktop_executable_path(path)
         && !path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("ApplicationFrameHost.exe"))

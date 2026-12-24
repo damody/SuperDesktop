@@ -384,6 +384,64 @@ pub fn task_manager_path() -> Result<std::path::PathBuf, &'static str> {
     Ok(canonical)
 }
 
+/// Asks a window to show its own system menu at the pointer, as Shift+right-click
+/// on a Windows taskbar button does.
+pub fn show_window_system_menu(hwnd_identity: isize) -> Result<(), String> {
+    const WM_POPUPSYSTEMMENU: u32 = 0x0313;
+    let hwnd = HWND(hwnd_identity as *mut c_void);
+    let mut point = POINT::default();
+    // SAFETY: the handle is only tested and posted to; `point` is writable.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return Err("task-window-retired".into());
+        }
+        GetCursorPos(&mut point).map_err(|error| error.to_string())?;
+        // The menu closes on an outside click only for the foreground window.
+        if !IsIconic(hwnd).as_bool() {
+            let _ = SetForegroundWindow(hwnd);
+        }
+        let position = ((point.y as u16 as isize) << 16) | point.x as u16 as isize;
+        PostMessageW(Some(hwnd), WM_POPUPSYSTEMMENU, Default::default(), LPARAM(position))
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WindowArrangement {
+    Cascade,
+    Stacked,
+    SideBySide,
+}
+
+/// Arranges the given windows inside an area of the screen.
+pub fn arrange_windows(
+    arrangement: WindowArrangement,
+    windows: &[isize],
+    (left, top, right, bottom): (i32, i32, i32, i32),
+) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CascadeWindows, MDITILE_HORIZONTAL, MDITILE_VERTICAL, MDITILE_ZORDER, TileWindows,
+    };
+    let windows = windows
+        .iter()
+        .map(|&window| HWND(window as *mut c_void))
+        .collect::<Vec<_>>();
+    if windows.is_empty() {
+        return false;
+    }
+    let area = RECT { left, top, right, bottom };
+    let area = Some(&raw const area);
+    // SAFETY: the area and the window handles are valid for the duration of the call.
+    let arranged = unsafe {
+        match arrangement {
+            WindowArrangement::Cascade => CascadeWindows(None, MDITILE_ZORDER, area, Some(&windows)),
+            WindowArrangement::Stacked => TileWindows(None, MDITILE_HORIZONTAL, area, Some(&windows)),
+            WindowArrangement::SideBySide => TileWindows(None, MDITILE_VERTICAL, area, Some(&windows)),
+        }
+    };
+    arranged != 0
+}
+
 pub fn launch_task_manager() -> Result<u32, &'static str> {
     let canonical = task_manager_path()?;
     let child = Command::new(&canonical)
@@ -2602,6 +2660,54 @@ mod tests {
                 !production.contains(forbidden),
                 "delegated context launch: {forbidden}"
             );
+        }
+    }
+
+    #[test]
+    fn windows_are_arranged_side_by_side_and_stacked_inside_the_area() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        };
+        let area = (200, 200, 1000, 800);
+        // SAFETY: the two test windows belong to this thread and are destroyed below.
+        let windows = [0, 1].map(|_| unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("arrange"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                300,
+                300,
+                320,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        });
+        let ids = windows.map(|window| window.0 as isize);
+        let rects = || {
+            windows.map(|window| {
+                let mut rect = RECT::default();
+                unsafe { GetWindowRect(window, &mut rect) }.unwrap();
+                rect
+            })
+        };
+        assert!(arrange_windows(WindowArrangement::SideBySide, &ids, area));
+        let [first, second] = rects();
+        assert!(first.right <= second.left + 20 || second.right <= first.left + 20);
+        assert!(arrange_windows(WindowArrangement::Stacked, &ids, area));
+        let [first, second] = rects();
+        assert!(first.bottom <= second.top + 20 || second.bottom <= first.top + 20);
+        // A process without DPI awareness sees scaled coordinates.
+        assert!(first.right.max(second.right) - first.left.min(second.left) <= area.2 - area.0 + 40);
+        assert!(first.bottom.max(second.bottom) - first.top.min(second.top) <= area.3 - area.1 + 40);
+        assert!(arrange_windows(WindowArrangement::Cascade, &ids, area));
+        assert!(!arrange_windows(WindowArrangement::Cascade, &[], area));
+        for window in windows {
+            unsafe { DestroyWindow(window) }.unwrap();
         }
     }
 }

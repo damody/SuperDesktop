@@ -337,6 +337,9 @@ const fn setting_glyph(id: TaskbarSettingId) -> &'static str {
 pub enum TaskbarContextCommand {
     CycleSearchMode,
     ToggleTaskView,
+    CascadeWindows,
+    StackWindows,
+    SideBySideWindows,
     ShowDesktop,
     ToggleLockTaskbar,
     OpenTaskManager,
@@ -369,10 +372,13 @@ pub struct TaskbarContextModel {
 }
 
 impl TaskbarContextModel {
-    pub const COMMANDS: [TaskbarContextCommand; 8] = [
+    pub const COMMANDS: [TaskbarContextCommand; 11] = [
         TaskbarContextCommand::OpenTaskbarSettings,
         TaskbarContextCommand::CycleSearchMode,
         TaskbarContextCommand::ToggleTaskView,
+        TaskbarContextCommand::CascadeWindows,
+        TaskbarContextCommand::StackWindows,
+        TaskbarContextCommand::SideBySideWindows,
         TaskbarContextCommand::ShowDesktop,
         TaskbarContextCommand::OpenTaskManager,
         TaskbarContextCommand::OpenSystemPerformance,
@@ -517,6 +523,9 @@ impl Render for TaskbarContextView {
                     let icon = match command {
                         TaskbarContextCommand::CycleSearchMode => "⌕",
                         TaskbarContextCommand::ToggleTaskView => "▣",
+                        TaskbarContextCommand::CascadeWindows => "❐",
+                        TaskbarContextCommand::StackWindows => "▤",
+                        TaskbarContextCommand::SideBySideWindows => "▥",
                         TaskbarContextCommand::ShowDesktop => "▭",
                         TaskbarContextCommand::ToggleLockTaskbar => {
                             if self.locked {
@@ -600,6 +609,9 @@ fn taskbar_context_label(
             catalog.t_args("desktop-context-search", &args)
         }
         TaskbarContextCommand::ToggleTaskView => catalog.t("desktop-context-task-view"),
+        TaskbarContextCommand::CascadeWindows => catalog.t("desktop-context-cascade-windows"),
+        TaskbarContextCommand::StackWindows => catalog.t("desktop-context-stack-windows"),
+        TaskbarContextCommand::SideBySideWindows => catalog.t("desktop-context-side-by-side-windows"),
         TaskbarContextCommand::ShowDesktop => catalog.t("desktop-context-show-desktop"),
         TaskbarContextCommand::OpenTaskManager => catalog.t("desktop-context-task-manager"),
         TaskbarContextCommand::OpenSystemPerformance => catalog.t("desktop-performance-title"),
@@ -1703,17 +1715,17 @@ mod tests {
         );
         model.move_selection(1);
         assert_eq!(model.selected(), 0);
-        assert_eq!(TaskbarContextModel::COMMANDS.len(), 8);
+        assert_eq!(TaskbarContextModel::COMMANDS.len(), 11);
         assert_eq!(
             TaskbarContextModel::COMMANDS[0],
             TaskbarContextCommand::OpenTaskbarSettings
         );
         assert_eq!(
-            TaskbarContextModel::COMMANDS[6],
+            TaskbarContextModel::COMMANDS[9],
             TaskbarContextCommand::ToggleLockTaskbar
         );
         assert_eq!(
-            TaskbarContextModel::COMMANDS[7],
+            TaskbarContextModel::COMMANDS[10],
             TaskbarContextCommand::ReturnToDefaultExplorer
         );
     }
