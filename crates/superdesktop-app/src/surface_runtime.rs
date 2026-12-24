@@ -3977,6 +3977,29 @@ fn apply_taskbar_monitor_update(
                 }
             }
             runtime.top_edge.store(top, Ordering::Release);
+        } else if moved
+            && !settings.auto_hide
+            && let Some(lease) = leases.iter_mut().find(|lease| lease.owns_window(raw))
+            && lease.appbar_registered()
+        {
+            // The space kept free still describes the old place, for example the
+            // previous screen resolution.
+            let bounds = &attached.monitor.bounds;
+            if lease
+                .reserve_taskbar_edge(
+                    ScreenRect {
+                        left: bounds.left,
+                        top: bounds.top,
+                        right: bounds.right,
+                        bottom: bounds.bottom,
+                    },
+                    geometry.height,
+                    attached.edge,
+                )
+                .is_err()
+            {
+                trace_action("taskbar:moved-appbar-rejected");
+            }
         }
         *applied = Some(geometry);
         if moved {
