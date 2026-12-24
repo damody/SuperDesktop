@@ -351,6 +351,8 @@ pub struct StartModel {
     pub power_open: bool,
     pub generation: u64,
     pub focused_result: Option<usize>,
+    /// The user chose the focused result with the keyboard.
+    focus_moved: bool,
     pinned: Vec<SearchResult>,
     recent: Vec<SearchResult>,
     all_apps: Vec<SearchResult>,
@@ -558,6 +560,7 @@ impl StartModel {
             .map(|&provider| (provider, SearchProviderState::Pending))
             .collect();
         self.focused_result = (!input.is_empty() && !self.results().is_empty()).then_some(0);
+        self.focus_moved = false;
         SearchQuery {
             generation: self.generation,
             text: self.query.clone(),
@@ -665,6 +668,18 @@ impl StartModel {
             .or_default()
             .extend(batch.results);
         self.reconcile_result_focus(focused_id);
+        // Files can arrive first. Enter must still open the application.
+        if !self.focus_moved
+            && self
+                .focused_result()
+                .is_some_and(|result| result.category != SearchCategory::Application)
+            && self
+                .results()
+                .first()
+                .is_some_and(|result| result.category == SearchCategory::Application)
+        {
+            self.focused_result = Some(0);
+        }
         true
     }
 
@@ -731,7 +746,8 @@ impl StartModel {
         });
         let query = input.to_lowercase();
         let mut seen = BTreeSet::new();
-        self.recent
+        let mut matches: Vec<_> = self
+            .recent
             .iter()
             .filter(|item| {
                 item.activation.enabled
@@ -744,8 +760,12 @@ impl StartModel {
             .take(6)
             .chain(output)
             .filter(|item| seen.insert(item.id.as_str()))
-            .take(100)
-            .collect()
+            .collect();
+        // Applications precede files, folders and settings. The stable sort keeps
+        // recent items and better matches first within each group.
+        matches.sort_by_key(|item| item.category != SearchCategory::Application);
+        matches.truncate(100);
+        matches
     }
 
     pub fn home_pins(&self) -> Vec<&SearchResult> {
@@ -780,6 +800,7 @@ impl StartModel {
     }
 
     pub fn move_focus(&mut self, delta: i32) {
+        self.focus_moved = true;
         let length = self.results().len();
         if length == 0 {
             self.focused_result = None;
@@ -3454,6 +3475,49 @@ mod tests {
             results: vec![result("stale", "Network")],
         }));
         assert!(start.results().is_empty());
+    }
+
+    #[test]
+    fn applications_precede_folders_and_take_the_automatic_focus() {
+        let folder = |id: &str, title: &str| {
+            let mut folder = result(id, title);
+            folder.category = SearchCategory::File;
+            folder
+        };
+        for moved in [false, true] {
+            let mut start = StartModel::default();
+            start.open();
+            start.record_recent(folder("folder:recent", "Blender files"));
+            let query = start.commit_query("blender");
+            for (provider, results) in [
+                (
+                    SearchProvider::Files,
+                    vec![folder("folder:a", "blender"), folder("folder:b", "Blender Foundation")],
+                ),
+                (
+                    SearchProvider::Applications,
+                    vec![result("path:z", "Blender 5.2"), result("path:y", "Uninstall Blender")],
+                ),
+            ] {
+                if moved && provider == SearchProvider::Applications {
+                    start.move_focus(1);
+                }
+                assert!(start.accept_batch(SearchBatch {
+                    generation: query.generation,
+                    provider,
+                    state: SearchProviderState::Complete,
+                    results,
+                }));
+            }
+            assert_eq!(
+                start.results().iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+                ["path:z", "path:y", "folder:recent", "folder:a", "folder:b"]
+            );
+            assert_eq!(
+                start.focused_result().unwrap().id,
+                if moved { "folder:a" } else { "path:z" }
+            );
+        }
     }
 
     #[test]

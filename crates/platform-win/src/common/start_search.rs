@@ -447,10 +447,19 @@ fn result_for_path(path: &Path, category: SearchCategory, directory: bool) -> Se
         title,
         subtitle: path
             .parent()
-            .map(|value| value.to_string_lossy().into_owned()),
+            .map(|value| displayed_path(&value.to_string_lossy())),
         category,
         score_milli: 0,
         activation: activation(format!("{command}:{path_text}")),
+    }
+}
+
+/// Canonical paths carry a prefix that users do not write.
+fn displayed_path(path: &str) -> String {
+    if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{share}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
     }
 }
 
@@ -632,6 +641,19 @@ mod tests {
         fs::remove_dir(root).unwrap();
         assert_eq!(loads.get(), 1);
         assert_eq!(restored, ["第一份.txt", "第二份.txt"]);
+    }
+
+    #[test]
+    fn result_locations_omit_the_canonical_path_prefix() {
+        for (path, location) in [
+            (r"\\?\C:\Program Files\Blender", r"C:\Program Files"),
+            (r"\\?\UNC\server\share\folder\Blender", r"\\server\share\folder"),
+            (r"C:\Tools\Blender", r"C:\Tools"),
+        ] {
+            let result = result_for_path(Path::new(path), SearchCategory::File, true);
+            assert_eq!(result.subtitle.as_deref(), Some(location));
+            assert_eq!(result.activation.id.0, format!("folder:{path}"));
+        }
     }
 
     #[test]
