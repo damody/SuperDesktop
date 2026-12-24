@@ -3985,6 +3985,19 @@ fn apply_taskbar_monitor_update(
     Ok(())
 }
 
+/// True when the space Windows keeps free does not end at the taskbar, so
+/// maximized windows would leave a gap or run underneath it.
+fn work_area_misses_taskbar(
+    monitor: &MonitorRecord,
+    geometry: TaskbarPhysicalGeometry,
+    edge: TaskbarEdge,
+) -> bool {
+    match edge {
+        TaskbarEdge::Bottom => monitor.work_area.bottom != geometry.top,
+        TaskbarEdge::Top => monitor.work_area.top != geometry.bottom,
+    }
+}
+
 fn taskbar_uses_monitor_bounds(
     shell: bool,
     explorer_shell_present: impl FnOnce() -> Result<bool, &'static str>,
@@ -8159,6 +8172,7 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                             .as_ref()
                             .map_or(0, |native| native.explorer_generation());
                         let mut reregister_appbars = false;
+                        let mut repaired_work_areas = std::collections::HashMap::<String, _>::new();
                         let count = refresh_taskbars.borrow().len();
                         let mut last_monitor_geometries = vec![None::<TaskbarPhysicalGeometry>; count];
                         let mut applied_taskbar_visibility = vec![None::<(bool, Option<FullscreenMonitor>)>; count];
@@ -8341,6 +8355,45 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                                             ));
                                         }
                                         let monitors = admitted_taskbar_monitors(snapshot.monitors, all_monitors);
+                                        if shell && taskbar_bounds_mode {
+                                            let taskbar = refresh_settings.borrow().taskbar.clone();
+                                            let reserved = !taskbar.auto_hide
+                                                && refresh_taskbar_leases
+                                                    .borrow()
+                                                    .iter()
+                                                    .any(ControlledShellCapability::appbar_registered);
+                                            for monitor in &monitors {
+                                                let geometry = taskbar_physical_geometry_at(
+                                                    monitor,
+                                                    true,
+                                                    taskbar.rows,
+                                                    edge,
+                                                );
+                                                if reserved
+                                                    && work_area_misses_taskbar(monitor, geometry, edge)
+                                                {
+                                                    // Ask once for each wrong value; another docked
+                                                    // bar may legitimately sit next to this one.
+                                                    if repaired_work_areas
+                                                        .insert(monitor.device_name.clone(), monitor.work_area.clone())
+                                                        != Some(monitor.work_area.clone())
+                                                    {
+                                                        // Removing first makes Windows work the
+                                                        // free space out again from scratch.
+                                                        for lease in refresh_taskbar_leases
+                                                            .borrow_mut()
+                                                            .iter_mut()
+                                                        {
+                                                            let _ = lease.remove_appbar();
+                                                        }
+                                                        reregister_appbars = true;
+                                                        trace_action("taskbar:work-area-repair");
+                                                    }
+                                                } else {
+                                                    repaired_work_areas.remove(&monitor.device_name);
+                                                }
+                                            }
+                                        }
                                         if beside_explorer
                                             && let Some(primary) = primary_taskbar_monitor(&monitors)
                                         {
@@ -10094,6 +10147,31 @@ mod live_parity_tests {
         assert_eq!(order(vec![window("m.exe", "m3"), window("a.exe", "a1")]), ["a1", "m3"]);
         let many = (0..40).map(|index| window("m.exe", &format!("w{index:02}"))).collect();
         assert_eq!(order(many).len(), 40);
+    }
+
+    #[test]
+    fn free_space_that_stops_short_of_the_taskbar_is_noticed() {
+        let bounds = platform_win::common::monitor_dpi_start::ScreenRect {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1600,
+        };
+        let mut monitor = MonitorRecord {
+            device_name: "DISPLAY1".into(),
+            primary: true,
+            bounds: bounds.clone(),
+            work_area: bounds,
+            dpi_x: 120,
+            dpi_y: 120,
+        };
+        let geometry = super::taskbar_physical_geometry_at(&monitor, true, 2, TaskbarEdge::Bottom);
+        monitor.work_area.bottom = geometry.top;
+        assert!(!super::work_area_misses_taskbar(&monitor, geometry, TaskbarEdge::Bottom));
+        monitor.work_area.bottom = 940;
+        assert!(super::work_area_misses_taskbar(&monitor, geometry, TaskbarEdge::Bottom));
+        monitor.work_area.bottom = monitor.bounds.bottom;
+        assert!(super::work_area_misses_taskbar(&monitor, geometry, TaskbarEdge::Bottom));
     }
 
     #[test]
