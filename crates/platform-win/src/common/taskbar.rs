@@ -517,6 +517,20 @@ pub fn set_owned_taskbar_dock(
     Ok(true)
 }
 
+/// The window in front when it belongs to another program; `None` while one
+/// of this program's own windows (or nothing) is in front.
+pub fn foreground_window_of_another_program() -> Option<isize> {
+    // SAFETY: both calls only read the current foreground window and its owner.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let mut owner_pid = 0;
+        (!hwnd.is_invalid()
+            && GetWindowThreadProcessId(hwnd, Some(&mut owner_pid)) != 0
+            && owner_pid != GetCurrentProcessId())
+        .then_some(hwnd.0 as isize)
+    }
+}
+
 pub fn physical_cursor_position() -> Result<(i32, i32), String> {
     let mut point = POINT::default();
     // SAFETY: GetCursorPos writes one initialized POINT and mutates no window.
@@ -1595,13 +1609,13 @@ pub fn apply_window_action(hwnd_identity: isize, action: WindowAction) -> Result
             let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
             Ok(())
         }
-        WindowAction::Activate => unsafe { SetForegroundWindow(hwnd) }
-            .ok()
-            .map_err(|e| e.to_string()),
+        WindowAction::Activate => bring_to_foreground(hwnd)
+            .then_some(())
+            .ok_or_else(|| "task-window-foreground-denied".into()),
         WindowAction::Restore => show_with_saved_placement(hwnd),
         WindowAction::RestoreAndActivate => {
             show_with_saved_placement(hwnd)?;
-            unsafe { SetForegroundWindow(hwnd).as_bool() }
+            bring_to_foreground(hwnd)
                 .then_some(())
                 .ok_or_else(|| "task-window-foreground-denied".into())
         }
@@ -1609,6 +1623,46 @@ pub fn apply_window_action(hwnd_identity: isize, action: WindowAction) -> Result
             unsafe { PostMessageW(Some(hwnd), WM_CLOSE, Default::default(), Default::default()) }
                 .map_err(|e| e.to_string())
         }
+    }
+}
+
+/// Puts a window in front of every other one and gives it the keyboard.
+///
+/// Windows refuses a plain request in several situations, for instance while
+/// another program holds the foreground lock, so this falls back to joining the
+/// input queue of the window currently in front, which is allowed to hand over.
+fn bring_to_foreground(hwnd: HWND) -> bool {
+    use windows::Win32::{
+        System::Threading::{AttachThreadInput, GetCurrentThreadId},
+        UI::WindowsAndMessaging::{BringWindowToTop, GetLastActivePopup, SwitchToThisWindow},
+    };
+    // SAFETY: every call takes handles that were just read from Windows and
+    // tolerates a window that closed in the meantime.
+    unsafe {
+        // A program showing a dialog expects the dialog, not its owner, in front.
+        let popup = GetLastActivePopup(hwnd);
+        let target = if !popup.is_invalid() && IsWindowVisible(popup).as_bool() {
+            popup
+        } else {
+            hwnd
+        };
+        let in_front = |target: HWND| GetForegroundWindow() == target;
+        if SetForegroundWindow(target).as_bool() && in_front(target) {
+            return true;
+        }
+        let current = GetCurrentThreadId();
+        let front = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let attached = front != 0 && front != current && AttachThreadInput(current, front, true).as_bool();
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+        if attached {
+            let _ = AttachThreadInput(current, front, false);
+        }
+        if in_front(target) {
+            return true;
+        }
+        SwitchToThisWindow(target, true);
+        in_front(target)
     }
 }
 
@@ -2710,4 +2764,41 @@ mod tests {
             unsafe { DestroyWindow(window) }.unwrap();
         }
     }
+    /// Takes the keyboard away from whatever is in front, so it only runs on request.
+    #[test]
+    #[ignore = "moves the foreground window on the real desktop"]
+    fn a_background_program_can_still_bring_a_window_to_the_front() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetForegroundWindow, WS_POPUP, WS_VISIBLE,
+        };
+        use windows::core::w;
+        let before = unsafe { GetForegroundWindow() };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("SuperDesktop foreground fixture"),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                64,
+                64,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create a visible test window");
+        assert_ne!(before, hwnd);
+        let result = apply_window_action(hwnd.0 as isize, WindowAction::Activate);
+        let front = unsafe { GetForegroundWindow() };
+        let _ = super::bring_to_foreground(before);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        assert_eq!(front, hwnd);
+        result.expect("the window came to the front");
+    }
+
 }

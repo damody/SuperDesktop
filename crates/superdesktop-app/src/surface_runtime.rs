@@ -6507,7 +6507,6 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                                 if !hidden_start_verification {
                                     platform_win::common::popup_focus::begin();
                                 }
-                                #[cfg(target_os = "linux")]
                                 let start_opened_at = Instant::now();
                                 let opened = app.open_window(options, move |window, cx| {
                                     if !hidden_start_verification {
@@ -6541,6 +6540,14 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                                                     {
                                                         window.activate_window();
                                                         trace_action("start:focus-reclaimed");
+                                                        return;
+                                                    }
+                                                    // Windows reports the new window as inactive
+                                                    // for a moment while it comes to the front.
+                                                    #[cfg(not(target_os = "linux"))]
+                                                    if !window.is_window_active()
+                                                        && start_opened_at.elapsed() < Duration::from_millis(400)
+                                                    {
                                                         return;
                                                     }
                                                     #[cfg(target_os = "linux")]
@@ -8197,6 +8204,8 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                             .as_ref()
                             .map_or(0, |native| native.explorer_generation());
                         let mut reregister_appbars = false;
+                        #[cfg(not(target_os = "linux"))]
+                        let mut last_foreign_foreground = None::<isize>;
                         let mut geometry_settle_until = None::<Instant>;
                         let mut repaired_work_areas = std::collections::HashMap::<String, _>::new();
                         let count = refresh_taskbars.borrow().len();
@@ -8881,6 +8890,21 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                                                 &refresh_alt_tab_window,
                                                 action == ShellHotkeyAction::AltTabCommit,
                                             );
+                                        }
+                                    }
+                                }
+                                #[cfg(not(target_os = "linux"))]
+                                {
+                                    // A pop-up that never got the focus is not told when the
+                                    // user moves on, so watch which program is in front.
+                                    let foreground =
+                                        platform_win::common::taskbar::foreground_window_of_another_program();
+                                    if foreground != last_foreign_foreground {
+                                        last_foreign_foreground = foreground;
+                                        if foreground.is_some() {
+                                            for surface in taskbars.iter() {
+                                                (surface.dismiss_popups)(app);
+                                            }
                                         }
                                     }
                                 }
