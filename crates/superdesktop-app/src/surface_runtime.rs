@@ -3256,6 +3256,8 @@ struct TaskbarPhysicalGeometry {
 
 const TASKBAR_MONITOR_RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 const TASKBAR_MONITOR_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+const TASKBAR_GEOMETRY_SETTLE: Duration = Duration::from_secs(3);
+const TASKBAR_GEOMETRY_SETTLE_INTERVAL: Duration = Duration::from_millis(150);
 
 #[derive(Clone)]
 struct TaskbarAutoHideRuntime {
@@ -8172,6 +8174,7 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                             .as_ref()
                             .map_or(0, |native| native.explorer_generation());
                         let mut reregister_appbars = false;
+                        let mut geometry_settle_until = None::<Instant>;
                         let mut repaired_work_areas = std::collections::HashMap::<String, _>::new();
                         let count = refresh_taskbars.borrow().len();
                         let mut last_monitor_geometries = vec![None::<TaskbarPhysicalGeometry>; count];
@@ -8318,6 +8321,7 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                                 // even when its intended geometry did not change.
                                 last_monitor_geometries.fill(None);
                                 monitor_update_pending = true;
+                                geometry_settle_until = Some(now + TASKBAR_GEOMETRY_SETTLE);
                                 task_windows.invalidate(now);
                                 next_monitor_refresh = now;
                             }
@@ -8338,7 +8342,23 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                             }
                             let mut layout_changed = false;
                             let refreshed_geometries = if now >= next_monitor_refresh {
-                                next_monitor_refresh = now + TASKBAR_MONITOR_RECONCILE_INTERVAL;
+                                // Windows keeps moving windows for a moment after a display
+                                // change, so look again quickly until it has settled.
+                                let settling = geometry_settle_until.is_some_and(|until| now < until);
+                                if !settling {
+                                    geometry_settle_until = None;
+                                }
+                                next_monitor_refresh = now
+                                    + if settling {
+                                        TASKBAR_GEOMETRY_SETTLE_INTERVAL
+                                    } else {
+                                        TASKBAR_MONITOR_RECONCILE_INTERVAL
+                                    };
+                                if !refresh_settings.borrow().taskbar.auto_hide {
+                                    // Compare against the real window each time, not against
+                                    // the last position this taskbar asked for.
+                                    last_monitor_geometries.fill(None);
+                                }
                                 let taskbar_bounds_mode = taskbar_uses_monitor_bounds(
                                     shell,
                                     trusted_explorer_shell_present,
