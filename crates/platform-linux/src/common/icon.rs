@@ -44,6 +44,11 @@ pub fn with_shell_icon_apartment<T>(load: impl FnOnce() -> T) -> T {
     load()
 }
 
+/// Same as [`shell_icon_for_path`]; icons here carry no shortcut badge.
+pub fn plain_shell_icon_for_path(path: &Path, edge: u32) -> Option<IconData> {
+    shell_icon_for_path(path, edge)
+}
+
 /// Icon for a filesystem item: `.desktop` files use their `Icon=`, folders
 /// and files use the theme's place/MIME icons.
 pub fn shell_icon_for_path(path: &Path, edge: u32) -> Option<IconData> {

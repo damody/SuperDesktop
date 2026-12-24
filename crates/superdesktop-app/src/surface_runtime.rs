@@ -2595,12 +2595,12 @@ struct TaskIconSource {
 
 impl TaskIconSource {
     fn load(&self) -> Option<IconData> {
-        use platform_win::common::icon::{shell_icon_for_path, window_icon};
+        use platform_win::common::icon::{plain_shell_icon_for_path, window_icon};
 
         let path = Path::new(&self.application);
         match self.window {
             Some((hwnd, _)) => window_icon(hwnd, path.is_file().then_some(path), self.edge),
-            None => shell_icon_for_path(path, self.edge),
+            None => plain_shell_icon_for_path(path, self.edge),
         }
     }
 }

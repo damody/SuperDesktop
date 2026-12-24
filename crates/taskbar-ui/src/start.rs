@@ -2955,7 +2955,7 @@ impl StartIconSource {
     fn load(self) -> Option<shell_provider_protocol::IconData> {
         match self {
             Self::File(path) if path.exists() => {
-                platform_win::common::icon::shell_icon_for_path(&path, 32)
+                platform_win::common::icon::plain_shell_icon_for_path(&path, 32)
             }
             Self::Packaged(aumid) => {
                 platform_win::common::start_search::packaged_application_icon(&aumid, 32)

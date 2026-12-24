@@ -15,8 +15,9 @@ use windows::{
         UI::{
             Shell::{
                 ExtractIconExW, SHFILEINFOW, SHGFI_ADDOVERLAYS, SHGFI_ICON, SHGFI_LARGEICON,
-                SHGetFileInfoW,
+                SHGFI_SYSICONINDEX, SHGetFileInfoW,
             },
+            Controls::{HIMAGELIST, ILD_TRANSPARENT, ImageList_GetIcon},
             WindowsAndMessaging::{
                 DI_NORMAL, DestroyIcon, DrawIconEx, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetIconInfo, ICONINFO,
                 HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, PrivateExtractIconsW, SMTO_ABORTIFHUNG,
@@ -147,13 +148,27 @@ pub fn with_shell_icon_apartment<T>(load: impl FnOnce() -> T) -> T {
 
 /// Gets the Shell-owned icon for a filesystem item and returns owned pixels.
 pub fn shell_icon_for_path(path: &Path, edge: u32) -> Option<IconData> {
+    shell_icon(path, edge, true)
+}
+
+/// Like [`shell_icon_for_path`], without the shortcut arrow and other badges
+/// that Windows draws over icons in folders.
+pub fn plain_shell_icon_for_path(path: &Path, edge: u32) -> Option<IconData> {
+    shell_icon(path, edge, false)
+}
+
+fn shell_icon(path: &Path, edge: u32, overlays: bool) -> Option<IconData> {
     let _apartment = ShellIconApartment::enter()?;
     let edge = edge.clamp(1, MAX_ICON_EDGE);
     let wide = shell_compatible_path(path);
-    for flags in [
-        SHGFI_ICON | SHGFI_LARGEICON | SHGFI_ADDOVERLAYS,
-        SHGFI_ICON | SHGFI_LARGEICON,
-    ] {
+    if !overlays && let Some(pixels) = system_list_icon(&wide, edge) {
+        return Some(pixels);
+    }
+    let plain = SHGFI_ICON | SHGFI_LARGEICON;
+    for flags in [overlays.then_some(plain | SHGFI_ADDOVERLAYS), Some(plain)]
+        .into_iter()
+        .flatten()
+    {
         let mut info = SHFILEINFOW::default();
         // SAFETY: the path is NUL terminated, info is valid for the call, and a
         // successful SHGFI_ICON result transfers ownership of hIcon to us.
@@ -177,6 +192,35 @@ pub fn shell_icon_for_path(path: &Path, edge: u32) -> Option<IconData> {
         }
     }
     executable_resource_icon(path, &wide, edge)
+}
+
+/// Takes the icon from the system icon list, where it is stored without the
+/// shortcut arrow that `SHGFI_ICON` draws over shortcut files.
+fn system_list_icon(wide: &[u16], edge: u32) -> Option<IconData> {
+    let mut info = SHFILEINFOW::default();
+    // SAFETY: the path is NUL terminated and info is valid for the call. With
+    // SHGFI_SYSICONINDEX the result is the system image list, owned by Windows.
+    let list = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut info),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_SYSICONINDEX | SHGFI_LARGEICON,
+        )
+    };
+    if list == 0 {
+        return None;
+    }
+    // SAFETY: the list handle came from the call above; the icon is caller-owned.
+    let icon = unsafe { ImageList_GetIcon(HIMAGELIST(list as isize), info.iIcon, ILD_TRANSPARENT) };
+    if icon.is_invalid() {
+        return None;
+    }
+    let pixels = icon_to_rgba(icon, edge);
+    // SAFETY: ImageList_GetIcon returned this caller-owned icon exactly once.
+    let _ = unsafe { DestroyIcon(icon) };
+    pixels
 }
 
 fn executable_resource_icon(path: &Path, wide: &[u16], edge: u32) -> Option<IconData> {
@@ -306,7 +350,7 @@ pub fn window_icon(hwnd_identity: isize, executable: Option<&Path>, edge: u32) -
             return Some(pixels);
         }
     }
-    executable.and_then(|path| shell_icon_for_path(path, edge))
+    executable.and_then(|path| plain_shell_icon_for_path(path, edge))
 }
 
 fn borrowed_window_icon(hwnd: HWND, kind: u32) -> Option<HICON> {
