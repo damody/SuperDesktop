@@ -1761,16 +1761,27 @@ fn set_taskbar_application_pin(
     }
 }
 
-fn move_taskbar_pin(pins: &mut [String], source: &str, target: &str) -> bool {
-    let Some(source) = pins.iter().position(|pin| pin.eq_ignore_ascii_case(source)) else {
+/// Puts `source` right before `target`, or right after it. Returns false when it already is
+/// there, so asking twice for the same place changes nothing.
+fn place_taskbar_item(items: &mut [String], source: &str, target: &str, after: bool) -> bool {
+    let Some(from) = items.iter().position(|item| item.eq_ignore_ascii_case(source)) else {
         return false;
     };
-    let Some(target) = pins.iter().position(|pin| pin.eq_ignore_ascii_case(target)) else {
+    let Some(target) = items.iter().position(|item| item.eq_ignore_ascii_case(target)) else {
         return false;
     };
-    match source.cmp(&target) {
-        std::cmp::Ordering::Less => pins[source..=target].rotate_left(1),
-        std::cmp::Ordering::Greater => pins[target..=source].rotate_right(1),
+    if from == target {
+        return false;
+    }
+    // The place counts the items that stay in front of the moved one.
+    let to = if from < target {
+        target - usize::from(!after)
+    } else {
+        target + usize::from(after)
+    };
+    match from.cmp(&to) {
+        std::cmp::Ordering::Less => items[from..=to].rotate_left(1),
+        std::cmp::Ordering::Greater => items[to..=from].rotate_right(1),
         std::cmp::Ordering::Equal => return false,
     }
     true
@@ -2783,8 +2794,6 @@ struct TaskArrangement {
     applications: Vec<String>,
     /// Application and single window of each button that was last shown.
     buttons: BTreeMap<String, (String, Option<String>)>,
-    /// A move waits until the buttons are shown in their new places.
-    pending: bool,
 }
 
 thread_local! {
@@ -2802,24 +2811,20 @@ fn begin_task_arrangement(windows: &[OwnedTaskWindow], pin_order: &[String]) {
         let mut arrangement = arrangement.borrow_mut();
         arrangement.applications.retain(|application| live.contains(application));
         arrangement.buttons.clear();
-        arrangement.pending = false;
     });
 }
 
-/// Moves one task button to the place of another one.
-fn move_task_button(source: &str, target: &str) -> bool {
+/// Puts one task button right before or after another one.
+fn move_task_button(source: &str, target: &str, after: bool) -> bool {
     TASK_ARRANGEMENT.with(|arrangement| {
         let mut arrangement = arrangement.borrow_mut();
-        if arrangement.pending {
-            return false;
-        }
         let (Some((source_application, source_window)), Some((target_application, target_window))) = (
             arrangement.buttons.get(source).cloned(),
             arrangement.buttons.get(target).cloned(),
         ) else {
             return false;
         };
-        let moved = if source_application.eq_ignore_ascii_case(&target_application) {
+        if source_application.eq_ignore_ascii_case(&target_application) {
             let mut windows = arrangement
                 .buttons
                 .values()
@@ -2835,7 +2840,7 @@ fn move_task_button(source: &str, target: &str) -> bool {
                         .filter_map(|window| seen.get(window).copied())
                         .collect::<Vec<_>>();
                     if places.len() != windows.len()
-                        || !move_taskbar_pin(&mut windows, &source, &target)
+                        || !place_taskbar_item(&mut windows, &source, &target, after)
                     {
                         return false;
                     }
@@ -2846,14 +2851,41 @@ fn move_task_button(source: &str, target: &str) -> bool {
                 })
             })
         } else {
-            move_taskbar_pin(
+            place_taskbar_item(
                 &mut arrangement.applications,
                 &source_application.to_lowercase(),
                 &target_application.to_lowercase(),
+                after,
             )
-        };
-        arrangement.pending = moved;
-        moved
+        }
+    })
+}
+
+/// The stable ids of the task buttons in the order the arrangement puts them.
+fn arranged_task_buttons() -> Vec<String> {
+    TASK_ARRANGEMENT.with(|arrangement| {
+        let arrangement = arrangement.borrow();
+        TASK_FIRST_SEEN.with(|seen| {
+            let seen = &seen.borrow().1;
+            let mut buttons = arrangement
+                .buttons
+                .iter()
+                .map(|(stable_id, (application, window))| {
+                    let application = application.to_lowercase();
+                    (
+                        arrangement
+                            .applications
+                            .iter()
+                            .position(|placed| *placed == application)
+                            .unwrap_or(usize::MAX),
+                        window.as_ref().and_then(|window| seen.get(window).copied()),
+                        stable_id.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            buttons.sort();
+            buttons.into_iter().map(|(_, _, stable_id)| stable_id).collect()
+        })
     })
 }
 
@@ -6343,9 +6375,9 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                         alignment: production_taskbar_settings.alignment,
                         locked: production_taskbar_settings.locked,
                         callbacks: Some(TaskbarCallbacks {
-                            reorder_task: Some(Rc::new(move |source, target| {
-                                if !move_task_button(source, target) {
-                                    return;
+                            reorder_task: Some(Rc::new(move |source, target, after| {
+                                if !move_task_button(source, target, after) {
+                                    return None;
                                 }
                                 trace_action("taskbar:task-moved");
                                 let mut next = pin_order_settings.borrow().clone();
@@ -6361,6 +6393,7 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                                     }
                                 }
                                 platform_win::common::taskbar::request_taskbar_refresh();
+                                Some(arranged_task_buttons())
                             })),
                             task_gesture: Some(Rc::new(move |stable_id, gesture, app| match gesture {
                                 TaskGesture::NewInstanceElevated => {
@@ -9642,16 +9675,27 @@ mod live_parity_tests {
     }
 
     #[test]
-    fn taskbar_pin_drop_moves_to_target_slot_without_losing_other_pins() {
+    fn taskbar_drag_places_item_on_the_pointer_side_of_the_target() {
         let mut pins = ["A.exe", "B.exe", "C.exe", "D.exe"].map(str::to_owned);
-        assert!(super::move_taskbar_pin(&mut pins, "a.EXE", "C.exe"));
+        assert!(super::place_taskbar_item(&mut pins, "a.EXE", "C.exe", true));
         assert_eq!(pins, ["B.exe", "C.exe", "A.exe", "D.exe"]);
-        assert!(super::move_taskbar_pin(&mut pins, "D.exe", "b.exe"));
+        assert!(super::place_taskbar_item(&mut pins, "D.exe", "b.exe", false));
         assert_eq!(pins, ["D.exe", "B.exe", "C.exe", "A.exe"]);
-        assert!(!super::move_taskbar_pin(&mut pins, "B.exe", "missing.exe"));
-        assert!(!super::move_taskbar_pin(&mut pins, "missing.exe", "B.exe"));
-        assert!(!super::move_taskbar_pin(&mut pins, "B.exe", "b.exe"));
-        assert_eq!(pins, ["D.exe", "B.exe", "C.exe", "A.exe"]);
+        // Dragging right stops in front of the target until the pointer crosses its middle.
+        assert!(super::place_taskbar_item(&mut pins, "D.exe", "C.exe", false));
+        assert_eq!(pins, ["B.exe", "D.exe", "C.exe", "A.exe"]);
+        assert!(super::place_taskbar_item(&mut pins, "D.exe", "C.exe", true));
+        assert_eq!(pins, ["B.exe", "C.exe", "D.exe", "A.exe"]);
+        // Dragging left stops behind the target until the pointer crosses its middle.
+        assert!(super::place_taskbar_item(&mut pins, "A.exe", "B.exe", true));
+        assert_eq!(pins, ["B.exe", "A.exe", "C.exe", "D.exe"]);
+        // The same request again, as a pointer resting on one side sends it, changes nothing.
+        assert!(!super::place_taskbar_item(&mut pins, "A.exe", "B.exe", true));
+        assert!(!super::place_taskbar_item(&mut pins, "A.exe", "C.exe", false));
+        assert!(!super::place_taskbar_item(&mut pins, "B.exe", "missing.exe", true));
+        assert!(!super::place_taskbar_item(&mut pins, "missing.exe", "B.exe", true));
+        assert!(!super::place_taskbar_item(&mut pins, "B.exe", "b.exe", true));
+        assert_eq!(pins, ["B.exe", "A.exe", "C.exe", "D.exe"]);
     }
 
     #[test]
@@ -10314,18 +10358,33 @@ mod live_parity_tests {
         let other = format!("{}{}", super::PINNED_TASK_PREFIX, pins[1]);
         assert_eq!(order(open()), [pinned.as_str(), other.as_str(), "a1", "a2", "b1", "c1"]);
 
-        // A whole application moves. A second request waits for the new layout.
-        assert!(super::move_task_button("c1", "a2"));
-        assert!(!super::move_task_button("c1", "a1"));
+        // A whole application moves in front of the one the pointer is over. The same request
+        // again, sent before the buttons are drawn in their new places, changes nothing.
+        assert!(super::move_task_button("c1", "a2", false));
+        assert!(!super::move_task_button("c1", "a1", false));
+        // The buttons are known in their new order before they are composed again.
+        assert_eq!(
+            super::arranged_task_buttons(),
+            [pinned.as_str(), other.as_str(), "c1", "a1", "a2", "b1"]
+        );
+        assert_eq!(order(open()), [pinned.as_str(), other.as_str(), "c1", "a1", "a2", "b1"]);
+        // Crossing the middle of a button puts the dragged one behind it, and back in front.
+        assert!(super::move_task_button("c1", "a1", true));
+        assert_eq!(order(open()), [pinned.as_str(), other.as_str(), "a1", "a2", "c1", "b1"]);
+        assert!(super::move_task_button("c1", "a2", false));
         assert_eq!(order(open()), [pinned.as_str(), other.as_str(), "c1", "a1", "a2", "b1"]);
         // Windows of one application change places among themselves.
-        assert!(super::move_task_button("a2", "a1"));
+        assert!(super::move_task_button("a2", "a1", false));
+        assert_eq!(
+            super::arranged_task_buttons(),
+            [pinned.as_str(), other.as_str(), "c1", "a2", "a1", "b1"]
+        );
         assert_eq!(order(open()), [pinned.as_str(), other.as_str(), "c1", "a2", "a1", "b1"]);
         // A running application can stand between and before the pinned ones.
-        assert!(super::move_task_button("b1", &pinned));
-        assert!(!super::move_task_button("missing", "a1"));
+        assert!(super::move_task_button("b1", &pinned, false));
+        assert!(!super::move_task_button("missing", "a1", false));
         assert_eq!(order(open()), ["b1", pinned.as_str(), other.as_str(), "c1", "a2", "a1"]);
-        assert!(super::move_task_button(&pinned, &other));
+        assert!(super::move_task_button(&pinned, &other, true));
         assert_eq!(order(open()), ["b1", other.as_str(), pinned.as_str(), "c1", "a2", "a1"]);
         assert_eq!(super::arranged_pins(&pins), [pins[1].clone(), pins[0].clone()]);
 

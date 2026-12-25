@@ -442,8 +442,10 @@ pub type SystemControlContextCallback =
     Rc<dyn Fn(SystemControlContextKind, gpui::Point<gpui::Pixels>, &mut App)>;
 pub type TaskbarBackgroundContextCallback = Rc<dyn Fn(gpui::Point<gpui::Pixels>, &mut App)>;
 pub type TaskbarResizeCallback = Rc<dyn Fn(u8, &mut Window, &mut App) -> bool>;
-/// Moves the first task to the place of the second. Both are stable task ids.
-pub type TaskbarReorderCallback = Rc<dyn Fn(&str, &str)>;
+/// Puts the first task right before the second, or right after it when the flag is set. Both
+/// are stable task ids. Returns the stable ids of every task button in their new order, or
+/// `None` when the task already is in that place.
+pub type TaskbarReorderCallback = Rc<dyn Fn(&str, &str, bool) -> Option<Vec<String>>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TaskGesture {
@@ -537,6 +539,16 @@ pub struct TaskbarCallbacks {
 }
 
 impl TaskbarView {
+    /// Shows the task buttons in `order` right away, ahead of the next task snapshot.
+    pub fn show_task_order(&mut self, order: &[String]) {
+        self.tasks.sort_by_cached_key(|task| {
+            order
+                .iter()
+                .position(|stable_id| *stable_id == task.stable_id)
+                .unwrap_or(usize::MAX)
+        });
+    }
+
     pub fn attach_resize_observer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(callback) = self
             .callbacks
@@ -585,6 +597,7 @@ impl Render for TaskbarView {
             .as_ref()
             .map(|value| Rc::clone(&value.task_context));
         let reorder_task = self.callbacks.as_ref().and_then(|value| value.reorder_task.clone());
+        let reorder_view = _cx.entity().downgrade();
         let task_gesture = self.callbacks.as_ref().and_then(|value| value.task_gesture.clone());
         let start_context = self.callbacks.as_ref().and_then(|value| value.start_context.clone());
         let wheel_volume = match &self.status.core.volume {
@@ -1095,6 +1108,7 @@ impl Render for TaskbarView {
                         let indicator_width =
                             visual.indicator_width_for(show_labels, task_width);
                         let reorder = reorder_task.clone().filter(|_| available);
+                        let reorder_view = reorder_view.clone();
                         let click_gesture = task_gesture.clone();
                         let menu_gesture = task_gesture.clone();
                         let drag_gesture = task_gesture.clone().filter(|_| available && task.group_size != 0);
@@ -1239,11 +1253,24 @@ impl Render for TaskbarView {
                                         }
                                         cx.new(|_| data.clone())
                                     })
-                                    // Buttons change places while the pointer moves, as in Windows.
+                                    // Buttons change places while the pointer moves, as in Windows:
+                                    // the dragged one goes to the side of this button that the
+                                    // pointer is on, so crossing its middle swaps the two.
                                     .on_drag_move::<TaskbarTaskDrag>(move |event, _, cx| {
-                                        let source = &event.drag(cx).stable_id;
-                                        if *source != target && event.bounds.contains(&event.event.position) {
-                                            reorder(source, &target);
+                                        let position = event.event.position;
+                                        if !event.bounds.contains(&position) {
+                                            return;
+                                        }
+                                        let source = event.drag(cx).stable_id.clone();
+                                        if source == target {
+                                            return;
+                                        }
+                                        let after = position.x > event.bounds.center().x;
+                                        if let Some(order) = reorder(&source, &target, after) {
+                                            let _ = reorder_view.update(cx, |view, cx| {
+                                                view.show_task_order(&order);
+                                                cx.notify();
+                                            });
                                         }
                                     })
                             })
