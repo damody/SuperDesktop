@@ -331,6 +331,8 @@ mod tests {
                 endpoint_id: "audio".into(),
                 volume_percent: 20,
                 muted: false,
+                outputs: Vec::new(),
+                inputs: Vec::new(),
             }),
             power: StatusAvailability::Available(PowerStatus {
                 ac_online: true,

@@ -11,8 +11,8 @@ use gpui::{
 };
 use platform_win::common::desktop::SystemSettingsPage;
 use shell_provider_protocol::{
-    InputProfile, InputProfileKind, NotificationSnapshot, StatusAvailability, SystemStatusSnapshot,
-    WifiNetwork, WindowsNotificationAccess,
+    AudioDevice, InputProfile, InputProfileKind, NotificationSnapshot, StatusAvailability,
+    SystemStatusSnapshot, WifiNetwork, WindowsNotificationAccess,
 };
 
 use crate::{
@@ -244,6 +244,25 @@ impl SystemFlyoutView {
         }
         cx.notify();
     }
+}
+
+/// The device lists the volume flyout offers, each with the catalog key of its title. A kind
+/// with nothing to choose from is left out, so its title never appears alone.
+fn audio_device_sections(
+    snapshot: Option<&SystemStatusSnapshot>,
+) -> Vec<(&'static str, Vec<AudioDevice>)> {
+    let Some(StatusAvailability::Available(audio)) = snapshot.map(|snapshot| &snapshot.audio)
+    else {
+        return Vec::new();
+    };
+    [
+        ("desktop-audio-output", &audio.outputs),
+        ("desktop-audio-input", &audio.inputs),
+    ]
+    .into_iter()
+    .filter(|(_, devices)| !devices.is_empty())
+    .map(|(title, devices)| (title, devices.clone()))
+    .collect()
 }
 
 fn wifi_row_action(network: &WifiNetwork) -> Option<SystemStatusAction> {
@@ -529,6 +548,7 @@ impl Render for SystemFlyoutView {
         let presentation = self.presentation;
         let tokens = SystemFlyoutChromeTokens::new(presentation.theme);
         let volume = self.volume();
+        let audio_sections = audio_device_sections(snapshot.as_ref());
         let calendar = calendar_month(self.status.calendar_date);
         let (network_name, network_detail, network_available) =
             network_summary(snapshot.as_ref(), presentation);
@@ -1005,6 +1025,110 @@ impl Render for SystemFlyoutView {
                                     .child("+"),
                             ),
                     )
+                    .when(!audio_sections.is_empty(), |root| {
+                        root.child(
+                            div()
+                                .id("owned-audio-devices")
+                                .mt_1()
+                                .pt_1()
+                                .border_t_1()
+                                .border_color(rgb(tokens.border))
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .children(audio_sections.into_iter().map(|(title_key, devices)| {
+                                    let title = presentation.catalog.t(title_key);
+                                    div()
+                                        .id(title_key)
+                                        .role(gpui::Role::Group)
+                                        .aria_label(title.clone())
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .h(px(30.))
+                                                .px_1()
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(tokens.secondary))
+                                                .child(title),
+                                        )
+                                        .children(devices.into_iter().enumerate().map(
+                                            |(index, device)| {
+                                                let choose = action.clone();
+                                                let device_id = device.id.clone();
+                                                let selected = device.is_default;
+                                                div()
+                                                    .id((title_key, index))
+                                                    .role(gpui::Role::Button)
+                                                    .aria_label(format!(
+                                                        "{}{}",
+                                                        device.name,
+                                                        if selected {
+                                                            presentation
+                                                                .catalog
+                                                                .t("desktop-active-suffix")
+                                                        } else {
+                                                            String::new()
+                                                        }
+                                                    ))
+                                                    .tab_index(0)
+                                                    .relative()
+                                                    .h(px(40.))
+                                                    .flex_none()
+                                                    .px_3()
+                                                    .rounded(px(6.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .when(selected, |row| {
+                                                        row.bg(rgb(tokens.selected)).child(
+                                                            div()
+                                                                .absolute()
+                                                                .left_0()
+                                                                .top(px(11.))
+                                                                .w(px(3.))
+                                                                .h(px(18.))
+                                                                .rounded_full()
+                                                                .bg(rgb(tokens.accent)),
+                                                        )
+                                                    })
+                                                    .hover(move |style| style.bg(rgb(tokens.hover)))
+                                                    .active(move |style| {
+                                                        style.bg(rgb(tokens.pressed))
+                                                    })
+                                                    .focus_visible(move |style| {
+                                                        style
+                                                            .border_2()
+                                                            .border_color(rgb(tokens.focus))
+                                                    })
+                                                    .on_click(move |_, _, cx| {
+                                                        if !selected {
+                                                            choose(
+                                                                SystemStatusAction::SetDefaultAudioDevice(
+                                                                    device_id.clone(),
+                                                                ),
+                                                                cx,
+                                                            );
+                                                        }
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .whitespace_nowrap()
+                                                            .overflow_hidden()
+                                                            .text_ellipsis()
+                                                            .text_size(px(14.))
+                                                            .child(device.name),
+                                                    )
+                                            },
+                                        ))
+                                })),
+                        )
+                    })
                 }
                 None => root.child(
                     div()
@@ -1798,6 +1922,42 @@ mod tests {
         });
         let (_, available) = super::power_summary(Some(&failed), presentation);
         assert!(!available);
+    }
+
+    #[test]
+    fn audio_device_lists_appear_only_for_kinds_that_have_devices() {
+        let device = |name: &str, is_default| shell_provider_protocol::AudioDevice {
+            id: format!("id-{name}"),
+            name: name.into(),
+            is_default,
+        };
+        let mut snapshot = status_snapshot(StatusAvailability::NotPresent);
+        assert!(super::audio_device_sections(Some(&snapshot)).is_empty());
+        assert!(super::audio_device_sections(None).is_empty());
+
+        snapshot.audio = StatusAvailability::Available(shell_provider_protocol::AudioStatus {
+            endpoint_id: "id-Speakers".into(),
+            volume_percent: 9,
+            muted: false,
+            outputs: vec![device("Speakers", true), device("Headphones", false)],
+            inputs: Vec::new(),
+        });
+        let sections = super::audio_device_sections(Some(&snapshot));
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].0, "desktop-audio-output");
+        assert_eq!(sections[0].1.len(), 2);
+
+        if let StatusAvailability::Available(audio) = &mut snapshot.audio {
+            audio.inputs.push(device("Microphone", true));
+        }
+        let sections = super::audio_device_sections(Some(&snapshot));
+        assert_eq!(
+            sections.iter().map(|section| section.0).collect::<Vec<_>>(),
+            ["desktop-audio-output", "desktop-audio-input"]
+        );
+        let zh = Catalog::new(AppLocale::ZhTw);
+        assert_eq!(zh.t("desktop-audio-output"), "輸出裝置");
+        assert_eq!(zh.t("desktop-audio-input"), "輸入裝置");
     }
 
     #[test]

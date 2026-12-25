@@ -108,6 +108,7 @@ pub enum SystemStatusAction {
     OpenLanguagePreferences,
     SetVolume(u8),
     SetMute(bool),
+    SetDefaultAudioDevice(String),
     RefreshWifi,
     ConnectWifi {
         interface_id: String,

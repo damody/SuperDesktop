@@ -4,6 +4,7 @@ use crate::{MAX_COLLECTION_ITEMS, MAX_TEXT_BYTES, Validate, ValidationError};
 
 pub const MAX_INPUT_PROFILES: usize = 64;
 pub const MAX_WIFI_NETWORKS: usize = 64;
+pub const MAX_AUDIO_DEVICES: usize = 32;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", content = "value", rename_all = "snake_case")]
@@ -115,15 +116,45 @@ impl Validate for NetworkStatus {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+impl Validate for AudioDevice {
+    fn validate(&self) -> Result<(), ValidationError> {
+        validate_text(&self.id, "system_status.audio.device_id")?;
+        validate_text(&self.name, "system_status.audio.device_name")
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AudioStatus {
     pub endpoint_id: String,
     pub volume_percent: u8,
     pub muted: bool,
+    /// Playback devices the user can switch to. Empty when the provider cannot list them.
+    #[serde(default)]
+    pub outputs: Vec<AudioDevice>,
+    /// Recording devices the user can switch to.
+    #[serde(default)]
+    pub inputs: Vec<AudioDevice>,
 }
 
 impl Validate for AudioStatus {
     fn validate(&self) -> Result<(), ValidationError> {
         validate_text(&self.endpoint_id, "system_status.audio.endpoint_id")?;
+        for devices in [&self.outputs, &self.inputs] {
+            if devices.len() > MAX_AUDIO_DEVICES {
+                return Err(ValidationError::CollectionTooLarge(
+                    "system_status.audio.devices",
+                ));
+            }
+            for device in devices {
+                device.validate()?;
+            }
+        }
         if self.volume_percent > 100 {
             Err(ValidationError::OutOfRange(
                 "system_status.audio.volume_percent",
@@ -350,6 +381,9 @@ pub enum SystemStatusCommand {
     SetMute {
         muted: bool,
     },
+    SetDefaultAudioDevice {
+        device_id: String,
+    },
     RefreshWifi,
     ConnectWifi {
         interface_id: String,
@@ -365,6 +399,9 @@ impl Validate for SystemStatusCommand {
         match self {
             Self::ActivateInputProfile { profile_id } => {
                 validate_text(profile_id, "system_status.command.profile_id")
+            }
+            Self::SetDefaultAudioDevice { device_id } => {
+                validate_text(device_id, "system_status.command.audio_device_id")
             }
             Self::SetVolume { volume_percent } if *volume_percent > 100 => Err(
                 ValidationError::OutOfRange("system_status.command.volume_percent"),
@@ -560,6 +597,12 @@ mod tests {
                 endpoint_id: "endpoint".into(),
                 volume_percent: 40,
                 muted: false,
+                outputs: vec![AudioDevice {
+                    id: "endpoint".into(),
+                    name: "Speakers".into(),
+                    is_default: true,
+                }],
+                inputs: Vec::new(),
             }),
             power: StatusAvailability::NotPresent,
             clock: StatusAvailability::Available(ClockCalendarStatus {
@@ -647,6 +690,46 @@ mod tests {
         let json = serde_json::to_string(&host_request).unwrap();
         let decoded: SystemStatusHostRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, host_request);
+    }
+
+    #[test]
+    fn audio_devices_are_additive_and_bounded() {
+        let legacy: AudioStatus =
+            serde_json::from_str(r#"{"endpoint_id":"e","volume_percent":10,"muted":false}"#)
+                .unwrap();
+        assert!(legacy.outputs.is_empty() && legacy.inputs.is_empty());
+        legacy.validate().unwrap();
+
+        let mut crowded = legacy.clone();
+        crowded.inputs = (0..=MAX_AUDIO_DEVICES)
+            .map(|index| AudioDevice {
+                id: format!("device-{index}"),
+                name: "Microphone".into(),
+                is_default: false,
+            })
+            .collect();
+        assert!(crowded.validate().is_err());
+
+        let mut unnamed = legacy;
+        unnamed.outputs.push(AudioDevice {
+            id: "device".into(),
+            name: String::new(),
+            is_default: true,
+        });
+        assert!(unnamed.validate().is_err());
+
+        SystemStatusCommand::SetDefaultAudioDevice {
+            device_id: "device".into(),
+        }
+        .validate()
+        .unwrap();
+        assert!(
+            SystemStatusCommand::SetDefaultAudioDevice {
+                device_id: String::new(),
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]

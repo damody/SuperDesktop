@@ -12,9 +12,9 @@ use std::{
 };
 
 use shell_provider_protocol::{
-    AudioStatus, ClockCalendarStatus, InputProfile, InputProfileKind, InputStatus,
-    MAX_INPUT_PROFILES, MAX_TEXT_BYTES, MAX_WIFI_NETWORKS, NetworkStatus, PowerStatus,
-    StatusAvailability, SystemStatusSnapshot, WifiNetwork, WifiStatus,
+    AudioDevice, AudioStatus, ClockCalendarStatus, InputProfile, InputProfileKind, InputStatus,
+    MAX_AUDIO_DEVICES, MAX_INPUT_PROFILES, MAX_TEXT_BYTES, MAX_WIFI_NETWORKS, NetworkStatus,
+    PowerStatus, StatusAvailability, SystemStatusSnapshot, WifiNetwork, WifiStatus,
 };
 use windows::Win32::{
     Foundation::{HANDLE, LPARAM, RPC_E_CHANGED_MODE, WPARAM},
@@ -22,7 +22,8 @@ use windows::Win32::{
         GetLocaleInfoEx, GetUserDefaultLocaleName, LCIDToLocaleName, LOCALE_SLOCALIZEDDISPLAYNAME,
     },
     Media::Audio::{
-        Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+        DEVICE_STATE_ACTIVE, EDataFlow, ERole, Endpoints::IAudioEndpointVolume, IMMDevice,
+        IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole, eMultimedia, eRender,
     },
     NetworkManagement::WiFi::{
         WLAN_AVAILABLE_NETWORK, WLAN_AVAILABLE_NETWORK_CONNECTED,
@@ -37,7 +38,7 @@ use windows::Win32::{
     System::{
         Com::{
             CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-            CoUninitialize,
+            CoUninitialize, STGM_READ,
         },
         Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
         Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
@@ -58,7 +59,8 @@ use windows::Win32::{
         },
     },
 };
-use windows::core::{GUID, PCWSTR};
+use windows::Win32::Foundation::PROPERTYKEY;
+use windows::core::{GUID, Interface as _, PCWSTR};
 
 const LOCALE_NAME_CAPACITY: usize = 85;
 
@@ -203,11 +205,167 @@ pub fn audio_status() -> Result<AudioStatus, String> {
     let muted = unsafe { endpoint.GetMute() }
         .map_err(|error| format!("default audio mute read failed: {error}"))?
         .as_bool();
+    // A device list that cannot be read must not take the volume control down with it.
+    let (outputs, inputs) = audio_device_enumerator()
+        .map(|enumerator| {
+            (
+                audio_devices(&enumerator, eRender).unwrap_or_default(),
+                audio_devices(&enumerator, eCapture).unwrap_or_default(),
+            )
+        })
+        .unwrap_or_default();
     Ok(AudioStatus {
         endpoint_id,
         volume_percent: (volume_percent.clamp(0.0, 1.0) * 100.0).round() as u8,
         muted,
+        outputs,
+        inputs,
     })
+}
+
+fn audio_device_enumerator() -> Result<IMMDeviceEnumerator, String> {
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+        .map_err(|error| format!("MMDevice enumerator is unavailable: {error}"))
+}
+
+fn audio_device_id(device: &IMMDevice) -> Result<String, String> {
+    let id = unsafe { device.GetId() }
+        .map_err(|error| format!("audio device identity read failed: {error}"))?;
+    let text = unsafe { id.to_string() }
+        .map_err(|error| format!("audio device identity conversion failed: {error}"));
+    unsafe { CoTaskMemFree(Some(id.0.cast())) };
+    text
+}
+
+/// PKEY_Device_FriendlyName, e.g. "Speakers (Realtek Audio)".
+const AUDIO_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+    pid: 14,
+};
+
+fn audio_device_name(device: &IMMDevice) -> Option<String> {
+    let store = unsafe { device.OpenPropertyStore(STGM_READ) }.ok()?;
+    let value = unsafe { store.GetValue(&AUDIO_DEVICE_FRIENDLY_NAME) }.ok()?;
+    let name = windows::core::BSTR::try_from(&value).ok()?.to_string();
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut end = name.len().min(MAX_TEXT_BYTES);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(name[..end].to_owned())
+}
+
+fn audio_devices(
+    enumerator: &IMMDeviceEnumerator,
+    flow: EDataFlow,
+) -> Result<Vec<AudioDevice>, String> {
+    let default_id = unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }
+        .ok()
+        .and_then(|device| audio_device_id(&device).ok());
+    let collection = unsafe { enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) }
+        .map_err(|error| format!("audio device enumeration failed: {error}"))?;
+    let count = unsafe { collection.GetCount() }
+        .map_err(|error| format!("audio device count read failed: {error}"))?;
+    let mut devices = Vec::new();
+    for index in 0..count {
+        let Ok(device) = (unsafe { collection.Item(index) }) else {
+            continue;
+        };
+        let Ok(id) = audio_device_id(&device) else {
+            continue;
+        };
+        if id.trim().is_empty() || id.len() > MAX_TEXT_BYTES {
+            continue;
+        }
+        let Some(name) = audio_device_name(&device) else {
+            continue;
+        };
+        let is_default = default_id.as_deref() == Some(id.as_str());
+        devices.push(AudioDevice {
+            id,
+            name,
+            is_default,
+        });
+    }
+    devices.sort_by(|left, right| {
+        right
+            .is_default
+            .cmp(&left.is_default)
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    devices.truncate(MAX_AUDIO_DEVICES);
+    Ok(devices)
+}
+
+// Windows has no documented call for choosing the default audio device; the Settings app and
+// the system volume flyout both go through this policy object.
+const POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+const POLICY_CONFIG_INTERFACE: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+/// IUnknown (3) plus the ten format/share-mode/property methods that precede it.
+const POLICY_CONFIG_SET_DEFAULT_ENDPOINT_SLOT: usize = 13;
+
+fn set_default_endpoint(device_id: &str, roles: &[ERole]) -> Result<(), String> {
+    type SetDefaultEndpoint =
+        unsafe extern "system" fn(*mut c_void, PCWSTR, ERole) -> windows::core::HRESULT;
+    let unknown: windows::core::IUnknown =
+        unsafe { CoCreateInstance(&POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) }
+            .map_err(|error| format!("audio policy service is unavailable: {error}"))?;
+    let mut raw = std::ptr::null_mut::<c_void>();
+    unsafe { unknown.query(&POLICY_CONFIG_INTERFACE, &mut raw) }
+        .ok()
+        .map_err(|error| format!("audio policy interface is unavailable: {error}"))?;
+    if raw.is_null() {
+        return Err("audio policy interface is unavailable".into());
+    }
+    // Owns the reference `query` added and releases it on every return path.
+    let policy = unsafe { windows::core::IUnknown::from_raw(raw) };
+    let wide = device_id
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let set_default: SetDefaultEndpoint = unsafe {
+        let vtable = *(policy.as_raw() as *const *const *const c_void);
+        std::mem::transmute(*vtable.add(POLICY_CONFIG_SET_DEFAULT_ENDPOINT_SLOT))
+    };
+    for role in roles {
+        unsafe { set_default(policy.as_raw(), PCWSTR(wide.as_ptr()), *role) }
+            .ok()
+            .map_err(|error| format!("default audio device change failed: {error}"))?;
+    }
+    Ok(())
+}
+
+/// Makes `device_id` the default playback or recording device, whichever kind it is, and
+/// confirms that Windows reports it as the default afterwards.
+pub fn set_default_audio_device_and_observe(device_id: &str) -> Result<AudioStatus, String> {
+    let _apartment = ComApartment::enter()?;
+    let enumerator = audio_device_enumerator()?;
+    // Only an active device that was offered may be chosen; the identity is never trusted as is.
+    let flow = [eRender, eCapture]
+        .into_iter()
+        .find(|flow| {
+            audio_devices(&enumerator, *flow)
+                .is_ok_and(|devices| devices.iter().any(|device| device.id == device_id))
+        })
+        .ok_or_else(|| "audio device is no longer available".to_owned())?;
+    set_default_endpoint(device_id, &[eConsole, eMultimedia])?;
+    let observed = audio_status()?;
+    let devices = if flow == eRender {
+        &observed.outputs
+    } else {
+        &observed.inputs
+    };
+    if !devices
+        .iter()
+        .any(|device| device.is_default && device.id == device_id)
+    {
+        return Err("requested default audio device was not observed".into());
+    }
+    Ok(observed)
 }
 
 pub fn set_volume_and_observe(volume_percent: u8) -> Result<AudioStatus, String> {
@@ -1261,6 +1419,30 @@ mod tests {
         assert!(volume.volume_percent.abs_diff(before.volume_percent) <= 1);
         let mute = set_mute_and_observe(before.muted).unwrap();
         assert_eq!(mute.muted, before.muted);
+    }
+
+    #[test]
+    fn audio_devices_list_the_default_and_reselecting_it_changes_nothing() {
+        use shell_provider_protocol::Validate;
+
+        let before = audio_status().unwrap();
+        before.validate().unwrap();
+        assert!(set_default_audio_device_and_observe("no-such-device").is_err());
+        for devices in [&before.outputs, &before.inputs] {
+            assert!(devices.iter().filter(|device| device.is_default).count() <= 1);
+        }
+        // Choosing the device that is already the default exercises the real call without
+        // moving the user's sound anywhere.
+        let current = before
+            .outputs
+            .iter()
+            .find(|device| device.is_default)
+            .expect("the default playback device is listed");
+        assert_eq!(current.id, before.endpoint_id);
+        let after = set_default_audio_device_and_observe(&current.id).unwrap();
+        assert_eq!(after.endpoint_id, before.endpoint_id);
+        assert_eq!(after.outputs, before.outputs);
+        assert_eq!(after.inputs, before.inputs);
     }
 
     #[test]

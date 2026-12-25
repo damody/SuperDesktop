@@ -4338,11 +4338,29 @@ struct SystemFlyoutGeometry {
     height: f32,
 }
 
+/// Height of the volume flyout: the volume controls plus one titled list for each kind of
+/// audio device that has something to choose from. Long lists scroll instead of growing.
+fn volume_flyout_height((outputs, inputs): (usize, usize)) -> f32 {
+    const CONTROLS: f32 = 184.0;
+    const SECTION_TITLE: f32 = 30.0;
+    const DEVICE_ROW: f32 = 40.0;
+    const MAX_VISIBLE_ROWS: usize = 8;
+    let sections = usize::from(outputs > 0) + usize::from(inputs > 0);
+    if sections == 0 {
+        return CONTROLS;
+    }
+    CONTROLS
+        + 12.0
+        + sections as f32 * SECTION_TITLE
+        + (outputs + inputs).min(MAX_VISIBLE_ROWS) as f32 * DEVICE_ROW
+}
+
 fn system_flyout_geometry(
     monitor: &MonitorRecord,
     shell: bool,
     kind: SystemFlyoutKind,
     input_profile_count: usize,
+    audio_devices: (usize, usize),
     notification_count: usize,
     taskbar_rows: u8,
 ) -> SystemFlyoutGeometry {
@@ -4356,7 +4374,10 @@ fn system_flyout_geometry(
             WindowsGuiMetrics::SYSTEM_FLYOUT_WIDTH,
             112.0 + input_profile_count.clamp(1, 6) as f32 * 56.0,
         ),
-        SystemFlyoutKind::Volume => (WindowsGuiMetrics::SYSTEM_FLYOUT_WIDTH, 184.0),
+        SystemFlyoutKind::Volume => (
+            WindowsGuiMetrics::SYSTEM_FLYOUT_WIDTH,
+            volume_flyout_height(audio_devices),
+        ),
         SystemFlyoutKind::NetworkPower => (WindowsGuiMetrics::SYSTEM_FLYOUT_WIDTH, 640.0),
         SystemFlyoutKind::Calendar => (
             WindowsGuiMetrics::CALENDAR_FLYOUT_WIDTH,
@@ -4392,6 +4413,7 @@ fn system_flyout_options(
     shell: bool,
     kind: SystemFlyoutKind,
     input_profile_count: usize,
+    audio_devices: (usize, usize),
     notification_count: usize,
     taskbar_rows: u8,
 ) -> WindowOptions {
@@ -4400,6 +4422,7 @@ fn system_flyout_options(
         shell,
         kind,
         input_profile_count,
+        audio_devices,
         notification_count,
         taskbar_rows,
     );
@@ -4970,6 +4993,9 @@ fn system_status_command(action: SystemStatusAction) -> SystemStatusCommand {
             SystemStatusCommand::SetVolume { volume_percent }
         }
         SystemStatusAction::SetMute(muted) => SystemStatusCommand::SetMute { muted },
+        SystemStatusAction::SetDefaultAudioDevice(device_id) => {
+            SystemStatusCommand::SetDefaultAudioDevice { device_id }
+        }
         SystemStatusAction::RefreshWifi => SystemStatusCommand::RefreshWifi,
         SystemStatusAction::ConnectWifi {
             interface_id,
@@ -7518,6 +7544,15 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                                         _ => None,
                                     })
                                     .unwrap_or(1);
+                                let audio_devices = snapshot
+                                    .as_ref()
+                                    .and_then(|snapshot| match &snapshot.audio {
+                                        StatusAvailability::Available(audio) => {
+                                            Some((audio.outputs.len(), audio.inputs.len()))
+                                        }
+                                        _ => None,
+                                    })
+                                    .unwrap_or((0, 0));
                                 let action_commands = system_flyout_commands.clone();
                                 let action_start = Rc::clone(&system_flyout_start);
                                 let center_client = Rc::clone(&notification_client_for_center);
@@ -7535,6 +7570,7 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                                             shell,
                                             kind,
                                             input_profile_count,
+                                            audio_devices,
                                             notifications
                                                 .as_ref()
                                                 .map_or(0, |snapshot| snapshot.notifications.len()),
@@ -9827,6 +9863,8 @@ mod live_parity_tests {
                 endpoint_id: "fixture-audio".into(),
                 volume_percent: 40,
                 muted: false,
+                outputs: Vec::new(),
+                inputs: Vec::new(),
             }),
             power: StatusAvailability::Available(PowerStatus {
                 ac_online: true,
@@ -11642,6 +11680,7 @@ mod live_parity_tests {
             false,
             super::SystemFlyoutKind::Calendar,
             1,
+            (0, 0),
             10,
             2,
         );
@@ -11674,6 +11713,7 @@ mod live_parity_tests {
             false,
             super::SystemFlyoutKind::Input,
             64,
+            (0, 0),
             0,
             3,
         );
@@ -11705,6 +11745,7 @@ mod live_parity_tests {
             false,
             super::SystemFlyoutKind::Calendar,
             1,
+            (0, 0),
             100,
             3,
         );
@@ -11739,6 +11780,7 @@ mod live_parity_tests {
                     false,
                     super::SystemFlyoutKind::Calendar,
                     1,
+                    (0, 0),
                     100,
                     rows,
                 );
@@ -11748,6 +11790,48 @@ mod live_parity_tests {
                 assert!(geometry.height <= 720.0);
             }
         }
+    }
+
+    #[test]
+    fn volume_flyout_grows_with_audio_device_lists_and_caps_long_ones() {
+        assert_eq!(super::volume_flyout_height((0, 0)), 184.0);
+        // One titled list: separator, title, one row per device.
+        assert_eq!(super::volume_flyout_height((2, 0)), 184.0 + 12.0 + 30.0 + 80.0);
+        assert_eq!(super::volume_flyout_height((0, 1)), 184.0 + 12.0 + 30.0 + 40.0);
+        assert_eq!(super::volume_flyout_height((2, 1)), 184.0 + 12.0 + 60.0 + 120.0);
+        // Beyond eight rows the lists scroll, so the flyout stops growing.
+        assert_eq!(
+            super::volume_flyout_height((32, 32)),
+            super::volume_flyout_height((5, 3))
+        );
+        let monitor = MonitorRecord {
+            device_name: "volume-devices".into(),
+            primary: true,
+            bounds: ScreenRect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            work_area: ScreenRect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            },
+            dpi_x: 96,
+            dpi_y: 96,
+        };
+        let geometry = super::system_flyout_geometry(
+            &monitor,
+            true,
+            super::SystemFlyoutKind::Volume,
+            1,
+            (2, 1),
+            0,
+            1,
+        );
+        assert_eq!(geometry.height, super::volume_flyout_height((2, 1)));
     }
 
     #[test]
@@ -11775,11 +11859,12 @@ mod live_parity_tests {
             false,
             super::SystemFlyoutKind::Volume,
             1,
+            (0, 0),
             0,
             2,
         );
         let shell =
-            super::system_flyout_geometry(&monitor, true, super::SystemFlyoutKind::Volume, 1, 0, 2);
+            super::system_flyout_geometry(&monitor, true, super::SystemFlyoutKind::Volume, 1, (0, 0), 0, 2);
         let scale = 1.75;
         let preview_bottom = 2020.0 / scale - 80.0 - 8.0;
         let shell_bottom = 2160.0 / scale - 80.0 - 8.0;
@@ -11825,7 +11910,7 @@ mod live_parity_tests {
                     let popup_bottom = taskbar_bottom - 40.0 * rows as f32 - 8.0;
                     for (kind, preferred_width, preferred_height) in kinds {
                         let geometry =
-                            super::system_flyout_geometry(&monitor, shell, kind, 2, 0, rows);
+                            super::system_flyout_geometry(&monitor, shell, kind, 2, (0, 0), 0, rows);
                         assert_eq!(geometry.width, preferred_width);
                         assert_eq!(
                             geometry.height,

@@ -236,6 +236,14 @@ impl SystemStatusRuntime {
                 None,
                 "",
             ),
+            SystemStatusCommand::SetDefaultAudioDevice { device_id } => (
+                platform_win::common::system_status::set_default_audio_device_and_observe(
+                    &device_id,
+                )
+                .map(|_| ()),
+                None,
+                "",
+            ),
             SystemStatusCommand::RefreshWifi => (
                 platform_win::common::system_status::refresh_wifi(),
                 Some(Some(ProviderEvent::Network)),

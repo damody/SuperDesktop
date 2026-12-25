@@ -50,6 +50,8 @@ pub fn audio_status() -> Result<AudioStatus, String> {
             endpoint_id: "pipewire:@DEFAULT_AUDIO_SINK@".into(),
             volume_percent,
             muted,
+            outputs: Vec::new(),
+            inputs: Vec::new(),
         });
     }
     let volume = run("pactl", &["get-sink-volume", "@DEFAULT_SINK@"]).ok_or("no PipeWire or PulseAudio control tool")?;
@@ -59,6 +61,8 @@ pub fn audio_status() -> Result<AudioStatus, String> {
         endpoint_id: format!("pulse:{}", sink.trim()),
         volume_percent: parse_pactl_volume(&volume).ok_or("unexpected pactl output")?,
         muted: mute.trim().ends_with("yes"),
+        outputs: Vec::new(),
+        inputs: Vec::new(),
     })
 }
 
@@ -85,6 +89,10 @@ pub fn set_volume_and_observe(volume_percent: u8) -> Result<AudioStatus, String>
         run_ok("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &percent])?;
     }
     audio_status()
+}
+
+pub fn set_default_audio_device_and_observe(_device_id: &str) -> Result<AudioStatus, String> {
+    Err("switching audio devices is not available on this platform".into())
 }
 
 pub fn set_mute_and_observe(muted: bool) -> Result<AudioStatus, String> {
