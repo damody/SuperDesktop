@@ -13,7 +13,10 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Toggled, Window, canvas, div, point,
     prelude::FluentBuilder as _, px, rgb,
 };
-use settings_store::{SettingsV1, TaskbarAlignment, TaskbarEdge, TaskbarSearchMode, TaskbarSettings, ThemePreference};
+use settings_store::{
+    EmptyAreaAction, SettingsV1, TaskGroupClick, TaskMiddleClick, TaskRightClick, TaskbarAlignment,
+    TaskbarEdge, TaskbarSearchMode, TaskbarSettings, TaskbarWheel, ThemePreference,
+};
 
 /// Resolves the active SuperDesktop UI locale.
 ///
@@ -330,6 +333,17 @@ const fn setting_glyph(id: TaskbarSettingId) -> &'static str {
         TaskbarSettingId::AutoHide => "↕",
         TaskbarSettingId::DateTime => "◷",
         TaskbarSettingId::Notifications => "♧",
+        TaskbarSettingId::MiddleClick => "◉",
+        TaskbarSettingId::RightClick => "☰",
+        TaskbarSettingId::GroupClick => "❐",
+        TaskbarSettingId::PinnedDoubleClick => "◎",
+        TaskbarSettingId::Wheel => "↕",
+        TaskbarSettingId::WheelSkipsMinimized => "▁",
+        TaskbarSettingId::EmptyDoubleClick => "▭",
+        TaskbarSettingId::EmptyMiddleClick => "▭",
+        TaskbarSettingId::ShowStartButton => "⊞",
+        TaskbarSettingId::ShowDesktopCorner => "▕",
+        TaskbarSettingId::ClockSeconds => "◷",
     }
 }
 
@@ -634,6 +648,7 @@ pub enum TaskbarSettingsSection {
     SystemTray,
     OtherTray,
     Behaviors,
+    Mouse,
     Related,
 }
 
@@ -664,6 +679,17 @@ pub enum TaskbarSettingId {
     OtherTrayIcons,
     DateTime,
     Notifications,
+    MiddleClick,
+    RightClick,
+    GroupClick,
+    PinnedDoubleClick,
+    Wheel,
+    WheelSkipsMinimized,
+    EmptyDoubleClick,
+    EmptyMiddleClick,
+    ShowStartButton,
+    ShowDesktopCorner,
+    ClockSeconds,
 }
 
 impl TaskbarSettingId {
@@ -685,7 +711,26 @@ impl TaskbarSettingId {
                 | Self::Locked
                 | Self::PenMenu
                 | Self::AutoHide
+                | Self::PinnedDoubleClick
+                | Self::WheelSkipsMinimized
+                | Self::ShowStartButton
+                | Self::ShowDesktopCorner
+                | Self::ClockSeconds
         )
+    }
+
+    /// The stored names of the choices this setting offers, for settings that show every
+    /// choice at once instead of stepping through them.
+    fn choices(self) -> Vec<&'static str> {
+        match self {
+            Self::MiddleClick => TaskMiddleClick::ALL.iter().map(|choice| choice.as_str()).collect(),
+            Self::RightClick => TaskRightClick::ALL.iter().map(|choice| choice.as_str()).collect(),
+            Self::GroupClick => TaskGroupClick::ALL.iter().map(|choice| choice.as_str()).collect(),
+            Self::Wheel => TaskbarWheel::ALL.iter().map(|choice| choice.as_str()).collect(),
+            Self::EmptyDoubleClick => EmptyAreaAction::ALL.iter().map(|choice| choice.as_str()).collect(),
+            Self::EmptyMiddleClick => EmptyAreaAction::ALL.iter().map(|choice| choice.as_str()).collect(),
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -783,6 +828,7 @@ impl TaskbarSettingsModel {
                 TaskbarSettingsSection::SystemTray,
                 TaskbarSettingsSection::OtherTray,
                 TaskbarSettingsSection::Behaviors,
+                TaskbarSettingsSection::Mouse,
                 TaskbarSettingsSection::Related,
             ]
             .into_iter()
@@ -812,6 +858,7 @@ impl TaskbarSettingsModel {
 
     pub fn rows(&self) -> Vec<TaskbarSettingRow> {
         let s = &self.authoritative;
+        let tweaks = &s.tweaks;
         vec![
             row(
                 TaskbarSettingId::Search,
@@ -1039,6 +1086,105 @@ impl TaskbarSettingsModel {
                 None,
             ),
             row(
+                TaskbarSettingId::MiddleClick,
+                TaskbarSettingsSection::Mouse,
+                "",
+                "",
+                tweaks.middle_click.as_str(),
+                true,
+                None,
+            ),
+            row(
+                TaskbarSettingId::RightClick,
+                TaskbarSettingsSection::Mouse,
+                "",
+                "",
+                tweaks.right_click.as_str(),
+                true,
+                None,
+            ),
+            row(
+                TaskbarSettingId::GroupClick,
+                TaskbarSettingsSection::Mouse,
+                "",
+                "",
+                tweaks.group_click.as_str(),
+                true,
+                None,
+            ),
+            row(
+                TaskbarSettingId::PinnedDoubleClick,
+                TaskbarSettingsSection::Mouse,
+                "",
+                "",
+                on_off(tweaks.pinned_double_click),
+                true,
+                None,
+            ),
+            row(
+                TaskbarSettingId::Wheel,
+                TaskbarSettingsSection::Mouse,
+                "",
+                "",
+                tweaks.wheel.as_str(),
+                true,
+                None,
+            ),
+            row(
+                TaskbarSettingId::WheelSkipsMinimized,
+                TaskbarSettingsSection::Mouse,
+                "",
+                "",
+                on_off(tweaks.wheel_skips_minimized),
+                tweaks.wheel == TaskbarWheel::SwitchWindows,
+                None,
+            ),
+            row(
+                TaskbarSettingId::EmptyDoubleClick,
+                TaskbarSettingsSection::Mouse,
+                "",
+                "",
+                tweaks.empty_double_click.as_str(),
+                true,
+                None,
+            ),
+            row(
+                TaskbarSettingId::EmptyMiddleClick,
+                TaskbarSettingsSection::Mouse,
+                "",
+                "",
+                tweaks.empty_middle_click.as_str(),
+                true,
+                None,
+            ),
+            row(
+                TaskbarSettingId::ShowStartButton,
+                TaskbarSettingsSection::Mouse,
+                "",
+                "",
+                on_off(tweaks.show_start_button),
+                true,
+                None,
+            ),
+            row(
+                TaskbarSettingId::ShowDesktopCorner,
+                TaskbarSettingsSection::Mouse,
+                "",
+                "",
+                on_off(tweaks.show_desktop_corner),
+                true,
+                None,
+            ),
+            row(
+                TaskbarSettingId::ClockSeconds,
+                TaskbarSettingsSection::Mouse,
+                "",
+                "",
+                on_off(tweaks.clock_seconds),
+                true,
+                None,
+            ),
+            row(
                 TaskbarSettingId::DateTime,
                 TaskbarSettingsSection::Related,
                 "Date & time",
@@ -1060,6 +1206,25 @@ impl TaskbarSettingsModel {
         .into_iter()
         .filter(|row| self.expanded(row.section))
         .collect()
+    }
+
+    /// Selects one of `TaskbarSettingId::choices`.
+    pub fn choose(&self, id: TaskbarSettingId, index: usize) -> Option<TaskbarSettingsEffect> {
+        let mut candidate = self.authoritative.clone();
+        let tweaks = &mut candidate.tweaks;
+        match id {
+            TaskbarSettingId::MiddleClick => tweaks.middle_click = *TaskMiddleClick::ALL.get(index)?,
+            TaskbarSettingId::RightClick => tweaks.right_click = *TaskRightClick::ALL.get(index)?,
+            TaskbarSettingId::GroupClick => tweaks.group_click = *TaskGroupClick::ALL.get(index)?,
+            TaskbarSettingId::Wheel => tweaks.wheel = *TaskbarWheel::ALL.get(index)?,
+            TaskbarSettingId::EmptyDoubleClick => tweaks.empty_double_click = *EmptyAreaAction::ALL.get(index)?,
+            TaskbarSettingId::EmptyMiddleClick => tweaks.empty_middle_click = *EmptyAreaAction::ALL.get(index)?,
+            _ => return None,
+        }
+        Some(TaskbarSettingsEffect::Save {
+            candidate,
+            base_revision: self.revision,
+        })
     }
 
     pub fn activate(&self, id: TaskbarSettingId) -> Option<TaskbarSettingsEffect> {
@@ -1131,6 +1296,11 @@ impl TaskbarSettingsModel {
             }
             TaskbarSettingId::Locked => candidate.locked = !candidate.locked,
             TaskbarSettingId::AutoHide => candidate.auto_hide = !candidate.auto_hide,
+            TaskbarSettingId::PinnedDoubleClick => candidate.tweaks.pinned_double_click = !candidate.tweaks.pinned_double_click,
+            TaskbarSettingId::WheelSkipsMinimized => candidate.tweaks.wheel_skips_minimized = !candidate.tweaks.wheel_skips_minimized,
+            TaskbarSettingId::ShowStartButton => candidate.tweaks.show_start_button = !candidate.tweaks.show_start_button,
+            TaskbarSettingId::ShowDesktopCorner => candidate.tweaks.show_desktop_corner = !candidate.tweaks.show_desktop_corner,
+            TaskbarSettingId::ClockSeconds => candidate.tweaks.clock_seconds = !candidate.tweaks.clock_seconds,
             TaskbarSettingId::Rows => {
                 candidate.rows = if candidate.rows >= 3 {
                     1
@@ -1241,6 +1411,17 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
         TaskbarSettingId::AutoHide => catalog.t("desktop-setting-autohide"),
         TaskbarSettingId::DateTime => catalog.t("desktop-setting-datetime"),
         TaskbarSettingId::Notifications => catalog.t("desktop-setting-notifications"),
+        TaskbarSettingId::MiddleClick => catalog.t("desktop-tweak-middle-click"),
+        TaskbarSettingId::RightClick => catalog.t("desktop-tweak-right-click"),
+        TaskbarSettingId::GroupClick => catalog.t("desktop-tweak-group-click"),
+        TaskbarSettingId::PinnedDoubleClick => catalog.t("desktop-tweak-pinned-double-click"),
+        TaskbarSettingId::Wheel => catalog.t("desktop-tweak-wheel"),
+        TaskbarSettingId::WheelSkipsMinimized => catalog.t("desktop-tweak-wheel-skip-minimized"),
+        TaskbarSettingId::EmptyDoubleClick => catalog.t("desktop-tweak-empty-double-click"),
+        TaskbarSettingId::EmptyMiddleClick => catalog.t("desktop-tweak-empty-middle-click"),
+        TaskbarSettingId::ShowStartButton => catalog.t("desktop-tweak-show-start-button"),
+        TaskbarSettingId::ShowDesktopCorner => catalog.t("desktop-tweak-show-desktop-corner"),
+        TaskbarSettingId::ClockSeconds => catalog.t("desktop-tweak-clock-seconds"),
     };
     let description = match row.id {
         TaskbarSettingId::Search => catalog.t("desktop-setting-search-help"),
@@ -1268,6 +1449,17 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
         TaskbarSettingId::AutoHide => catalog.t("desktop-setting-autohide-help"),
         TaskbarSettingId::DateTime => catalog.t("desktop-setting-datetime-help"),
         TaskbarSettingId::Notifications => catalog.t("desktop-setting-notifications-help"),
+        TaskbarSettingId::MiddleClick => catalog.t("desktop-tweak-middle-click-help"),
+        TaskbarSettingId::RightClick => catalog.t("desktop-tweak-right-click-help"),
+        TaskbarSettingId::Wheel => catalog.t("desktop-tweak-wheel-help"),
+        TaskbarSettingId::GroupClick
+        | TaskbarSettingId::PinnedDoubleClick
+        | TaskbarSettingId::WheelSkipsMinimized
+        | TaskbarSettingId::EmptyDoubleClick
+        | TaskbarSettingId::EmptyMiddleClick
+        | TaskbarSettingId::ShowStartButton
+        | TaskbarSettingId::ShowDesktopCorner
+        | TaskbarSettingId::ClockSeconds => String::new(),
     };
     let value = match row.value.as_str() {
         "Auto" if row.id == TaskbarSettingId::Language => {
@@ -1297,9 +1489,34 @@ fn localized_row(row: &TaskbarSettingRow, catalog: Catalog) -> (String, String, 
         "1 row" => catalog.t("desktop-value-1-row"),
         "2 rows" => catalog.t("desktop-value-2-rows"),
         "3 rows" => catalog.t("desktop-value-3-rows"),
+        choice if !row.id.choices().is_empty() => localized_choice(choice, catalog),
         other => other.to_owned(),
     };
     (title, description, value)
+}
+
+fn localized_choice(choice: &str, catalog: Catalog) -> String {
+    catalog.t(match choice {
+        "new_instance" => "desktop-choice-new-instance",
+        "activate" => "desktop-choice-activate",
+        "minimize" => "desktop-choice-minimize",
+        "close" => "desktop-choice-close",
+        "jump_list" => "desktop-choice-jump-list",
+        "window_menu" => "desktop-choice-window-menu",
+        "previews" => "desktop-choice-previews",
+        "cycle" => "desktop-choice-cycle",
+        "last_window" => "desktop-choice-last-window",
+        "switch_windows" => "desktop-choice-switch-windows",
+        "minimize_restore" => "desktop-choice-minimize-restore",
+        "volume" => "desktop-volume",
+        "show_desktop" => "desktop-context-show-desktop",
+        "task_view" => "desktop-setting-task-view",
+        "start" => "desktop-start",
+        "task_manager" => "desktop-context-task-manager",
+        "toggle_mute" => "desktop-choice-toggle-mute",
+        "toggle_auto_hide" => "desktop-choice-toggle-auto-hide",
+        _ => "desktop-choice-nothing",
+    })
 }
 
 pub type TaskbarSettingsAction =
@@ -1554,6 +1771,11 @@ impl Render for TaskbarSettingsView {
                 catalog.t("desktop-taskbar-behaviors-help"),
             ),
             (
+                TaskbarSettingsSection::Mouse,
+                catalog.t("desktop-taskbar-mouse"),
+                catalog.t("desktop-taskbar-mouse-help"),
+            ),
+            (
                 TaskbarSettingsSection::Related,
                 catalog.t("desktop-related-settings"),
                 catalog.t("desktop-related-settings-help"),
@@ -1666,6 +1888,31 @@ impl Render for TaskbarSettingsView {
                                     }
                                     _ => description,
                                 };
+                                let choices = id.choices();
+                                if !choices.is_empty() {
+                                    // Every choice is visible, so none has to be stepped through.
+                                    let current = row.value.clone();
+                                    return div().id(format!("taskbar-setting-{id:?}")).role(gpui::Role::Group).aria_label(format!("{title}, {value}"))
+                                        .min_h(px(tokens.row_height as f32)).px(px(16.)).py(px(10.)).border_t_1().border_color(rgb(border)).flex().items_start().gap(px(16.))
+                                        .child(div().w(px(32.)).flex_none().text_size(px(18.)).text_color(rgb(secondary)).child(setting_glyph(id)))
+                                        .child(
+                                            div().flex_1().min_w_0().flex().flex_col().gap(px(6.)).child(title)
+                                                .when(!description.is_empty(), |element| element.child(div().min_w_0().whitespace_normal().text_size(px(12.)).text_color(rgb(secondary)).child(description)))
+                                                .child(div().flex().flex_wrap().gap(px(8.)).children(choices.into_iter().enumerate().map(|(index, choice)| {
+                                                    let label = localized_choice(choice, catalog);
+                                                    let selected = choice == current;
+                                                    let on_text = if tokens.switch_on == 0xffff00 { 0x000000 } else { 0xffffff };
+                                                    div().id(format!("taskbar-setting-{id:?}-{choice}")).role(gpui::Role::RadioButton).aria_label(label.clone()).aria_toggled(Toggled::from(selected)).tab_index(0)
+                                                        .px(px(12.)).py(px(5.)).rounded(px(6.)).border_1().cursor_pointer().text_size(px(13.))
+                                                        .border_color(rgb(if selected { tokens.switch_on } else { border }))
+                                                        .when(selected, |element| element.bg(rgb(tokens.switch_on)).text_color(rgb(on_text)))
+                                                        .when(!selected, |element| element.hover(move |style| style.bg(rgb(border))))
+                                                        .focus_visible(move |style| style.border_color(rgb(focus)))
+                                                        .on_click(cx.listener(move |this, _, _, cx| { if let Some(effect) = this.model.choose(id, index) { this.apply(effect, cx); } cx.notify(); }))
+                                                        .child(label)
+                                                }))),
+                                        );
+                                }
                                 let aria = if let Some(reason) = row.unavailable_reason { format!("{title}, unavailable: {reason}") } else { format!("{title}, {value}") };
                                 div().id(format!("taskbar-setting-{id:?}")).role(if is_switch { gpui::Role::CheckBox } else { gpui::Role::Button }).aria_label(aria)
                                     .when(enabled, |element| element.tab_index(0))
@@ -1675,7 +1922,7 @@ impl Render for TaskbarSettingsView {
                                     .when(!enabled, |element| element.opacity(0.5))
                                     .when(enabled, |element| element.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| { if let Some(effect) = this.model.activate(id) { this.apply(effect, cx); } cx.notify(); })))
                                     .child(div().w(px(32.)).flex_none().text_size(px(18.)).text_color(rgb(secondary)).child(setting_glyph(id)))
-                                    .child(div().flex_1().min_w_0().flex().flex_col().child(title).child(div().min_w_0().whitespace_normal().text_size(px(12.)).text_color(rgb(secondary)).child(description)))
+                                    .child(div().flex_1().min_w_0().flex().flex_col().child(title).when(!description.is_empty(), |element| element.child(div().min_w_0().whitespace_normal().text_size(px(12.)).text_color(rgb(secondary)).child(description))))
                                     .child(
                                         div().flex_none()
                                             .when(is_switch, |element| element.w(px(44.)).h(px(24.)).p(px(3.)).rounded_full().border_1().border_color(rgb(if switch_on { tokens.switch_on } else { border })).bg(rgb(if switch_on { tokens.switch_on } else { tokens.switch_off })).flex().items_center().when(switch_on, |element| element.justify_end()).child(div().w(px(18.)).h(px(18.)).rounded_full().bg(rgb(if switch_on && tokens.switch_on == 0xffff00 { 0x000000 } else { 0xffffff }))))
@@ -2055,6 +2302,37 @@ mod tests {
                 .value,
             "Off"
         );
+    }
+
+    #[test]
+    fn mouse_choices_are_all_offered_named_and_saved() {
+        let mut model = TaskbarSettingsModel::new(TaskbarSettings::default(), 1);
+        let zh = Catalog::new(AppLocale::ZhTw);
+        let middle = TaskbarSettingId::MiddleClick;
+        assert_eq!(
+            middle.choices().into_iter().map(|choice| localized_choice(choice, zh)).collect::<Vec<_>>(),
+            ["開啟新視窗", "切換到視窗", "最小化", "關閉視窗", "不做任何事"]
+        );
+        let Some(TaskbarSettingsEffect::Save { candidate, base_revision: 1 }) = model.choose(middle, 3) else {
+            panic!("expected a save effect");
+        };
+        assert_eq!(candidate.tweaks.middle_click, TaskMiddleClick::Close);
+        assert_eq!(model.choose(middle, 5), None);
+        model.apply_saved(candidate, 2);
+
+        // Skipping minimized windows only matters while the wheel switches windows.
+        let skip = TaskbarSettingId::WheelSkipsMinimized;
+        assert_eq!(model.activate(skip), None);
+        let Some(TaskbarSettingsEffect::Save { candidate, .. }) = model.choose(TaskbarSettingId::Wheel, 1) else {
+            panic!("expected a save effect");
+        };
+        model.apply_saved(candidate, 3);
+        assert!(model.activate(skip).is_some());
+
+        for row in model.rows().iter().filter(|row| row.section == TaskbarSettingsSection::Mouse) {
+            let (title, _, value) = localized_row(row, zh);
+            assert!(!title.starts_with("desktop-") && !value.starts_with("desktop-"), "{title} {value}");
+        }
     }
 
     #[test]

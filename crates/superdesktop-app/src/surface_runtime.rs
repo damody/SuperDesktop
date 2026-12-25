@@ -49,7 +49,7 @@ use platform_win::common::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use settings_store::{
-    DesktopSortDirection, DesktopSortKey, TaskbarAlignment, TaskbarEdge, TaskbarSearchMode, TaskbarSettings,
+    DesktopSortDirection, DesktopSortKey, EmptyAreaAction, TaskGroupClick, TaskbarAlignment, TaskbarEdge, TaskbarSearchMode, TaskbarSettings,
 };
 use shell_provider_protocol::{
     CURRENT_PROTOCOL, CommandDescriptor, CommandId, CommandRisk, Envelope, IconData, IconKey,
@@ -72,7 +72,7 @@ use taskbar_ui::{
     SystemControlContextCommand, SystemControlContextKind, SystemControlContextView,
     SystemFlyoutKind, SystemFlyoutPresentation, SystemFlyoutTheme, SystemFlyoutView,
     SystemPerformanceView, SystemStatusAction, TaskAction, TaskBadge, TaskFlyoutView, TaskViewEffect, TaskViewModel, TaskViewSurface,
-    TaskGesture, TaskbarCallbacks, TaskbarContextCommand, TaskbarContextView, TaskbarLayout, TaskbarSessionMode, TaskbarSettingId,
+    TaskGesture, TaskbarAreaGesture, TaskbarCallbacks, TaskbarContextCommand, TaskbarContextView, TaskbarLayout, TaskbarSessionMode, TaskbarSettingId,
     TaskbarSettingsEffect, TaskbarSettingsView, TaskbarView, TestClock, WindowsGuiMetrics,
     auto_hide_endpoints_for_edge, live_desktop_catalog, reduce_auto_hide, reset_live_desktop_catalog, resolve_desktop_locale,
 };
@@ -2910,6 +2910,122 @@ fn task_button_application(stable_id: &str) -> Option<String> {
     TASK_ARRANGEMENT.with(|arrangement| {
         arrangement.borrow().buttons.get(stable_id).map(|(application, _)| application.clone())
     })
+}
+
+/// The next window for a wheel or click step, or `None` when there is nowhere to go. `order`
+/// lists the windows from first to last; the walk wraps around at both ends.
+fn step_window(order: &[isize], current: Option<isize>, forward: bool) -> Option<isize> {
+    let count = order.len();
+    let next = match current.and_then(|current| order.iter().position(|hwnd| *hwnd == current)) {
+        Some(index) if forward => (index + 1) % count,
+        Some(index) => (index + count - 1) % count,
+        None if count == 0 => return None,
+        None if forward => 0,
+        None => count - 1,
+    };
+    Some(order[next]).filter(|next| Some(*next) != current)
+}
+
+/// Brings the window for a click on a grouped button forward. Returns `false` when the click
+/// should open the previews instead.
+fn activate_group_window(group: &[isize], click: TaskGroupClick) -> bool {
+    use platform_win::common::taskbar::{WindowAction, apply_switchable_window_action};
+
+    let Ok(windows) = snapshot_task_windows() else {
+        return false;
+    };
+    let current = windows
+        .iter()
+        .find(|window| window.foreground && group.contains(&window.hwnd_identity))
+        .map(|window| window.hwnd_identity);
+    let target = match click {
+        TaskGroupClick::Previews => None,
+        TaskGroupClick::LastWindow if current.is_some() => None,
+        // The snapshot lists windows from the top of the screen's stack down.
+        _ if current.is_none() => windows
+            .iter()
+            .find(|window| group.contains(&window.hwnd_identity) && !window.minimized)
+            .map(|window| window.hwnd_identity)
+            .or_else(|| group.first().copied()),
+        _ => step_window(group, current, true),
+    };
+    let Some(window) = target.and_then(|target| {
+        windows.iter().find(|window| window.hwnd_identity == target)
+    }) else {
+        return false;
+    };
+    let activated =
+        apply_switchable_window_action(&window.window_identity, WindowAction::RestoreAndActivate);
+    trace_action(if activated.is_ok() { "task:group-window-activated" } else { "task:group-window-rejected" });
+    true
+}
+
+/// Applies a middle click or wheel choice to every window behind a task button.
+fn apply_task_gesture(
+    stable_id: &str,
+    gesture: TaskGesture,
+    minimized_window_shelf: &Rc<RefCell<MinimizedWindowShelf>>,
+) {
+    use platform_win::common::taskbar::{WindowAction, apply_switchable_window_action};
+
+    if pinned_application(stable_id).is_some() {
+        return;
+    }
+    let group = group_window_ids(stable_id);
+    if gesture == TaskGesture::Activate && group.len() > 1 {
+        activate_group_window(&group, TaskGroupClick::Cycle);
+        return;
+    }
+    let action = match gesture {
+        TaskGesture::Activate => WindowAction::RestoreAndActivate,
+        TaskGesture::Minimize => WindowAction::Minimize,
+        TaskGesture::Close => WindowAction::Close,
+        _ => return,
+    };
+    let targets = if group.is_empty() { task_hwnd(stable_id).into_iter().collect() } else { group };
+    let Ok(windows) = snapshot_task_windows() else {
+        return;
+    };
+    for window in windows.iter().filter(|window| targets.contains(&window.hwnd_identity)) {
+        if action == WindowAction::Minimize && window.minimized {
+            continue;
+        }
+        let applied = apply_switchable_window_action(&window.window_identity, action);
+        trace_action(if applied.is_ok() { "task:gesture-applied" } else { "task:gesture-rejected" });
+    }
+    if action == WindowAction::Minimize {
+        reconcile_minimized_window_shelf_snapshot(minimized_window_shelf);
+    }
+}
+
+/// Moves to the window whose task button comes next.
+fn switch_window_by_wheel(forward: bool, skip_minimized: bool) {
+    use platform_win::common::taskbar::{WindowAction, apply_switchable_window_action};
+
+    let Ok(windows) = snapshot_task_windows() else {
+        return;
+    };
+    let order = arranged_task_buttons()
+        .iter()
+        .filter(|stable_id| pinned_application(stable_id).is_none())
+        .flat_map(|stable_id| {
+            let group = group_window_ids(stable_id);
+            if group.is_empty() { task_hwnd(stable_id).into_iter().collect() } else { group }
+        })
+        .filter(|hwnd| {
+            windows
+                .iter()
+                .any(|window| window.hwnd_identity == *hwnd && !(skip_minimized && window.minimized))
+        })
+        .collect::<Vec<_>>();
+    let current = windows.iter().find(|window| window.foreground).map(|window| window.hwnd_identity);
+    if let Some(window) = step_window(&order, current, forward)
+        .and_then(|next| windows.iter().find(|window| window.hwnd_identity == next))
+    {
+        let activated =
+            apply_switchable_window_action(&window.window_identity, WindowAction::RestoreAndActivate);
+        trace_action(if activated.is_ok() { "taskbar:wheel-switched" } else { "taskbar:wheel-switch-rejected" });
+    }
 }
 
 #[cfg(windows)]
@@ -6018,6 +6134,10 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                 let minimized_shelf_for_taskbar = Rc::clone(&minimized_window_shelf);
                 let minimized_shelf_for_task = Rc::clone(&minimized_window_shelf);
                 let task_pins = Rc::clone(&persisted_settings);
+                let minimized_shelf_for_gesture = Rc::clone(&minimized_window_shelf);
+                let area_settings = Rc::clone(&persisted_settings);
+                let area_store = Rc::clone(&settings_store);
+                let area_target = Rc::clone(&settings_target);
                 let minimized_shelf_for_context = Rc::clone(&minimized_window_shelf);
                 let minimized_shelf_for_jump_list = Rc::clone(&minimized_window_shelf);
                 let start_search_for_taskbar = start_search.clone();
@@ -6374,7 +6494,39 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                         show_task_view: production_taskbar_settings.show_task_view,
                         alignment: production_taskbar_settings.alignment,
                         locked: production_taskbar_settings.locked,
+                        tweaks: production_taskbar_settings.tweaks,
+                        last_wheel: Rc::default(),
                         callbacks: Some(TaskbarCallbacks {
+                            area_gesture: Some(Rc::new(move |gesture, _| {
+                                match gesture {
+                                    TaskbarAreaGesture::SwitchWindow { forward } => switch_window_by_wheel(
+                                        forward,
+                                        area_settings.borrow().taskbar.tweaks.wheel_skips_minimized,
+                                    ),
+                                    TaskbarAreaGesture::Empty(EmptyAreaAction::TaskManager) => {
+                                        trace_action(if platform_win::common::taskbar::launch_task_manager().is_ok() {
+                                            "taskbar:task-manager-launched"
+                                        } else {
+                                            "taskbar:task-manager-rejected"
+                                        });
+                                    }
+                                    TaskbarAreaGesture::Empty(EmptyAreaAction::ToggleAutoHide) => {
+                                        let mut next = area_settings.borrow().clone();
+                                        next.taskbar.auto_hide = !next.taskbar.auto_hide;
+                                        let saved = area_store.borrow_mut().save(&area_target, &next);
+                                        match saved {
+                                            Ok(saved) => {
+                                                *area_settings.borrow_mut() = saved;
+                                                platform_win::common::taskbar::request_taskbar_refresh();
+                                                trace_action("taskbar:auto-hide-toggled");
+                                            }
+                                            Err(error) => report_error("taskbar:auto-hide-save", error),
+                                        }
+                                    }
+                                    // The taskbar carries out the other choices itself.
+                                    TaskbarAreaGesture::Empty(_) => {}
+                                }
+                            })),
                             reorder_task: Some(Rc::new(move |source, target, after| {
                                 if !move_task_button(source, target, after) {
                                     return None;
@@ -6407,6 +6559,9 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                                     }
                                     active_preview_for_gesture.set(0);
                                     show_task_window_menu(stable_id);
+                                }
+                                TaskGesture::Activate | TaskGesture::Minimize | TaskGesture::Close => {
+                                    apply_task_gesture(stable_id, gesture, &minimized_shelf_for_gesture);
                                 }
                                 TaskGesture::DragLeave => {
                                     let mut hovered = task_drag_hover.borrow_mut();
@@ -6818,6 +6973,12 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                                 let group_ids = group_window_ids(stable_id);
                                 if group_ids.len() <= 1 {
                                     activate_task(stable_id, &minimized_shelf_for_task);
+                                    return;
+                                }
+                                let group_click = task_pins.borrow().taskbar.tweaks.group_click;
+                                if group_click != TaskGroupClick::Previews
+                                    && activate_group_window(&group_ids, group_click)
+                                {
                                     return;
                                 }
                                 let Some(flyout_monitor) = current_taskbar_monitor(&flyout_monitor) else {
@@ -9064,6 +9225,10 @@ pub fn run(mode: TaskbarSessionMode, duration: Option<Duration>) -> Result<(), &
                                             }
                                             if view.alignment != taskbar_settings.alignment {
                                                 view.alignment = taskbar_settings.alignment;
+                                                settings_changed = true;
+                                            }
+                                            if view.tweaks != taskbar_settings.tweaks {
+                                                view.tweaks = taskbar_settings.tweaks;
                                                 settings_changed = true;
                                             }
                                             if view.locked != taskbar_settings.locked {
@@ -12185,6 +12350,19 @@ mod live_parity_tests {
         let view = include_str!("../../taskbar-ui/src/advanced.rs");
         assert!(view.contains("if self.keyboard_focus"));
         assert!(view.contains("window.focus(&self.focus, cx)"));
+    }
+
+    #[test]
+    fn window_steps_wrap_around_and_never_reselect_the_current_window() {
+        let order = [1, 2, 3];
+        assert_eq!(super::step_window(&order, Some(1), true), Some(2));
+        assert_eq!(super::step_window(&order, Some(3), true), Some(1));
+        assert_eq!(super::step_window(&order, Some(1), false), Some(3));
+        assert_eq!(super::step_window(&order, None, true), Some(1));
+        assert_eq!(super::step_window(&order, Some(9), false), Some(3));
+        assert_eq!(super::step_window(&[1], Some(1), true), None);
+        assert_eq!(super::step_window(&[], Some(1), true), None);
+        assert_eq!(super::step_window(&[], None, false), None);
     }
 
     #[test]

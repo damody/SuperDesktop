@@ -269,6 +269,7 @@ pub(super) fn main() -> ExitCode {
                     }
                 }),
                 system_context: Rc::new(|_, _, _| {}),
+                area_gesture: None,
                 rendered: Rc::new(|| {}),
             };
             let mut notification_area = NotificationAreaModel::default();
@@ -329,6 +330,8 @@ pub(super) fn main() -> ExitCode {
                         show_task_view: false,
                         alignment: TaskbarAlignment::Left,
                         locked: true,
+                        tweaks: Default::default(),
+                        last_wheel: Default::default(),
                         callbacks: Some(callbacks),
                         keyboard_focus: None,
                         resize_subscription: None,

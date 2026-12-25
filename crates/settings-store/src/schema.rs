@@ -96,6 +96,158 @@ impl TaskbarEdge {
     }
 }
 
+/// A named choice stored as text. Unknown text falls back to the default choice, which is
+/// always the first one.
+macro_rules! taskbar_choice {
+    ($(#[$meta:meta])* $name:ident { $first:ident = $first_text:literal, $($other:ident = $text:literal,)+ }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+        pub enum $name {
+            #[default]
+            $first,
+            $($other,)+
+        }
+
+        impl $name {
+            pub const ALL: &'static [Self] = &[Self::$first, $(Self::$other,)+];
+
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    Self::$first => $first_text,
+                    $(Self::$other => $text,)+
+                }
+            }
+
+            fn take(object: &mut BTreeMap<String, Value>, key: &str) -> Self {
+                take_string(object, key)
+                    .and_then(|text| Self::ALL.iter().copied().find(|choice| choice.as_str() == text))
+                    .unwrap_or_default()
+            }
+        }
+    };
+}
+
+taskbar_choice! {
+    /// What a middle click on a task button does.
+    TaskMiddleClick {
+        NewInstance = "new_instance",
+        Activate = "activate",
+        Minimize = "minimize",
+        Close = "close",
+        Nothing = "nothing",
+    }
+}
+taskbar_choice! {
+    /// What a right click on a task button opens. Shift opens the other one.
+    TaskRightClick {
+        JumpList = "jump_list",
+        WindowMenu = "window_menu",
+    }
+}
+taskbar_choice! {
+    /// What a left click on a button that stands for several windows does.
+    TaskGroupClick {
+        Previews = "previews",
+        Cycle = "cycle",
+        LastWindow = "last_window",
+    }
+}
+taskbar_choice! {
+    /// What the mouse wheel does over the task buttons.
+    TaskbarWheel {
+        Nothing = "nothing",
+        SwitchWindows = "switch_windows",
+        MinimizeRestore = "minimize_restore",
+        Volume = "volume",
+    }
+}
+taskbar_choice! {
+    /// What a click on the empty part of the taskbar does.
+    EmptyAreaAction {
+        Nothing = "nothing",
+        ShowDesktop = "show_desktop",
+        TaskView = "task_view",
+        Start = "start",
+        TaskManager = "task_manager",
+        ToggleMute = "toggle_mute",
+        ToggleAutoHide = "toggle_auto_hide",
+    }
+}
+
+/// Mouse behavior and small display choices, modelled on what 7+ Taskbar Tweaker offers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TaskbarTweaks {
+    pub middle_click: TaskMiddleClick,
+    pub right_click: TaskRightClick,
+    pub group_click: TaskGroupClick,
+    pub pinned_double_click: bool,
+    pub wheel: TaskbarWheel,
+    pub wheel_skips_minimized: bool,
+    pub empty_double_click: EmptyAreaAction,
+    pub empty_middle_click: EmptyAreaAction,
+    pub show_start_button: bool,
+    pub show_desktop_corner: bool,
+    pub clock_seconds: bool,
+}
+
+impl Default for TaskbarTweaks {
+    fn default() -> Self {
+        Self {
+            middle_click: TaskMiddleClick::default(),
+            right_click: TaskRightClick::default(),
+            group_click: TaskGroupClick::default(),
+            pinned_double_click: false,
+            wheel: TaskbarWheel::default(),
+            wheel_skips_minimized: false,
+            empty_double_click: EmptyAreaAction::default(),
+            empty_middle_click: EmptyAreaAction::default(),
+            show_start_button: true,
+            show_desktop_corner: true,
+            clock_seconds: true,
+        }
+    }
+}
+
+impl TaskbarTweaks {
+    fn take(object: &mut BTreeMap<String, Value>) -> Self {
+        let defaults = Self::default();
+        Self {
+            middle_click: TaskMiddleClick::take(object, "middle_click"),
+            right_click: TaskRightClick::take(object, "right_click"),
+            group_click: TaskGroupClick::take(object, "group_click"),
+            pinned_double_click: take_bool(object, "pinned_double_click")
+                .unwrap_or(defaults.pinned_double_click),
+            wheel: TaskbarWheel::take(object, "wheel"),
+            wheel_skips_minimized: take_bool(object, "wheel_skips_minimized")
+                .unwrap_or(defaults.wheel_skips_minimized),
+            empty_double_click: EmptyAreaAction::take(object, "empty_double_click"),
+            empty_middle_click: EmptyAreaAction::take(object, "empty_middle_click"),
+            show_start_button: take_bool(object, "show_start_button")
+                .unwrap_or(defaults.show_start_button),
+            show_desktop_corner: take_bool(object, "show_desktop_corner")
+                .unwrap_or(defaults.show_desktop_corner),
+            clock_seconds: take_bool(object, "clock_seconds").unwrap_or(defaults.clock_seconds),
+        }
+    }
+
+    fn encode(&self) -> Value {
+        let text = |value: &str| Value::String(value.into());
+        Value::Object(BTreeMap::from([
+            ("middle_click".into(), text(self.middle_click.as_str())),
+            ("right_click".into(), text(self.right_click.as_str())),
+            ("group_click".into(), text(self.group_click.as_str())),
+            ("pinned_double_click".into(), Value::Bool(self.pinned_double_click)),
+            ("wheel".into(), text(self.wheel.as_str())),
+            ("wheel_skips_minimized".into(), Value::Bool(self.wheel_skips_minimized)),
+            ("empty_double_click".into(), text(self.empty_double_click.as_str())),
+            ("empty_middle_click".into(), text(self.empty_middle_click.as_str())),
+            ("show_start_button".into(), Value::Bool(self.show_start_button)),
+            ("show_desktop_corner".into(), Value::Bool(self.show_desktop_corner)),
+            ("clock_seconds".into(), Value::Bool(self.clock_seconds)),
+        ]))
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskbarSettings {
     pub rows: u8,
@@ -114,6 +266,7 @@ pub struct TaskbarSettings {
     pub start_categories: bool,
     pub alignment: TaskbarAlignment,
     pub edge: TaskbarEdge,
+    pub tweaks: TaskbarTweaks,
 }
 
 impl Default for TaskbarSettings {
@@ -135,6 +288,7 @@ impl Default for TaskbarSettings {
             start_categories: true,
             alignment: TaskbarAlignment::Left,
             edge: TaskbarEdge::Bottom,
+            tweaks: TaskbarTweaks::default(),
         }
     }
 }
@@ -293,6 +447,9 @@ impl SettingsV1 {
                     _ => None,
                 })
                 .unwrap_or_default();
+            if let Some(Value::Object(mut tweaks)) = taskbar.remove("tweaks") {
+                settings.taskbar.tweaks = TaskbarTweaks::take(&mut tweaks);
+            }
         }
         if let Some(Value::Object(mut start)) = object.remove("start") {
             settings.start.initialized = take_bool(&mut start, "initialized").unwrap_or(false);
@@ -471,6 +628,7 @@ impl SettingsV1 {
                         .into(),
                     ),
                 ),
+                ("tweaks".into(), self.taskbar.tweaks.encode()),
             ])),
         );
         root.insert(
@@ -807,6 +965,41 @@ mod tests {
                 .taskbar
                 .combine_groups
         );
+    }
+
+    #[test]
+    fn taskbar_tweaks_default_to_windows_behavior_and_round_trip() {
+        let defaults = SettingsV1::decode(r#"{"schema_version":1,"taskbar":{"rows":2}}"#)
+            .unwrap()
+            .settings;
+        assert_eq!(defaults.taskbar.tweaks, TaskbarTweaks::default());
+
+        let partial = SettingsV1::decode(
+            r#"{"schema_version":1,"taskbar":{"tweaks":{"middle_click":"close","wheel":"warp","clock_seconds":false}}}"#,
+        )
+        .unwrap()
+        .settings;
+        assert_eq!(partial.taskbar.tweaks.middle_click, TaskMiddleClick::Close);
+        assert_eq!(partial.taskbar.tweaks.wheel, TaskbarWheel::Nothing);
+        assert!(!partial.taskbar.tweaks.clock_seconds);
+        assert!(partial.taskbar.tweaks.show_start_button);
+
+        let mut settings = SettingsV1::default();
+        settings.taskbar.tweaks = TaskbarTweaks {
+            middle_click: TaskMiddleClick::Minimize,
+            right_click: TaskRightClick::WindowMenu,
+            group_click: TaskGroupClick::LastWindow,
+            pinned_double_click: true,
+            wheel: TaskbarWheel::SwitchWindows,
+            wheel_skips_minimized: true,
+            empty_double_click: EmptyAreaAction::TaskManager,
+            empty_middle_click: EmptyAreaAction::ToggleMute,
+            show_start_button: false,
+            show_desktop_corner: false,
+            clock_seconds: false,
+        };
+        let restored = SettingsV1::decode(&settings.encode()).unwrap().settings;
+        assert_eq!(restored.taskbar, settings.taskbar);
     }
 
     #[test]

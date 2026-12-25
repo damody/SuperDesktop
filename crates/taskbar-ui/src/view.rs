@@ -1,9 +1,10 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use gpui::{
@@ -22,7 +23,10 @@ use crate::{
     TaskVisualState, TaskbarLayout, WindowsGuiMetrics,
     taskbar_settings::{live_desktop_catalog, resolve_desktop_locale},
 };
-use settings_store::{TaskbarAlignment, TaskbarSearchMode};
+use settings_store::{
+    EmptyAreaAction, TaskMiddleClick, TaskRightClick, TaskbarAlignment, TaskbarSearchMode,
+    TaskbarTweaks, TaskbarWheel,
+};
 use shell_provider_protocol::{
     IconData, IconKey, NotificationEventKind, StatusAvailability, SystemStatusSnapshot,
 };
@@ -425,9 +429,21 @@ pub struct TaskbarView {
     pub show_task_view: bool,
     pub alignment: TaskbarAlignment,
     pub locked: bool,
+    pub tweaks: TaskbarTweaks,
     pub callbacks: Option<TaskbarCallbacks>,
     pub keyboard_focus: Option<FocusHandle>,
     pub resize_subscription: Option<Subscription>,
+    pub last_wheel: Rc<Cell<Option<Instant>>>,
+}
+
+/// Admits one step per turn of the wheel, however many events the turn is split into.
+fn wheel_step(last: &Cell<Option<Instant>>) -> bool {
+    let now = Instant::now();
+    if last.get().is_some_and(|last| now.duration_since(last) < WHEEL_STEP) {
+        return false;
+    }
+    last.set(Some(now));
+    true
 }
 
 pub type TaskCallback = Rc<dyn Fn(&str, &mut App)>;
@@ -456,7 +472,33 @@ pub enum TaskGesture {
     /// Dragged files entered or left the button.
     DragEnter,
     DragLeave,
+    /// Middle click or wheel, as chosen in the settings.
+    Activate,
+    Minimize,
+    Close,
 }
+
+/// Something the pointer did on the taskbar outside a single task button.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TaskbarAreaGesture {
+    Empty(EmptyAreaAction),
+    /// The wheel moved to the next or the previous window.
+    SwitchWindow { forward: bool },
+}
+pub type TaskbarAreaCallback = Rc<dyn Fn(TaskbarAreaGesture, &mut App)>;
+
+/// Wheel events closer together than this belong to the same turn of the wheel.
+const WHEEL_STEP: Duration = Duration::from_millis(70);
+
+/// Drops the seconds from a clock text such as "上午 10:28:06" or "03:30:23 PM".
+fn clock_without_seconds(time: &str) -> String {
+    let Some(last) = time.rfind(':').filter(|last| time[..*last].contains(':')) else {
+        return time.to_owned();
+    };
+    let rest = time[last + 1..].trim_start_matches(|digit: char| digit.is_ascii_digit());
+    format!("{}{rest}", &time[..last])
+}
+
 pub type TaskGestureCallback = Rc<dyn Fn(&str, TaskGesture, &mut App)>;
 
 fn taskbar_rows_for_logical_height(height: f32) -> u8 {
@@ -527,6 +569,7 @@ pub struct TaskbarCallbacks {
     pub task_context: TaskCallback,
     pub reorder_task: Option<TaskbarReorderCallback>,
     pub task_gesture: Option<TaskGestureCallback>,
+    pub area_gesture: Option<TaskbarAreaCallback>,
     pub start_context: Option<Rc<dyn Fn(&mut App)>>,
     pub taskbar_context: TaskbarBackgroundContextCallback,
     pub resize_rows: TaskbarResizeCallback,
@@ -600,11 +643,41 @@ impl Render for TaskbarView {
         let reorder_view = _cx.entity().downgrade();
         let task_gesture = self.callbacks.as_ref().and_then(|value| value.task_gesture.clone());
         let start_context = self.callbacks.as_ref().and_then(|value| value.start_context.clone());
+        let tweaks = self.tweaks;
+        let area_gesture = self.callbacks.as_ref().and_then(|callbacks| {
+            let outside = callbacks.area_gesture.clone()?;
+            let start = Rc::clone(&callbacks.start);
+            let show_desktop = Rc::clone(&callbacks.show_desktop);
+            let task_view = Rc::clone(&callbacks.task_view);
+            let system_status = Rc::clone(&callbacks.system_status);
+            let muted = match &self.status.core.muted {
+                crate::ProviderState::Available(muted) => Some(*muted),
+                crate::ProviderState::Unavailable(_) => None,
+            };
+            Some(Rc::new(move |gesture, cx: &mut App| match gesture {
+                TaskbarAreaGesture::Empty(EmptyAreaAction::Start) => {
+                    start(LauncherInvocation::ToggleStart, cx);
+                }
+                TaskbarAreaGesture::Empty(EmptyAreaAction::ShowDesktop) => show_desktop(cx),
+                TaskbarAreaGesture::Empty(EmptyAreaAction::TaskView) => task_view(cx),
+                TaskbarAreaGesture::Empty(EmptyAreaAction::ToggleMute) => {
+                    if let Some(muted) = muted {
+                        system_status(SystemStatusAction::SetMute(!muted), cx);
+                    }
+                }
+                other => outside(other, cx),
+            }) as TaskbarAreaCallback)
+        });
+        // Set by a task button before the strip behind it sees the same press.
+        let task_pressed = Rc::new(Cell::new(false));
+        let last_wheel = Rc::clone(&self.last_wheel);
         let wheel_volume = match &self.status.core.volume {
             crate::ProviderState::Available(volume) => Some(*volume),
             crate::ProviderState::Unavailable(_) => None,
         }
         .zip(self.callbacks.as_ref().map(|value| Rc::clone(&value.system_status)));
+        let strip_volume = wheel_volume.clone();
+        let task_wheel = Rc::clone(&self.last_wheel);
         let taskbar_context_callback = self
             .callbacks
             .as_ref()
@@ -671,7 +744,7 @@ impl Render for TaskbarView {
             TaskbarSearchMode::Box => 168.0,
         };
         let taskbar_rows = self.layout.rows.get();
-        let left_reserved = WindowsGuiMetrics::PRIMARY_TARGET_WIDTH
+        let left_reserved = if tweaks.show_start_button { WindowsGuiMetrics::PRIMARY_TARGET_WIDTH } else { 0.0 }
             + search_width
             + if show_task_view {
                 WindowsGuiMetrics::PRIMARY_TARGET_WIDTH
@@ -912,7 +985,7 @@ impl Render for TaskbarView {
                         )
                     }),
             )
-            .child(
+            .when(tweaks.show_start_button, |root| root.child(
                 div()
                     .id("start-control")
                     .role(gpui::Role::Button)
@@ -949,7 +1022,7 @@ impl Render for TaskbarView {
                             .h(px(WindowsGuiMetrics::TRAY_ICON_EDGE))
                             .text_color(start_color),
                     ),
-            )
+            ))
             .when(search_mode != TaskbarSearchMode::Hidden, |element| {
                 let search = search_callback.clone();
                 element.child(
@@ -1023,6 +1096,7 @@ impl Render for TaskbarView {
             ))
             .child(
                 div()
+                    .id("taskbar-task-strip")
                     .h(bar_height)
                     .flex_1()
                     .min_w_0()
@@ -1030,6 +1104,52 @@ impl Render for TaskbarView {
                     .flex_col()
                     .flex_wrap()
                     .pr(px(notification_area_reserved_width))
+                    .when_some(area_gesture, |strip, gesture| {
+                        // The tray icons float above the end of this strip.
+                        let strip_end = window.bounds().size.width - px(right_reserved);
+                        let empty_press = {
+                            let task_pressed = Rc::clone(&task_pressed);
+                            move |event: &gpui::MouseDownEvent| {
+                                !task_pressed.replace(false) && event.position.x < strip_end
+                            }
+                        };
+                        let double = (gesture.clone(), empty_press.clone());
+                        let middle = (gesture.clone(), empty_press);
+                        strip
+                            .on_mouse_down(gpui::MouseButton::Left, move |event, _, cx| {
+                                if (double.1)(event)
+                                    && event.click_count == 2
+                                    && tweaks.empty_double_click != EmptyAreaAction::Nothing
+                                {
+                                    (double.0)(TaskbarAreaGesture::Empty(tweaks.empty_double_click), cx);
+                                }
+                            })
+                            .on_mouse_down(gpui::MouseButton::Middle, move |event, _, cx| {
+                                if (middle.1)(event) && tweaks.empty_middle_click != EmptyAreaAction::Nothing {
+                                    (middle.0)(TaskbarAreaGesture::Empty(tweaks.empty_middle_click), cx);
+                                }
+                            })
+                            .on_scroll_wheel(move |event, _, cx| {
+                                let turned = event.delta.pixel_delta(px(20.)).y.as_f32();
+                                if turned == 0.0 || event.position.x >= strip_end {
+                                    return;
+                                }
+                                match (tweaks.wheel, &strip_volume) {
+                                    (TaskbarWheel::Volume, Some((volume, callback))) => {
+                                        let next = if turned > 0.0 {
+                                            volume.saturating_add(2).min(100)
+                                        } else {
+                                            volume.saturating_sub(2)
+                                        };
+                                        callback(SystemStatusAction::SetVolume(next), cx);
+                                    }
+                                    (TaskbarWheel::SwitchWindows, _) if wheel_step(&last_wheel) => {
+                                        gesture(TaskbarAreaGesture::SwitchWindow { forward: turned < 0.0 }, cx);
+                                    }
+                                    _ => {}
+                                }
+                            })
+                    })
                     .when(alignment == TaskbarAlignment::Left, |element| element.content_start())
                     .when(alignment == TaskbarAlignment::Center, |element| element.content_center())
                     .items_start()
@@ -1114,6 +1234,16 @@ impl Render for TaskbarView {
                         let drag_gesture = task_gesture.clone().filter(|_| available && task.group_size != 0);
                         let gesture_id = stable_id.clone();
                         let middle_launch = launch_target.clone().zip(launch_task.clone());
+                        let middle_gesture = task_gesture.clone();
+                        let middle_id = stable_id.clone();
+                        let wheel_gesture = task_gesture.clone().filter(|_| {
+                            tweaks.wheel == TaskbarWheel::MinimizeRestore && task.group_size != 0
+                        });
+                        let wheel_id = stable_id.clone();
+                        let wheel_last = Rc::clone(&task_wheel);
+                        let pressed = [Rc::clone(&task_pressed), Rc::clone(&task_pressed)];
+                        let single_window = task.group_size == 1;
+                        let needs_double_click = task.group_size == 0 && tweaks.pinned_double_click;
                         div()
                             .id(task.stable_id.clone())
                             .role(gpui::Role::Button)
@@ -1156,6 +1286,22 @@ impl Render for TaskbarView {
                                 )
                             })
                             .when(!available, |element| element.opacity(0.55))
+                            .map(|element| {
+                                let [left, middle] = pressed;
+                                element
+                                    .on_mouse_down(gpui::MouseButton::Left, move |_, _, _| left.set(true))
+                                    .on_mouse_down(gpui::MouseButton::Middle, move |_, _, _| middle.set(true))
+                            })
+                            .when_some(wheel_gesture, move |element, gesture| {
+                                element.on_scroll_wheel(move |event, _, cx| {
+                                    let turned = event.delta.pixel_delta(px(20.)).y.as_f32();
+                                    if turned != 0.0 && wheel_step(&wheel_last) {
+                                        let gesture_kind = if turned > 0.0 { TaskGesture::Activate } else { TaskGesture::Minimize };
+                                        gesture(&wheel_id, gesture_kind, cx);
+                                    }
+                                    cx.stop_propagation();
+                                })
+                            })
                             .when(available, move |element| {
                                 element
                                     .on_click(move |event, _, cx| {
@@ -1167,6 +1313,7 @@ impl Render for TaskbarView {
                                             if let (Some(path), Some(launch)) = (&launch_target, &launch_task) {
                                                 launch(path, cx);
                                             }
+                                        } else if needs_double_click && event.click_count() < 2 {
                                         } else if let Some(callback) = &callback {
                                             callback(
                                                 &stable_id,
@@ -1189,7 +1336,14 @@ impl Render for TaskbarView {
                                         cx.stop_propagation();
                                     })
                                     .on_mouse_up(gpui::MouseButton::Right, move |event, _, cx| {
-                                        if event.modifiers.shift && let Some(gesture) = &menu_gesture {
+                                        let prefers_menu = tweaks.right_click == TaskRightClick::WindowMenu;
+                                        // Only a button for one window has a window menu to prefer.
+                                        let window_menu = if event.modifiers.shift {
+                                            !prefers_menu
+                                        } else {
+                                            prefers_menu && single_window
+                                        };
+                                        if window_menu && let Some(gesture) = &menu_gesture {
                                             gesture(&context_stable_id, TaskGesture::WindowMenu, cx);
                                         } else if let Some(callback) = &context_callback {
                                             callback(&context_stable_id, cx);
@@ -1197,8 +1351,20 @@ impl Render for TaskbarView {
                                         cx.stop_propagation();
                                     })
                                     .on_mouse_up(gpui::MouseButton::Middle, move |_, _, cx| {
-                                        if let Some((path, launch)) = &middle_launch {
-                                            launch(path, cx);
+                                        let kind = match tweaks.middle_click {
+                                            TaskMiddleClick::NewInstance => {
+                                                if let Some((path, launch)) = &middle_launch {
+                                                    launch(path, cx);
+                                                }
+                                                None
+                                            }
+                                            TaskMiddleClick::Activate => Some(TaskGesture::Activate),
+                                            TaskMiddleClick::Minimize => Some(TaskGesture::Minimize),
+                                            TaskMiddleClick::Close => Some(TaskGesture::Close),
+                                            TaskMiddleClick::Nothing => None,
+                                        };
+                                        if let Some((kind, gesture)) = kind.zip(middle_gesture.as_ref()) {
+                                            gesture(&middle_id, kind, cx);
                                         }
                                         cx.stop_propagation();
                                     })
@@ -1563,7 +1729,11 @@ impl Render for TaskbarView {
                                     .text_center()
                                     .whitespace_nowrap()
                                     .text_size(px(12.))
-                                    .child(self.status.time.clone()),
+                                    .child(if tweaks.clock_seconds {
+                                        self.status.time.clone()
+                                    } else {
+                                        clock_without_seconds(&self.status.time)
+                                    }),
                             )
                             .when(taskbar_rows >= 3, |clock| {
                                 clock.child(
@@ -1586,7 +1756,7 @@ impl Render for TaskbarView {
                                     .child(self.status.date.clone()),
                             ),
                     )
-                    .child(
+                    .when(tweaks.show_desktop_corner, |region| region.child(
                         div()
                             .id("show-desktop-corner")
                             .role(gpui::Role::Button)
@@ -1611,7 +1781,7 @@ impl Render for TaskbarView {
                                     callback(cx);
                                 }
                             })),
-                    )
+                    ))
                     .when_some(system_flyout, |region, flyout| {
                         region.child(
                             div()
@@ -2267,6 +2437,23 @@ mod tests {
         let mut dot = crate::view::tests_icon(8, 8);
         dot.rgba[3] = 255;
         assert_eq!(super::visible_square(&dot).unwrap().width, 4);
+    }
+
+    #[test]
+    fn clock_seconds_can_be_dropped_from_either_side_of_the_day_period() {
+        assert_eq!(super::clock_without_seconds("上午 10:28:06"), "上午 10:28");
+        assert_eq!(super::clock_without_seconds("03:30:23 PM"), "03:30 PM");
+        assert_eq!(super::clock_without_seconds("03:30 PM"), "03:30 PM");
+        assert_eq!(super::clock_without_seconds("—"), "—");
+    }
+
+    #[test]
+    fn one_turn_of_the_wheel_is_one_step() {
+        let last = super::Cell::new(None);
+        assert!(super::wheel_step(&last));
+        assert!(!super::wheel_step(&last));
+        last.set(last.get().and_then(|at: super::Instant| at.checked_sub(super::WHEEL_STEP)));
+        assert!(super::wheel_step(&last));
     }
 
     #[test]
