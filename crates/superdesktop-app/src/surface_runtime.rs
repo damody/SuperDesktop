@@ -10294,7 +10294,10 @@ mod live_parity_tests {
             minimized: false,
             foreground: false,
         };
+        #[cfg(windows)]
         let pins = [r"C:\Apps\Pinned.exe".to_owned(), r"C:\Apps\Other.exe".to_owned()];
+        #[cfg(not(windows))]
+        let pins = ["/apps/Pinned.desktop".to_owned(), "/apps/Other.desktop".to_owned()];
         let open = || {
             vec![window("a.exe", "a1"), window("a.exe", "a2"), window("b.exe", "b1"), window("c.exe", "c1")]
         };

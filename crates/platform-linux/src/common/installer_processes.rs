@@ -6,6 +6,13 @@
 
 use std::path::Path;
 
+pub const SUPERDESKTOP_ACTIVE: &str = "SuperDesktop is active. Close the preview or return to default Explorer on the taskbar, then retry.";
+
+pub fn close_active_superdesktop(directory: &Path) -> Result<usize, String> {
+    let _ = directory;
+    Ok(0)
+}
+
 pub fn quiesce_idle_superdesktop_helpers(directory: &Path) -> Result<usize, String> {
     let _ = directory;
     Ok(0)
